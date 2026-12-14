@@ -6176,6 +6176,8 @@ impl AppDelegate {
 
         json!({
             "pid": std::process::id(),
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "git_sha": crate::config::compile_time_git_sha(),
             "db_path": config.as_ref().map(|c| c.db_path.display().to_string()),
             "hub_url": config.as_ref().map(|c| c.hub_url.clone()),
             "activation": activation_snapshot,

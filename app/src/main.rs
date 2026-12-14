@@ -17,6 +17,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if config.show_version {
+        println!("{}", idle_hub::config::version_string());
+        return ExitCode::SUCCESS;
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let Err(err) = idle_hub::macos_app::run(config) {

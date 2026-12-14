@@ -7,9 +7,50 @@ use crate::device_link::{
 use crate::keychain::DEFAULT_KEYCHAIN_SERVICE;
 
 pub const DEFAULT_DB_FILENAME: &str = "idle-hub.sqlite3";
+pub const DEFAULT_GIT_SHA: &str = "unknown";
 pub const DEFAULT_RECONNECT_BACKOFF_MS: &[u64] = &[2_000, 5_000, 15_000];
 const MAX_BACKOFF_STEPS: usize = 10;
 const MAX_BACKOFF_STEP_MS: u64 = 300_000;
+
+pub fn compile_time_git_sha() -> &'static str {
+    option_env!("IDLE_HUB_GIT_SHA")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_GIT_SHA)
+}
+
+pub fn compile_time_default_hub_url() -> Option<&'static str> {
+    option_env!("IDLE_HUB_DEFAULT_URL")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+pub fn resolve_default_hub_url(
+    runtime_env: Option<&str>,
+    compile_time_env: Option<&str>,
+) -> String {
+    if let Some(valid) = runtime_env.and_then(|v| validate_hub_url(v).ok()) {
+        return valid;
+    }
+    if let Some(valid) = compile_time_env.and_then(|v| validate_hub_url(v).ok()) {
+        return valid;
+    }
+    DEFAULT_HUB_URL.to_string()
+}
+
+pub fn effective_default_hub_url() -> String {
+    let runtime = env::var("IDLE_HUB_SERVER_URL").ok();
+    resolve_default_hub_url(runtime.as_deref(), compile_time_default_hub_url())
+}
+
+pub fn version_string() -> String {
+    format!(
+        "{} {} ({})",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        compile_time_git_sha()
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulingPolicy {
@@ -84,16 +125,14 @@ pub struct AppConfig {
     pub capture_browser_url_for_testing: bool,
     pub skip_activation_for_testing: bool,
     pub show_help: bool,
+    pub show_version: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         let state_dir = default_state_dir();
         let db_path = state_dir.join(DEFAULT_DB_FILENAME);
-        let hub_url = env::var("IDLE_HUB_SERVER_URL")
-            .ok()
-            .and_then(|v| validate_hub_url(&v).ok())
-            .unwrap_or_else(|| DEFAULT_HUB_URL.to_string());
+        let hub_url = effective_default_hub_url();
         Self {
             state_dir,
             db_path,
@@ -110,6 +149,7 @@ impl Default for AppConfig {
             capture_browser_url_for_testing: false,
             skip_activation_for_testing: false,
             show_help: false,
+            show_version: false,
         }
     }
 }
@@ -127,6 +167,10 @@ impl AppConfig {
             match arg.as_str() {
                 "-h" | "--help" => {
                     config.show_help = true;
+                    return Ok(config);
+                }
+                "-V" | "--version" => {
+                    config.show_version = true;
                     return Ok(config);
                 }
                 "--state-dir" => {
@@ -192,6 +236,9 @@ impl AppConfig {
                 "--skip-activation-for-testing" => {
                     config.skip_activation_for_testing = true;
                 }
+                other if other.starts_with("-psn_") => {
+                    // Argumento legado do LaunchServices do macOS ao abrir bundles .app.
+                }
                 other => {
                     return Err(format!(
                         "argumento desconhecido '{other}' (use --help para ver as opções)"
@@ -209,7 +256,7 @@ impl AppConfig {
 Opções:
   --state-dir <dir>                  Diretório de dados locais (padrão: ~/Library/Application Support/IdleHub)
   --db-path <arquivo>                Caminho explícito do banco SQLite local
-  --hub-url <url>                    Endereço base do servidor do Idle Hub (padrão: IDLE_HUB_SERVER_URL ou http://127.0.0.1:3000)
+  --hub-url <url>                    Endereço base do servidor do Idle Hub (padrão: IDLE_HUB_SERVER_URL, IDLE_HUB_DEFAULT_URL de compilação ou http://127.0.0.1:3000)
   --keychain-service <serviço>       Identificador de serviço nas Chaves do macOS (padrão: com.idlehub.macos.device-link)
   --device-name <nome>               Nome deste Mac exibido ao vincular
   --scheduling-policy <política>     WKInactiveSchedulingPolicy: none | throttle | suspend (padrão: none)
@@ -221,6 +268,7 @@ Opções:
   --trust-loopback-tls-for-testing   Aceita certificado TLS local apenas em 127.0.0.1/localhost para testes E2E
   --capture-browser-url-for-testing  Captura a URL de vínculo sem abrir aba no navegador externo em testes E2E
   --skip-activation-for-testing      Ignora tela inicial de ativação apenas em suítes locais de regressão
+  -V, --version                      Mostra a versão e o SHA embutido
   -h, --help                         Mostra esta ajuda"
     }
 }
@@ -366,5 +414,47 @@ mod tests {
             "http://remoto.example.com".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn resolves_default_hub_url_with_runtime_compile_time_and_fallback_precedence() {
+        assert_eq!(
+            resolve_default_hub_url(
+                Some("https://runtime.example.com/"),
+                Some("https://compiled.example.com/")
+            ),
+            "https://runtime.example.com"
+        );
+        assert_eq!(
+            resolve_default_hub_url(None, Some("https://compiled.example.com/")),
+            "https://compiled.example.com"
+        );
+        assert_eq!(
+            resolve_default_hub_url(
+                Some("http://inseguro.example.com"),
+                Some("https://compiled.example.com")
+            ),
+            "https://compiled.example.com"
+        );
+        assert_eq!(
+            resolve_default_hub_url(None, Some("http://inseguro.example.com")),
+            DEFAULT_HUB_URL
+        );
+        assert_eq!(resolve_default_hub_url(None, None), DEFAULT_HUB_URL);
+    }
+
+    #[test]
+    fn parses_version_flag_and_ignores_macos_psn_argument() {
+        let cfg = AppConfig::from_args(["idle-hub".into(), "--version".into()]).unwrap();
+        assert!(cfg.show_version);
+        assert!(!cfg.show_help);
+        assert!(version_string().starts_with("idle-hub "));
+
+        let short_cfg = AppConfig::from_args(["idle-hub".into(), "-V".into()]).unwrap();
+        assert!(short_cfg.show_version);
+
+        let psn_cfg = AppConfig::from_args(["idle-hub".into(), "-psn_0_123456".into()]).unwrap();
+        assert!(!psn_cfg.show_help);
+        assert!(!psn_cfg.show_version);
     }
 }

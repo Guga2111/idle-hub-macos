@@ -4,12 +4,18 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>pt-BR</string>
+    <key>CFBundleDisplayName</key>
+    <string>Idle Hub</string>
     <key>CFBundleExecutable</key>
     <string>idle-hub</string>
     <key>CFBundleIdentifier</key>
     <string>com.idlehub.macos</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>pt-BR</string>
+    </array>
     <key>CFBundleName</key>
     <string>Idle Hub</string>
     <key>CFBundlePackageType</key>
@@ -18,9 +24,19 @@
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.games</string>
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Idle Hub. Todos os direitos reservados.</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSAppTransportSecurity</key>
     <dict>

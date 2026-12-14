@@ -1241,11 +1241,22 @@ pub fn sanitize_device_name(raw: Option<&str>) -> String {
 pub fn default_mac_device_name() -> String {
     #[cfg(target_os = "macos")]
     {
-        let host = objc2_foundation::NSProcessInfo::processInfo()
-            .hostName()
-            .to_string();
-        let friendly = host.strip_suffix(".local").unwrap_or(&host).trim();
-        sanitize_device_name(Some(friendly))
+        // Usa gethostname(3) (leitura direta do kernel via sysctl) em vez de
+        // NSProcessInfo.hostName (que aciona NSHost/CFNetwork + mDNS e pode
+        // bloquear a thread principal por ~35s em bundles .app no macOS 15+).
+        extern "C" {
+            fn gethostname(name: *mut std::ffi::c_char, namelen: usize) -> std::ffi::c_int;
+        }
+        let mut buf = [0u8; 256];
+        let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(raw) = std::str::from_utf8(&buf[..len]) {
+                let friendly = raw.strip_suffix(".local").unwrap_or(raw).trim();
+                return sanitize_device_name(Some(friendly));
+            }
+        }
+        "Mac".to_string()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1788,5 +1799,13 @@ mod tests {
         assert!(store.load().unwrap().is_none());
         assert_eq!(mgr.state().status_key(), "unlinked");
         assert!(!mgr.allows_game_usage());
+    }
+
+    #[test]
+    fn default_mac_device_name_is_non_empty_and_strips_local_suffix() {
+        let name = default_mac_device_name();
+        assert!(!name.trim().is_empty());
+        assert!(!name.ends_with(".local"));
+        assert!(!name.chars().any(|c| c.is_control()));
     }
 }

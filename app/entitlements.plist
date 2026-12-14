@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Entitlements de Hardened Runtime para distribuição Developer ID do Idle Hub fora da Mac App Store.
+
+  - com.apple.security.cs.allow-jit: permite JIT (MAP_JIT) compatível com WebKit/JavaScriptCore sob Hardened Runtime.
+  - com.apple.security.network.client: conexões de saída HTTPS (jogos em WKWebView e API do Idle Hub via NSURLSession).
+  - com.apple.security.network.server: listener loopback efêmero (127.0.0.1:<porta>/callback) durante o vínculo do Mac pelo navegador padrão.
+
+  Nota sobre Keychain (Chaves do macOS):
+  O Idle Hub armazena a credencial de vínculo no login Keychain tradicional (kSecClassGenericPassword sem
+  kSecUseDataProtectionKeychain) em um app não-sandboxed assinado com Developer ID. O entitlement restrito
+  keychain-access-groups é intencionalmente omitido (ele exigiria provisioning profile embutido e causaria
+  rejeição pelo AMFI sem perfil). Com assinatura Developer ID estável, o macOS preserva o acesso silencioso
+  ao item do Keychain entre atualizações pelo Designated Requirement do certificado.
+-->
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.network.server</key>
+    <true/>
+</dict>
+</plist>
