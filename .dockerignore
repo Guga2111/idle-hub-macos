@@ -9,9 +9,12 @@ scripts/
 # App nativo macOS (não faz parte do container do servidor)
 app/
 
-# Artefatos de compilação Rust
+# Artefatos de compilação Rust e empacotamento macOS
 target/
 server/target/
+dist/
+*.dmg
+*.dmg.sha256
 
 # Segredos e variáveis locais
 .env

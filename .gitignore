@@ -3,6 +3,17 @@
 /server/target/
 target/
 
+# macOS packaging & release artifacts
+/dist/
+*.dmg
+*.dmg.sha256
+*.pkg
+*.p12
+*.p8
+*.cer
+*.mobileprovision
+*.provisionprofile
+
 # Local environment secrets
 .env
 .env.*
