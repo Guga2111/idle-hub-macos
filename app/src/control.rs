@@ -79,6 +79,13 @@ pub enum ControlCommand {
         account_id: String,
         script: String,
     },
+    StartDeviceLink {
+        hub_url: Option<String>,
+        device_name: Option<String>,
+    },
+    CancelDeviceLink,
+    VerifyDeviceLink,
+    UnlinkDevice,
     Quit,
 }
 
@@ -346,5 +353,24 @@ mod tests {
                 limit: Some(25)
             }
         ));
+
+        let start_link: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"start_device_link","hub_url":"http://127.0.0.1:3000","device_name":"Mac Test"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            start_link,
+            ControlCommand::StartDeviceLink {
+                hub_url: Some(ref u),
+                device_name: Some(ref n)
+            } if u == "http://127.0.0.1:3000" && n == "Mac Test"
+        ));
+
+        let verify_link: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"verify_device_link"}"#).unwrap();
+        assert!(matches!(verify_link, ControlCommand::VerifyDeviceLink));
+
+        let unlink: ControlCommand = serde_json::from_str(r#"{"cmd":"unlink_device"}"#).unwrap();
+        assert!(matches!(unlink, ControlCommand::UnlinkDevice));
     }
 }

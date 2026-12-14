@@ -2,7 +2,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,16 @@ use uuid::Uuid;
 
 use crate::config::{AppConfig, SchedulingPolicy, WindowState};
 use crate::control::{ControlCommand, ControlEnvelope, ControlResponse, ControlServer};
+use crate::device_link::{
+    execute_callback_exchange, ActivationManager, ActivationState, CallbackHttpReply,
+    LoopbackCallbackListener, PendingLinkAttempt, PreparedLinkStart,
+};
 use crate::hub::{HubManager, SelectOutcome};
+use crate::hub_client::{
+    DeviceStatusOutcome, HubApiClient, HubApiError, NsUrlSessionHubClient, StartDeviceLinkRequest,
+    StartDeviceLinkResponse,
+};
+use crate::keychain::{DeviceCredentialStore, MacOsKeychainStore, StoredDeviceCredential};
 use crate::layout::{
     compute_grid_tile_rects, compute_webview_visibility, select_grid_account_ids, RectF,
     MAX_GRID_TILES,
@@ -52,8 +61,11 @@ use crate::recovery::{
 
 const SIDEBAR_WIDTH: f64 = 276.0;
 const SIDEBAR_HEADER_HEIGHT: f64 = 128.0;
+const SIDEBAR_FOOTER_HEIGHT: f64 = 72.0;
 const NEW_TAB_CARD_WIDTH: f64 = 540.0;
 const NEW_TAB_CARD_HEIGHT: f64 = 420.0;
+const ACTIVATION_CARD_WIDTH: f64 = 560.0;
+const ACTIVATION_CARD_HEIGHT: f64 = 440.0;
 const GRID_PADDING: f64 = 8.0;
 const GRID_GAP: f64 = 8.0;
 const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
@@ -79,6 +91,7 @@ extern "C" fn drain_commands_on_main(_ctx: *mut c_void) {
     ACTIVE_DELEGATE.with(|slot| {
         if let Some(delegate) = slot.borrow().as_ref() {
             delegate.drain_control_commands();
+            delegate.drain_link_events();
         }
     });
 }
@@ -158,6 +171,41 @@ struct NewTabControls {
     submit_button: Retained<NSButton>,
 }
 
+enum LinkUiEvent {
+    LinkStarted {
+        attempt_id: u64,
+        prepared: PreparedLinkStart,
+        result: Result<StartDeviceLinkResponse, HubApiError>,
+        reply_tx: Option<mpsc::Sender<ControlResponse>>,
+    },
+    CallbackCompleted {
+        attempt_id: u64,
+        result: Result<StoredDeviceCredential, String>,
+    },
+    VerificationCompleted {
+        credential: StoredDeviceCredential,
+        outcome: Result<DeviceStatusOutcome, HubApiError>,
+        reply_tx: Option<mpsc::Sender<ControlResponse>>,
+    },
+    UnlinkCompleted {
+        result: Result<(), String>,
+        reply_tx: Option<mpsc::Sender<ControlResponse>>,
+    },
+}
+
+struct ActivationControls {
+    overlay: Retained<NSView>,
+    card: Retained<NSBox>,
+    heading_label: Retained<NSTextField>,
+    subtitle_label: Retained<NSTextField>,
+    hub_url_field: Retained<NSTextField>,
+    device_name_field: Retained<NSTextField>,
+    status_box: Retained<NSBox>,
+    status_label: Retained<NSTextField>,
+    link_button: Retained<NSButton>,
+    cancel_button: Retained<NSButton>,
+}
+
 struct SidebarControls {
     subtitle_label: Retained<NSTextField>,
     add_button: Retained<NSButton>,
@@ -165,6 +213,9 @@ struct SidebarControls {
     grid_mode_button: Retained<NSButton>,
     history_button: Retained<NSButton>,
     scroll_view: Retained<NSScrollView>,
+    account_status_label: Retained<NSTextField>,
+    verify_link_button: Retained<NSButton>,
+    unlink_button: Retained<NSButton>,
 }
 
 struct MenuControls {
@@ -178,11 +229,18 @@ struct RuntimeContext {
     config: AppConfig,
     hub: HubManager,
     command_rx: mpsc::Receiver<ControlEnvelope>,
+    link_event_tx: mpsc::Sender<LinkUiEvent>,
+    link_event_rx: mpsc::Receiver<LinkUiEvent>,
     _control_server: Option<ControlServer>,
 }
 
 struct AppDelegateIvars {
     context: RefCell<Option<RuntimeContext>>,
+    activation: RefCell<ActivationManager>,
+    skip_activation: Cell<bool>,
+    link_listener: RefCell<Option<LoopbackCallbackListener>>,
+    active_callback_attempt: Arc<Mutex<Option<(u64, PendingLinkAttempt)>>>,
+    next_link_attempt_id: Cell<u64>,
     recovery: RefCell<RecoveryManager>,
     notifier: RefCell<Option<MacOsNotificationCenter>>,
     retry_timers: RefCell<HashMap<Uuid, ScheduledRetryTimer>>,
@@ -194,6 +252,7 @@ struct AppDelegateIvars {
     grid_tiles: OnceCell<Vec<GridTileControls>>,
     new_tab_controls: OnceCell<NewTabControls>,
     history_controls: OnceCell<HistoryControls>,
+    activation_controls: OnceCell<ActivationControls>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
     status_menu_actions: RefCell<Vec<(String, isize)>>,
@@ -708,6 +767,26 @@ define_class!(
             self.handle_system_wake();
         }
 
+        #[unsafe(method(startDeviceLink:))]
+        fn action_start_device_link(&self, _sender: Option<&AnyObject>) {
+            self.handle_activation_primary_action();
+        }
+
+        #[unsafe(method(cancelDeviceLink:))]
+        fn action_cancel_device_link(&self, _sender: Option<&AnyObject>) {
+            self.cancel_device_link_flow();
+        }
+
+        #[unsafe(method(verifyDeviceLink:))]
+        fn action_verify_device_link(&self, _sender: Option<&AnyObject>) {
+            self.spawn_verify_device_link(None);
+        }
+
+        #[unsafe(method(unlinkDevice:))]
+        fn action_unlink_device(&self, _sender: Option<&AnyObject>) {
+            self.spawn_unlink_device(None);
+        }
+
         #[unsafe(method(quitApp:))]
         fn action_quit_app(&self, _sender: Option<&AnyObject>) {
             let defer = self.ivars().defer_quit_terminate.get();
@@ -717,14 +796,24 @@ define_class!(
 );
 
 impl AppDelegate {
-    fn new(mtm: MainThreadMarker, context: RuntimeContext) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        context: RuntimeContext,
+        activation: ActivationManager,
+    ) -> Retained<Self> {
         let initial_window_state = context.config.initial_window_state;
+        let skip_activation = context.config.skip_activation_for_testing;
         let initial_view_mode = context.hub.view_mode();
         let initial_showing_new_tab = context.hub.selected_account_id().is_none();
         let recovery_config = RecoveryConfig::new(context.config.reconnect_backoff_ms.clone());
 
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
             context: RefCell::new(Some(context)),
+            activation: RefCell::new(activation),
+            skip_activation: Cell::new(skip_activation),
+            link_listener: RefCell::new(None),
+            active_callback_attempt: Arc::new(Mutex::new(None)),
+            next_link_attempt_id: Cell::new(1),
             recovery: RefCell::new(RecoveryManager::new(recovery_config)),
             notifier: RefCell::new(None),
             retry_timers: RefCell::new(HashMap::new()),
@@ -736,6 +825,7 @@ impl AppDelegate {
             grid_tiles: OnceCell::new(),
             new_tab_controls: OnceCell::new(),
             history_controls: OnceCell::new(),
+            activation_controls: OnceCell::new(),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
             status_menu_actions: RefCell::new(Vec::new()),
@@ -794,18 +884,22 @@ impl AppDelegate {
         self.setup_status_item(mtm);
         self.setup_window(mtm);
 
-        for account in &restored_active_accounts {
-            let game_name = group_names
-                .get(&account.group_id)
-                .map(String::as_str)
-                .unwrap_or("Jogo");
-            self.create_webview_for_account(mtm, account, game_name, config.scheduling_policy);
+        let activation_ready = self.activation_allows_games();
+        if activation_ready {
+            for account in &restored_active_accounts {
+                let game_name = group_names
+                    .get(&account.group_id)
+                    .map(String::as_str)
+                    .unwrap_or("Jogo");
+                self.create_webview_for_account(mtm, account, game_name, config.scheduling_policy);
+            }
         }
 
         let has_selected = self.current_selected_account_id().is_some();
         self.ivars().showing_new_tab.set(!has_selected);
         self.ivars().showing_history.set(false);
 
+        self.sync_activation_ui();
         self.sync_activity_assertion();
         self.sync_view_mode_controls();
         self.rebuild_sidebar();
@@ -814,6 +908,12 @@ impl AppDelegate {
         self.update_window_title();
         self.apply_window_state(config.initial_window_state);
         self.focus_active_surface();
+
+        // Verificação assíncrona em segundo plano: não bloqueia a abertura offline dos jogos,
+        // mas detecta revogação explícita quando o servidor do hub estiver acessível.
+        if activation_ready && !self.ivars().skip_activation.get() {
+            self.spawn_verify_device_link(None);
+        }
 
         if let Some(secs) = config.auto_exit_secs {
             thread::spawn(move || {
@@ -830,6 +930,25 @@ impl AppDelegate {
         // Menu da aplicação (Idle Hub)
         let app_menu_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Idle Hub"));
+        let verify_link_item = self.make_menu_item(
+            mtm,
+            "Verificar vínculo do Mac",
+            sel!(verifyDeviceLink:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        app_menu.addItem(&verify_link_item);
+        let unlink_item = self.make_menu_item(
+            mtm,
+            "Desvincular este Mac",
+            sel!(unlinkDevice:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        app_menu.addItem(&unlink_item);
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit_item = self.make_menu_item(
             mtm,
             "Sair do Idle Hub",
@@ -1490,10 +1609,10 @@ impl AppDelegate {
 
         // Lista rolável da sidebar (grupos de jogos e contas)
         let scroll_rect = NSRect::new(
-            NSPoint::new(0.0, 0.0),
+            NSPoint::new(0.0, SIDEBAR_FOOTER_HEIGHT),
             NSSize::new(
                 SIDEBAR_WIDTH,
-                (root_bounds.size.height - SIDEBAR_HEADER_HEIGHT).max(100.0),
+                (root_bounds.size.height - SIDEBAR_HEADER_HEIGHT - SIDEBAR_FOOTER_HEIGHT).max(80.0),
             ),
         );
         let scroll_view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), scroll_rect);
@@ -1506,6 +1625,70 @@ impl AppDelegate {
         scroll_view.setDrawsBackground(false);
         sidebar_box.addSubview(&scroll_view);
 
+        // Rodapé da sidebar com estado do vínculo do Mac (Keychain / modo local / revogado)
+        let footer = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(SIDEBAR_WIDTH, SIDEBAR_FOOTER_HEIGHT),
+            ),
+        );
+        footer.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+
+        let footer_sep = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, SIDEBAR_FOOTER_HEIGHT - 1.0),
+                NSSize::new(SIDEBAR_WIDTH, 1.0),
+            ),
+        );
+        footer_sep.setBoxType(NSBoxType::Separator);
+        footer_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        footer.addSubview(&footer_sep);
+
+        let account_status_label = make_label(
+            mtm,
+            "○ Mac não vinculado",
+            NSRect::new(
+                NSPoint::new(12.0, 44.0),
+                NSSize::new(SIDEBAR_WIDTH - 24.0, 18.0),
+            ),
+            &NSFont::systemFontOfSize(11.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        account_status_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        footer.addSubview(&account_status_label);
+
+        let verify_link_button = self.make_button(
+            mtm,
+            "Verificar hub",
+            NSRect::new(NSPoint::new(12.0, 10.0), NSSize::new(120.0, 24.0)),
+            sel!(verifyDeviceLink:),
+            -1,
+        );
+        verify_link_button.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        verify_link_button.setToolTip(Some(ns_string!(
+            "Consultar status do vínculo deste Mac no servidor do Idle Hub"
+        )));
+        footer.addSubview(&verify_link_button);
+
+        let unlink_button = self.make_button(
+            mtm,
+            "Desvincular",
+            NSRect::new(
+                NSPoint::new(SIDEBAR_WIDTH - 114.0, 10.0),
+                NSSize::new(102.0, 24.0),
+            ),
+            sel!(unlinkDevice:),
+            -1,
+        );
+        unlink_button.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        unlink_button.setToolTip(Some(ns_string!(
+            "Remover credencial deste Mac das Chaves do macOS e desvincular"
+        )));
+        footer.addSubview(&unlink_button);
+
+        sidebar_box.addSubview(&footer);
         root_view.addSubview(&sidebar_box);
 
         // Divisor vertical entre sidebar e área principal
@@ -1570,6 +1753,11 @@ impl AppDelegate {
         history_controls.overlay.setHidden(true);
         main_area.addSubview(&history_controls.overlay);
 
+        // Painel nativo de Ativação / Vínculo do Mac via navegador padrão (primeiro uso ou revogado)
+        let activation_controls = self.build_activation_panel(mtm, main_area.bounds());
+        activation_controls.overlay.setHidden(true);
+        main_area.addSubview(&activation_controls.overlay);
+
         // Cadeia inicial de keyView para navegação por teclado
         unsafe {
             add_button.setNextKeyView(Some(&focus_mode_button));
@@ -1586,6 +1774,9 @@ impl AppDelegate {
             grid_mode_button,
             history_button,
             scroll_view,
+            account_status_label,
+            verify_link_button,
+            unlink_button,
         });
         let _ = self.ivars().main_area.set(main_area);
         let _ = self.ivars().game_container.set(game_container);
@@ -1593,6 +1784,7 @@ impl AppDelegate {
         let _ = self.ivars().grid_tiles.set(grid_tiles);
         let _ = self.ivars().new_tab_controls.set(new_tab_controls);
         let _ = self.ivars().history_controls.set(history_controls);
+        let _ = self.ivars().activation_controls.set(activation_controls);
         let _ = self.ivars().window.set(window);
     }
 
@@ -1960,6 +2152,876 @@ impl AppDelegate {
         }
     }
 
+    fn build_activation_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> ActivationControls {
+        let overlay = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        overlay.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+
+        let card_x = ((bounds.size.width - ACTIVATION_CARD_WIDTH) * 0.5).max(24.0);
+        let card_y = ((bounds.size.height - ACTIVATION_CARD_HEIGHT) * 0.5).max(24.0);
+        let card = make_custom_box(
+            mtm,
+            NSRect::new(
+                NSPoint::new(card_x, card_y),
+                NSSize::new(ACTIVATION_CARD_WIDTH, ACTIVATION_CARD_HEIGHT),
+            ),
+            &NSColor::controlBackgroundColor(),
+            12.0,
+        );
+        card.setBorderWidth(1.0);
+        card.setBorderColor(&NSColor::separatorColor());
+
+        let content_w = ACTIVATION_CARD_WIDTH - 48.0;
+
+        let heading_label = make_label(
+            mtm,
+            "Vincular este Mac ao Idle Hub",
+            NSRect::new(NSPoint::new(24.0, 386.0), NSSize::new(content_w, 26.0)),
+            &NSFont::boldSystemFontOfSize(19.0),
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&heading_label);
+
+        let subtitle_label = make_wrapping_label(
+            mtm,
+            "No primeiro uso, o Idle Hub abre seu navegador padrão para entrar ou criar sua conta e salvar a credencial localmente nas Chaves do macOS (Keychain). Depois de ativado, seus jogos continuam funcionando mesmo se o servidor do hub estiver indisponível.",
+            NSRect::new(NSPoint::new(24.0, 316.0), NSSize::new(content_w, 64.0)),
+            &NSFont::systemFontOfSize(12.5),
+            &NSColor::secondaryLabelColor(),
+        );
+        card.addSubview(&subtitle_label);
+
+        let medium_label_font =
+            unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
+
+        let hub_url_label = make_label(
+            mtm,
+            "Servidor do Idle Hub",
+            NSRect::new(NSPoint::new(24.0, 286.0), NSSize::new(content_w, 18.0)),
+            &medium_label_font,
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&hub_url_label);
+
+        let initial_hub_url = self
+            .ivars()
+            .activation
+            .borrow()
+            .configured_hub_url()
+            .to_string();
+        let hub_url_field = make_input_field(
+            mtm,
+            "https://hub.exemplo.com ou http://127.0.0.1:3000",
+            NSRect::new(NSPoint::new(24.0, 254.0), NSSize::new(content_w, 28.0)),
+        );
+        hub_url_field.setStringValue(&NSString::from_str(&initial_hub_url));
+        card.addSubview(&hub_url_field);
+
+        let device_label = make_label(
+            mtm,
+            "Nome deste Mac",
+            NSRect::new(NSPoint::new(24.0, 222.0), NSSize::new(content_w, 18.0)),
+            &medium_label_font,
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&device_label);
+
+        let initial_device_name = self
+            .ivars()
+            .activation
+            .borrow()
+            .configured_device_name()
+            .to_string();
+        let device_name_field = make_input_field(
+            mtm,
+            "Ex.: MacBook Pro de Trabalho",
+            NSRect::new(NSPoint::new(24.0, 190.0), NSSize::new(content_w, 28.0)),
+        );
+        device_name_field.setStringValue(&NSString::from_str(&initial_device_name));
+        card.addSubview(&device_name_field);
+
+        let status_box = make_custom_box(
+            mtm,
+            NSRect::new(NSPoint::new(24.0, 74.0), NSSize::new(content_w, 98.0)),
+            &NSColor::controlAccentColor().colorWithAlphaComponent(0.10),
+            8.0,
+        );
+        status_box.setBorderWidth(1.0);
+        status_box.setBorderColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.40));
+        status_box.setHidden(true);
+
+        let status_label = make_wrapping_label(
+            mtm,
+            "",
+            NSRect::new(
+                NSPoint::new(12.0, 10.0),
+                NSSize::new(content_w - 24.0, 78.0),
+            ),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::labelColor(),
+        );
+        status_box.addSubview(&status_label);
+        card.addSubview(&status_box);
+
+        let link_button = self.make_button(
+            mtm,
+            "Vincular no navegador padrão",
+            NSRect::new(
+                NSPoint::new(ACTIVATION_CARD_WIDTH - 246.0, 20.0),
+                NSSize::new(222.0, 34.0),
+            ),
+            sel!(startDeviceLink:),
+            -1,
+        );
+        link_button.setKeyEquivalent(ns_string!("\r"));
+        card.addSubview(&link_button);
+
+        let cancel_button = self.make_button(
+            mtm,
+            "Cancelar tentativa",
+            NSRect::new(
+                NSPoint::new(ACTIVATION_CARD_WIDTH - 404.0, 20.0),
+                NSSize::new(148.0, 34.0),
+            ),
+            sel!(cancelDeviceLink:),
+            -1,
+        );
+        cancel_button.setKeyEquivalent(ns_string!("\u{1b}"));
+        cancel_button.setHidden(true);
+        card.addSubview(&cancel_button);
+
+        unsafe {
+            hub_url_field.setNextKeyView(Some(&device_name_field));
+            device_name_field.setNextKeyView(Some(&cancel_button));
+            cancel_button.setNextKeyView(Some(&link_button));
+            link_button.setNextKeyView(Some(&hub_url_field));
+        }
+
+        overlay.addSubview(&card);
+
+        ActivationControls {
+            overlay,
+            card,
+            heading_label,
+            subtitle_label,
+            hub_url_field,
+            device_name_field,
+            status_box,
+            status_label,
+            link_button,
+            cancel_button,
+        }
+    }
+
+    fn activation_allows_games(&self) -> bool {
+        self.ivars().skip_activation.get() || self.ivars().activation.borrow().allows_game_usage()
+    }
+
+    fn stop_link_listener(&self) {
+        if let Ok(mut guard) = self.ivars().active_callback_attempt.lock() {
+            *guard = None;
+        }
+        if let Some(mut listener) = self.ivars().link_listener.borrow_mut().take() {
+            listener.stop();
+        }
+    }
+
+    fn open_url_in_default_browser(&self, url_str: &str) -> (Option<String>, bool) {
+        let capture_only = self
+            .ivars()
+            .context
+            .borrow()
+            .as_ref()
+            .is_some_and(|ctx| ctx.config.capture_browser_url_for_testing);
+        let ns_url_str = NSString::from_str(url_str);
+        let Some(ns_url) = NSURL::URLWithString(&ns_url_str) else {
+            return (None, false);
+        };
+        let ws = NSWorkspace::sharedWorkspace();
+        let default_app_path = ws
+            .URLForApplicationToOpenURL(&ns_url)
+            .and_then(|u| u.path())
+            .map(|p| p.to_string());
+        let opened = if capture_only {
+            true
+        } else {
+            ws.openURL(&ns_url)
+        };
+        (default_app_path, opened)
+    }
+
+    fn handle_activation_primary_action(&self) {
+        let existing_auth_url = {
+            let act = self.ivars().activation.borrow();
+            match act.state() {
+                ActivationState::Linking {
+                    authorization_url, ..
+                } => Some(authorization_url.clone()),
+                _ => None,
+            }
+        };
+
+        if let Some(url) = existing_auth_url {
+            let (app_path, opened) = self.open_url_in_default_browser(&url);
+            self.ivars()
+                .activation
+                .borrow_mut()
+                .set_browser_launch_info(app_path, url, opened);
+            self.sync_activation_ui();
+            return;
+        }
+
+        let (hub_url, device_name) = match self.ivars().activation_controls.get() {
+            Some(controls) => (
+                Some(controls.hub_url_field.stringValue().to_string()),
+                Some(controls.device_name_field.stringValue().to_string()),
+            ),
+            None => (None, None),
+        };
+        self.start_device_link_flow(hub_url, device_name, None);
+    }
+
+    fn start_device_link_flow(
+        &self,
+        hub_url: Option<String>,
+        device_name: Option<String>,
+        reply_tx: Option<mpsc::Sender<ControlResponse>>,
+    ) {
+        self.stop_link_listener();
+
+        let (link_event_tx, store, hub_client) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::err("RuntimeContext indisponível"));
+                }
+                return;
+            };
+            let act = self.ivars().activation.borrow();
+            (ctx.link_event_tx.clone(), act.store(), act.hub_client())
+        };
+
+        let attempt_id = self.ivars().next_link_attempt_id.get();
+        self.ivars().next_link_attempt_id.set(attempt_id + 1);
+
+        let active_attempt_arc = Arc::clone(&self.ivars().active_callback_attempt);
+        let cb_event_tx = link_event_tx.clone();
+        let cb_hub_client = Arc::clone(&hub_client);
+        let cb_store = Arc::clone(&store);
+
+        let listener = match LoopbackCallbackListener::start(move |params| {
+            let active = active_attempt_arc.lock().ok().and_then(|g| g.clone());
+            let Some((expected_attempt_id, attempt)) = active else {
+                return (
+                    CallbackHttpReply {
+                        status_code: 400,
+                        title: "Tentativa encerrada".to_string(),
+                        heading: "Nenhuma tentativa de vínculo ativa".to_string(),
+                        message:
+                            "Esta tentativa de vínculo já foi concluída ou cancelada no aplicativo."
+                                .to_string(),
+                    },
+                    true,
+                );
+            };
+            if expected_attempt_id != attempt_id {
+                return (
+                    CallbackHttpReply {
+                        status_code: 400,
+                        title: "Tentativa expirada".to_string(),
+                        heading: "Tentativa substituída".to_string(),
+                        message: "Uma nova tentativa de vínculo foi iniciada no aplicativo."
+                            .to_string(),
+                    },
+                    true,
+                );
+            }
+
+            let (reply, ui_result, should_stop) =
+                execute_callback_exchange(&attempt, &params, &*cb_hub_client, &*cb_store);
+            if let Some(res) = ui_result {
+                if let Ok(mut guard) = active_attempt_arc.lock() {
+                    if guard.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+                        *guard = None;
+                    }
+                }
+                let _ = cb_event_tx.send(LinkUiEvent::CallbackCompleted {
+                    attempt_id,
+                    result: res,
+                });
+                wake_main_thread();
+            }
+            (reply, should_stop)
+        }) {
+            Ok(listener) => listener,
+            Err(err) => {
+                self.ivars()
+                    .activation
+                    .borrow_mut()
+                    .set_last_error(Some(err.clone()));
+                self.sync_activation_ui();
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::err(err));
+                }
+                return;
+            }
+        };
+
+        let redirect_uri = listener.redirect_uri().to_string();
+        let prepared = match self.ivars().activation.borrow().prepare_link_start(
+            hub_url.as_deref(),
+            device_name.as_deref(),
+            &redirect_uri,
+        ) {
+            Ok(prep) => prep,
+            Err(err) => {
+                let mut l = listener;
+                l.stop();
+                self.ivars()
+                    .activation
+                    .borrow_mut()
+                    .set_last_error(Some(err.clone()));
+                self.sync_activation_ui();
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::err(err));
+                }
+                return;
+            }
+        };
+
+        *self.ivars().link_listener.borrow_mut() = Some(listener);
+        self.ivars().activation.borrow_mut().set_last_error(None);
+        if let Some(controls) = self.ivars().activation_controls.get() {
+            controls.status_box.setHidden(false);
+            controls.status_label.setStringValue(ns_string!(
+                "Iniciando solicitação de vínculo no servidor do Idle Hub..."
+            ));
+        }
+
+        let start_req = StartDeviceLinkRequest {
+            code_challenge: prepared.pkce.code_challenge.clone(),
+            code_challenge_method: "S256".to_string(),
+            state: prepared.state.clone(),
+            redirect_uri: prepared.redirect_uri.clone(),
+            device_name: prepared.device_name.clone(),
+        };
+        let hub_url_clone = prepared.hub_url.clone();
+
+        thread::Builder::new()
+            .name("idle-hub-link-start".into())
+            .spawn(move || {
+                let result = hub_client.start_device_link(&hub_url_clone, &start_req);
+                let _ = link_event_tx.send(LinkUiEvent::LinkStarted {
+                    attempt_id,
+                    prepared,
+                    result,
+                    reply_tx,
+                });
+                wake_main_thread();
+            })
+            .ok();
+    }
+
+    fn cancel_device_link_flow(&self) {
+        self.stop_link_listener();
+        self.ivars().activation.borrow_mut().cancel_link();
+        self.sync_activation_ui();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+    }
+
+    fn spawn_verify_device_link(&self, reply_tx: Option<mpsc::Sender<ControlResponse>>) {
+        let (link_event_tx, store, hub_client) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::err("RuntimeContext indisponível"));
+                }
+                return;
+            };
+            let act = self.ivars().activation.borrow();
+            (ctx.link_event_tx.clone(), act.store(), act.hub_client())
+        };
+
+        let credential = match store.load() {
+            Ok(Some(cred)) => cred,
+            Ok(None) => {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::ok(self.build_status_json()));
+                }
+                return;
+            }
+            Err(err) => {
+                self.ivars()
+                    .activation
+                    .borrow_mut()
+                    .set_last_error(Some(err.to_string()));
+                self.sync_activation_ui();
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::err(err.to_string()));
+                }
+                return;
+            }
+        };
+
+        thread::Builder::new()
+            .name("idle-hub-link-verify".into())
+            .spawn(move || {
+                let outcome =
+                    hub_client.check_device_status(&credential.hub_url, &credential.device_token);
+                let _ = link_event_tx.send(LinkUiEvent::VerificationCompleted {
+                    credential,
+                    outcome,
+                    reply_tx,
+                });
+                wake_main_thread();
+            })
+            .ok();
+    }
+
+    fn spawn_unlink_device(&self, reply_tx: Option<mpsc::Sender<ControlResponse>>) {
+        self.stop_link_listener();
+
+        let (link_event_tx, store, hub_client) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::err("RuntimeContext indisponível"));
+                }
+                return;
+            };
+            let act = self.ivars().activation.borrow();
+            (ctx.link_event_tx.clone(), act.store(), act.hub_client())
+        };
+
+        thread::Builder::new()
+            .name("idle-hub-link-unlink".into())
+            .spawn(move || {
+                if let Ok(Some(cred)) = store.load() {
+                    let _ = hub_client.revoke_self_device(&cred.hub_url, &cred.device_token);
+                }
+                let result = store.delete().map_err(|err| {
+                    format!("Falha ao remover credencial das Chaves do macOS: {err}")
+                });
+                let _ = link_event_tx.send(LinkUiEvent::UnlinkCompleted { result, reply_tx });
+                wake_main_thread();
+            })
+            .ok();
+    }
+
+    fn drain_link_events(&self) {
+        let pending = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let mut items = Vec::new();
+            while let Ok(ev) = ctx.link_event_rx.try_recv() {
+                items.push(ev);
+            }
+            items
+        };
+
+        for event in pending {
+            self.handle_link_ui_event(event);
+        }
+    }
+
+    fn handle_link_ui_event(&self, event: LinkUiEvent) {
+        if self.ivars().is_terminating.get() {
+            return;
+        }
+        match event {
+            LinkUiEvent::LinkStarted {
+                attempt_id,
+                prepared,
+                result,
+                reply_tx,
+            } => {
+                if attempt_id + 1 != self.ivars().next_link_attempt_id.get() {
+                    if let Some(tx) = reply_tx {
+                        let _ = tx.send(ControlResponse::err(
+                            "Tentativa de vínculo substituída ou cancelada.",
+                        ));
+                    }
+                    return;
+                }
+                match result {
+                    Ok(start_resp) => {
+                        let applied = self
+                            .ivars()
+                            .activation
+                            .borrow_mut()
+                            .apply_started_link(&prepared, start_resp);
+                        match applied {
+                            Ok(attempt) => {
+                                let auth_url = attempt.authorization_url.clone();
+                                if let Ok(mut guard) = self.ivars().active_callback_attempt.lock() {
+                                    *guard = Some((attempt_id, attempt));
+                                }
+                                let (browser_path, opened) =
+                                    self.open_url_in_default_browser(&auth_url);
+                                self.ivars()
+                                    .activation
+                                    .borrow_mut()
+                                    .set_browser_launch_info(browser_path, auth_url, opened);
+                                if !opened {
+                                    self.ivars().activation.borrow_mut().set_last_error(Some(
+                                    "Não foi possível abrir o navegador padrão automaticamente."
+                                        .to_string(),
+                                ));
+                                }
+                                self.sync_activation_ui();
+                                self.rebuild_sidebar();
+                                self.relayout_views();
+                                self.rebuild_status_menu();
+                                self.update_window_title();
+                                if let Some(tx) = reply_tx {
+                                    let _ = tx.send(ControlResponse::ok(self.build_status_json()));
+                                }
+                            }
+                            Err(err) => {
+                                self.stop_link_listener();
+                                self.sync_activation_ui();
+                                if let Some(tx) = reply_tx {
+                                    let _ = tx.send(ControlResponse::err(err));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.stop_link_listener();
+                        let msg = err.to_string();
+                        self.ivars()
+                            .activation
+                            .borrow_mut()
+                            .set_last_error(Some(msg.clone()));
+                        self.sync_activation_ui();
+                        if let Some(tx) = reply_tx {
+                            let _ = tx.send(ControlResponse::err(msg));
+                        }
+                    }
+                }
+            }
+            LinkUiEvent::CallbackCompleted { attempt_id, result } => {
+                if attempt_id + 1 != self.ivars().next_link_attempt_id.get() {
+                    return;
+                }
+                self.stop_link_listener();
+                match result {
+                    Ok(credential) => {
+                        self.ivars()
+                            .activation
+                            .borrow_mut()
+                            .apply_completed_credential(credential);
+                        self.restore_active_webviews_after_activation();
+                        self.sync_activation_ui();
+                        self.sync_activity_assertion();
+                        self.sync_view_mode_controls();
+                        self.rebuild_sidebar();
+                        self.relayout_views();
+                        self.rebuild_status_menu();
+                        self.update_window_title();
+                        if self.ivars().window_state.get() == WindowState::Visible {
+                            self.apply_window_state(WindowState::Visible);
+                        }
+                    }
+                    Err(msg) => {
+                        self.ivars()
+                            .activation
+                            .borrow_mut()
+                            .apply_link_attempt_failure(msg);
+                        self.sync_activation_ui();
+                        self.rebuild_sidebar();
+                        self.relayout_views();
+                        self.rebuild_status_menu();
+                        self.update_window_title();
+                    }
+                }
+            }
+            LinkUiEvent::VerificationCompleted {
+                credential,
+                outcome,
+                reply_tx,
+            } => {
+                let new_state = self
+                    .ivars()
+                    .activation
+                    .borrow_mut()
+                    .apply_verification_result(credential, outcome);
+                if new_state.is_revoked() {
+                    self.ivars().showing_new_tab.set(false);
+                    self.ivars().showing_history.set(false);
+                }
+                self.sync_activation_ui();
+                self.rebuild_sidebar();
+                self.relayout_views();
+                self.rebuild_status_menu();
+                self.update_window_title();
+                if new_state.is_revoked() {
+                    self.focus_active_surface();
+                }
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ControlResponse::ok(self.build_status_json()));
+                }
+            }
+            LinkUiEvent::UnlinkCompleted { result, reply_tx } => match result {
+                Ok(()) => {
+                    // Encerra WebViews ativas em RAM mantendo os perfis salvos no SQLite.
+                    let ids: Vec<Uuid> = self.ivars().webviews.borrow().keys().copied().collect();
+                    for id in ids {
+                        self.destroy_webview(id);
+                    }
+                    self.ivars().activation.borrow_mut().apply_unlinked();
+                    self.ivars().showing_new_tab.set(false);
+                    self.ivars().showing_history.set(false);
+                    self.sync_activation_ui();
+                    self.sync_activity_assertion();
+                    self.rebuild_sidebar();
+                    self.relayout_views();
+                    self.rebuild_status_menu();
+                    self.update_window_title();
+                    self.focus_active_surface();
+                    if let Some(tx) = reply_tx {
+                        let _ = tx.send(ControlResponse::ok(self.build_status_json()));
+                    }
+                }
+                Err(err) => {
+                    self.ivars()
+                        .activation
+                        .borrow_mut()
+                        .set_last_error(Some(err.clone()));
+                    self.sync_activation_ui();
+                    if let Some(tx) = reply_tx {
+                        let _ = tx.send(ControlResponse::err(err));
+                    }
+                }
+            },
+        }
+    }
+
+    fn restore_active_webviews_after_activation(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let (active_accounts, group_names, policy, has_selected) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let groups = ctx.hub.sidebar_groups().unwrap_or_default();
+            let group_names: HashMap<Uuid, String> = groups
+                .iter()
+                .map(|g| (g.group.id, g.group.name.clone()))
+                .collect();
+            let active = ctx.hub.active_accounts().unwrap_or_default();
+            (
+                active,
+                group_names,
+                ctx.config.scheduling_policy,
+                ctx.hub.selected_account_id().is_some(),
+            )
+        };
+
+        for account in &active_accounts {
+            let game_name = group_names
+                .get(&account.group_id)
+                .map(String::as_str)
+                .unwrap_or("Jogo");
+            self.create_webview_for_account(mtm, account, game_name, policy);
+        }
+        self.ivars().showing_new_tab.set(!has_selected);
+        self.ivars().showing_history.set(false);
+    }
+
+    fn sync_activation_ui(&self) {
+        let snap = self.ivars().activation.borrow().snapshot();
+
+        if let Some(controls) = self.ivars().activation_controls.get() {
+            match snap.state.as_str() {
+                "revoked" => {
+                    controls
+                        .heading_label
+                        .setStringValue(ns_string!("Vínculo deste Mac revogado"));
+                    controls.subtitle_label.setStringValue(ns_string!(
+                        "O servidor do Idle Hub informou explicitamente que o vínculo deste Mac foi revogado na sua conta. Vincule este dispositivo novamente pelo navegador padrão para continuar."
+                    ));
+                    controls
+                        .link_button
+                        .setTitle(ns_string!("Vincular novamente no navegador"));
+                    controls.cancel_button.setHidden(true);
+                    controls.hub_url_field.setEditable(true);
+                    controls.device_name_field.setEditable(true);
+
+                    let mut msg = snap.revoked_reason.clone().unwrap_or_else(|| {
+                        "O vínculo deste Mac foi revogado na sua conta.".to_string()
+                    });
+                    if let Some(ref ts) = snap.revoked_at {
+                        msg.push_str(&format!("\nRevogado em: {ts}"));
+                    }
+                    controls
+                        .status_box
+                        .setFillColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.12));
+                    controls
+                        .status_box
+                        .setBorderColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.45));
+                    controls
+                        .status_label
+                        .setTextColor(Some(&NSColor::systemRedColor()));
+                    controls
+                        .status_label
+                        .setStringValue(&NSString::from_str(&msg));
+                    controls.status_box.setHidden(false);
+                }
+                "linking" => {
+                    controls
+                        .heading_label
+                        .setStringValue(ns_string!("Conclua o vínculo no navegador padrão"));
+                    controls.subtitle_label.setStringValue(ns_string!(
+                        "Abrimos seu navegador padrão para entrar ou criar conta e autorizar este Mac. Assim que você aprovar, a credencial será salva automaticamente nas Chaves do macOS."
+                    ));
+                    controls
+                        .link_button
+                        .setTitle(ns_string!("Abrir navegador novamente"));
+                    controls.cancel_button.setHidden(false);
+                    controls.hub_url_field.setEditable(false);
+                    controls.device_name_field.setEditable(false);
+
+                    let msg = if let Some(ref err) = snap.last_error {
+                        err.clone()
+                    } else {
+                        format!(
+                            "Aguardando aprovação no navegador padrão...\nRetorno local seguro: {}",
+                            snap.pending_redirect_uri.as_deref().unwrap_or("127.0.0.1")
+                        )
+                    };
+                    controls
+                        .status_box
+                        .setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.10));
+                    controls.status_box.setBorderColor(
+                        &NSColor::controlAccentColor().colorWithAlphaComponent(0.45),
+                    );
+                    controls
+                        .status_label
+                        .setTextColor(Some(&NSColor::labelColor()));
+                    controls
+                        .status_label
+                        .setStringValue(&NSString::from_str(&msg));
+                    controls.status_box.setHidden(false);
+                }
+                _ => {
+                    controls
+                        .heading_label
+                        .setStringValue(ns_string!("Vincular este Mac ao Idle Hub"));
+                    controls.subtitle_label.setStringValue(ns_string!(
+                        "No primeiro uso, o Idle Hub abre seu navegador padrão para entrar ou criar sua conta e salvar a credencial localmente nas Chaves do macOS (Keychain). Depois de ativado, seus jogos continuam funcionando mesmo se o servidor do hub estiver indisponível."
+                    ));
+                    controls
+                        .link_button
+                        .setTitle(ns_string!("Vincular no navegador padrão"));
+                    controls.cancel_button.setHidden(true);
+                    controls.hub_url_field.setEditable(true);
+                    controls.device_name_field.setEditable(true);
+
+                    if let Some(ref err) = snap.last_error {
+                        controls
+                            .status_box
+                            .setFillColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.12));
+                        controls.status_box.setBorderColor(
+                            &NSColor::systemRedColor().colorWithAlphaComponent(0.45),
+                        );
+                        controls
+                            .status_label
+                            .setTextColor(Some(&NSColor::systemRedColor()));
+                        controls
+                            .status_label
+                            .setStringValue(&NSString::from_str(err));
+                        controls.status_box.setHidden(false);
+                    } else {
+                        controls.status_box.setHidden(true);
+                    }
+                }
+            }
+        }
+
+        if let Some(sidebar) = self.ivars().sidebar_controls.get() {
+            match snap.state.as_str() {
+                "linked_verified" => {
+                    let email = snap.user_email.as_deref().unwrap_or("Conta vinculada");
+                    let text = format!("✓ {email}");
+                    sidebar
+                        .account_status_label
+                        .setStringValue(&NSString::from_str(&text));
+                    sidebar
+                        .account_status_label
+                        .setTextColor(Some(&NSColor::systemGreenColor()));
+                    sidebar
+                        .account_status_label
+                        .setToolTip(Some(&NSString::from_str(&format!(
+                            "Mac vinculado ({}) · credencial salva nas Chaves do macOS",
+                            snap.device_name
+                        ))));
+                    sidebar
+                        .verify_link_button
+                        .setTitle(ns_string!("Verificar hub"));
+                    sidebar.verify_link_button.setHidden(false);
+                    sidebar.unlink_button.setHidden(false);
+                }
+                "linked_offline" => {
+                    let email = snap.user_email.as_deref().unwrap_or("Ativado");
+                    let text = format!("◐ {email} · Modo local");
+                    sidebar
+                        .account_status_label
+                        .setStringValue(&NSString::from_str(&text));
+                    sidebar
+                        .account_status_label
+                        .setTextColor(Some(&NSColor::systemOrangeColor()));
+                    let tip = format!(
+                        "Servidor do Idle Hub indisponível ({}). Seus jogos continuam funcionando normalmente usando a credencial local no Keychain.",
+                        snap.unavailable_reason.as_deref().unwrap_or("sem conexão")
+                    );
+                    sidebar
+                        .account_status_label
+                        .setToolTip(Some(&NSString::from_str(&tip)));
+                    sidebar
+                        .verify_link_button
+                        .setTitle(ns_string!("Reconectar hub"));
+                    sidebar.verify_link_button.setHidden(false);
+                    sidebar.unlink_button.setHidden(false);
+                }
+                "revoked" => {
+                    sidebar
+                        .account_status_label
+                        .setStringValue(ns_string!("⚠ Vínculo revogado"));
+                    sidebar
+                        .account_status_label
+                        .setTextColor(Some(&NSColor::systemRedColor()));
+                    sidebar.verify_link_button.setHidden(true);
+                    sidebar.unlink_button.setHidden(true);
+                }
+                _ => {
+                    let text = if self.ivars().skip_activation.get() {
+                        "● Modo local de teste"
+                    } else if snap.state == "linking" {
+                        "◔ Vinculando no navegador..."
+                    } else {
+                        "○ Mac não vinculado"
+                    };
+                    sidebar
+                        .account_status_label
+                        .setStringValue(&NSString::from_str(text));
+                    sidebar
+                        .account_status_label
+                        .setTextColor(Some(&NSColor::secondaryLabelColor()));
+                    sidebar.verify_link_button.setHidden(true);
+                    sidebar.unlink_button.setHidden(true);
+                }
+            }
+        }
+    }
+
     fn make_button(
         &self,
         mtm: MainThreadMarker,
@@ -2062,6 +3124,7 @@ impl AppDelegate {
             return self.ivars().last_shutdown_closed_webviews.get();
         }
 
+        self.stop_link_listener();
         self.cancel_all_retry_timers();
         let _ = self.ivars().recovery.borrow_mut().on_app_shutdown();
 
@@ -2478,6 +3541,11 @@ impl AppDelegate {
     }
 
     fn open_history_panel(&self) {
+        if !self.activation_allows_games() {
+            self.relayout_views();
+            self.focus_active_surface();
+            return;
+        }
         self.ivars().showing_new_tab.set(false);
         self.ivars().showing_history.set(true);
         self.set_new_tab_error(None);
@@ -2846,6 +3914,12 @@ impl AppDelegate {
         mode: ViewMode,
         leave_new_tab_if_sessions_exist: bool,
     ) -> Result<ViewMode, String> {
+        if !self.activation_allows_games() {
+            return Err(
+                "Este Mac precisa estar vinculado ao Idle Hub antes de alternar a visualização."
+                    .into(),
+            );
+        }
         let updated = {
             let mut guard = self.ivars().context.borrow_mut();
             let Some(ctx) = guard.as_mut() else {
@@ -2891,6 +3965,9 @@ impl AppDelegate {
     }
 
     fn select_account_by_slot(&self, slot_index: usize) -> Result<Option<AccountProfile>, String> {
+        if !self.activation_allows_games() {
+            return Ok(None);
+        }
         let mtm = MainThreadMarker::from(self);
         let (selected, game_name, policy) = {
             let mut guard = self.ivars().context.borrow_mut();
@@ -2928,6 +4005,9 @@ impl AppDelegate {
     }
 
     fn select_adjacent_account(&self, forward: bool) -> Result<Option<AccountProfile>, String> {
+        if !self.activation_allows_games() {
+            return Ok(None);
+        }
         let mtm = MainThreadMarker::from(self);
         let (selected, game_name, policy) = {
             let mut guard = self.ivars().context.borrow_mut();
@@ -2965,6 +4045,11 @@ impl AppDelegate {
     }
 
     fn open_new_tab_panel(&self, prefill_group_id: Option<Uuid>) {
+        if !self.activation_allows_games() {
+            self.relayout_views();
+            self.focus_active_surface();
+            return;
+        }
         let prefill = prefill_group_id.and_then(|gid| {
             let guard = self.ivars().context.borrow();
             guard
@@ -3017,6 +4102,12 @@ impl AppDelegate {
     fn submit_current_new_tab_form(
         &self,
     ) -> Result<(crate::model::GameGroup, AccountProfile), String> {
+        if !self.activation_allows_games() {
+            return Err(
+                "Este Mac precisa ser vinculado à sua conta do Idle Hub antes de abrir jogos."
+                    .into(),
+            );
+        }
         let mtm = MainThreadMarker::from(self);
         let (raw_url, raw_game_name, raw_account_name) = {
             let Some(controls) = self.ivars().new_tab_controls.get() else {
@@ -3074,6 +4165,12 @@ impl AppDelegate {
     }
 
     fn select_or_activate_account(&self, account_id: Uuid) -> Result<AccountProfile, String> {
+        if !self.activation_allows_games() {
+            return Err(
+                "Este Mac precisa ser vinculado à sua conta do Idle Hub antes de abrir jogos."
+                    .into(),
+            );
+        }
         let mtm = MainThreadMarker::from(self);
         let (outcome, game_name, policy) = {
             let mut guard = self.ivars().context.borrow_mut();
@@ -3237,7 +4334,11 @@ impl AppDelegate {
             return;
         };
 
-        if self.ivars().showing_new_tab.get() {
+        if !self.activation_allows_games() {
+            if let Some(controls) = self.ivars().activation_controls.get() {
+                let _ = window.makeFirstResponder(Some(&controls.hub_url_field));
+            }
+        } else if self.ivars().showing_new_tab.get() {
             if let Some(controls) = self.ivars().new_tab_controls.get() {
                 let _ = window.makeFirstResponder(Some(&controls.url_field));
             }
@@ -3373,7 +4474,9 @@ impl AppDelegate {
     }
 
     fn current_main_view_mode_str(&self) -> &'static str {
-        if self.ivars().showing_new_tab.get() {
+        if !self.activation_allows_games() {
+            "activation"
+        } else if self.ivars().showing_new_tab.get() {
             "new_tab"
         } else if self.ivars().showing_history.get() {
             "history"
@@ -3807,11 +4910,21 @@ impl AppDelegate {
             return;
         };
         let history = self.ivars().history_controls.get();
+        let activation_controls = self.ivars().activation_controls.get();
 
         let bounds = main_area.bounds();
         game_container.setFrame(bounds);
         grid_backdrop.setFrame(game_container.bounds());
         new_tab.overlay.setFrame(bounds);
+        if let Some(act) = activation_controls {
+            act.overlay.setFrame(bounds);
+            let act_x = ((bounds.size.width - ACTIVATION_CARD_WIDTH) * 0.5).max(20.0);
+            let act_y = ((bounds.size.height - ACTIVATION_CARD_HEIGHT) * 0.5).max(20.0);
+            act.card.setFrame(NSRect::new(
+                NSPoint::new(act_x, act_y),
+                NSSize::new(ACTIVATION_CARD_WIDTH, ACTIVATION_CARD_HEIGHT),
+            ));
+        }
         if let Some(hist) = history {
             hist.overlay.setFrame(bounds);
             let w = bounds.size.width.max(400.0);
@@ -3864,13 +4977,14 @@ impl AppDelegate {
         };
 
         let window_state = self.ivars().window_state.get();
+        let activation_blocking = !self.activation_allows_games();
         let showing_new_tab = self.ivars().showing_new_tab.get();
         let showing_history = self.ivars().showing_history.get();
         let view_mode = self.ivars().view_mode.get();
 
         let visibility_plan = compute_webview_visibility(
             window_state,
-            showing_new_tab || showing_history,
+            activation_blocking || showing_new_tab || showing_history,
             view_mode,
             &active_accounts,
             selected_id,
@@ -3882,6 +4996,29 @@ impl AppDelegate {
         let webviews = self.ivars().webviews.borrow();
         let has_active_game = !webviews.is_empty();
         new_tab.cancel_button.setHidden(!has_active_game);
+
+        if activation_blocking {
+            if let Some(act) = activation_controls {
+                act.overlay.setHidden(false);
+            }
+            new_tab.overlay.setHidden(true);
+            if let Some(hist) = history {
+                hist.overlay.setHidden(true);
+            }
+            game_container.setHidden(true);
+            grid_backdrop.setHidden(true);
+            for tile in grid_tiles {
+                tile.container.setHidden(true);
+            }
+            for entry in webviews.values() {
+                entry.webview.setHidden(true);
+            }
+            return;
+        }
+
+        if let Some(act) = activation_controls {
+            act.overlay.setHidden(true);
+        }
 
         if showing_new_tab {
             new_tab.overlay.setHidden(false);
@@ -4066,7 +5203,13 @@ impl AppDelegate {
         let Some(window) = self.ivars().window.get() else {
             return;
         };
-        let title = if self.ivars().showing_new_tab.get() {
+        let title = if !self.activation_allows_games() {
+            if self.ivars().activation.borrow().state().is_revoked() {
+                "Idle Hub — Vínculo revogado".to_string()
+            } else {
+                "Idle Hub — Vincular Mac".to_string()
+            }
+        } else if self.ivars().showing_new_tab.get() {
             "Idle Hub — Nova aba".to_string()
         } else if self.ivars().showing_history.get() {
             "Idle Hub — Histórico de sessões".to_string()
@@ -4333,6 +5476,21 @@ impl AppDelegate {
             std::ptr::eq(resp_ptr, view_ptr)
                 || delegate_ptr.is_some_and(|d| std::ptr::eq(d, view_ptr))
         };
+
+        if let Some(act) = self.ivars().activation_controls.get() {
+            if matches_view(&act.hub_url_field) {
+                return "activation_hub_url_field".to_string();
+            }
+            if matches_view(&act.device_name_field) {
+                return "activation_device_name_field".to_string();
+            }
+            if matches_view(&act.link_button) {
+                return "activation_link_button".to_string();
+            }
+            if matches_view(&act.cancel_button) {
+                return "activation_cancel_button".to_string();
+            }
+        }
 
         if let Some(nt) = self.ivars().new_tab_controls.get() {
             if matches_view(&nt.url_field) {
@@ -4911,6 +6069,36 @@ impl AppDelegate {
                     webview.evaluateJavaScript_completionHandler(&ns_script, Some(&handler));
                 }
             }
+            ControlCommand::StartDeviceLink {
+                hub_url,
+                device_name,
+            } => {
+                if let Some(controls) = self.ivars().activation_controls.get() {
+                    if let Some(ref url) = hub_url {
+                        controls
+                            .hub_url_field
+                            .setStringValue(&NSString::from_str(url));
+                    }
+                    if let Some(ref name) = device_name {
+                        controls
+                            .device_name_field
+                            .setStringValue(&NSString::from_str(name));
+                    }
+                }
+                self.start_device_link_flow(hub_url, device_name, Some(envelope.reply_tx));
+            }
+            ControlCommand::CancelDeviceLink => {
+                self.cancel_device_link_flow();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::VerifyDeviceLink => {
+                self.spawn_verify_device_link(Some(envelope.reply_tx));
+            }
+            ControlCommand::UnlinkDevice => {
+                self.spawn_unlink_device(Some(envelope.reply_tx));
+            }
             ControlCommand::Quit => {
                 let closed_webviews = self.quit_app_cleanly(true);
                 let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
@@ -4984,10 +6172,14 @@ impl AppDelegate {
             .unwrap_or_default();
 
         let notification_status = self.ivars().notifier.borrow().as_ref().map(|n| n.status());
+        let activation_snapshot = self.ivars().activation.borrow().snapshot();
 
         json!({
             "pid": std::process::id(),
             "db_path": config.as_ref().map(|c| c.db_path.display().to_string()),
+            "hub_url": config.as_ref().map(|c| c.hub_url.clone()),
+            "activation": activation_snapshot,
+            "skip_activation_for_testing": self.ivars().skip_activation.get(),
             "scheduling_policy": config.as_ref().map(|c| c.scheduling_policy.as_str()),
             "prevent_app_nap": config.as_ref().map(|c| c.prevent_app_nap).unwrap_or(false),
             "reconnect_backoff_ms": recovery.config().backoff_schedule_ms,
@@ -5471,7 +6663,18 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         )
     })?;
 
+    let store: Arc<dyn DeviceCredentialStore> =
+        Arc::new(MacOsKeychainStore::new(config.keychain_service.clone()));
+    let hub_client: Arc<dyn HubApiClient> = Arc::new(NsUrlSessionHubClient::new());
+    let activation = ActivationManager::new(
+        store,
+        hub_client,
+        config.hub_url.clone(),
+        config.device_name.clone(),
+    );
+
     let (command_tx, command_rx) = mpsc::channel();
+    let (link_event_tx, link_event_rx) = mpsc::channel();
     let control_server = if let Some(sock_path) = &config.control_socket {
         let server =
             ControlServer::start(sock_path, command_tx, wake_main_thread).map_err(|err| {
@@ -5489,13 +6692,15 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         config,
         hub,
         command_rx,
+        link_event_tx,
+        link_event_rx,
         _control_server: control_server,
     };
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
-    let delegate = AppDelegate::new(mtm, context);
+    let delegate = AppDelegate::new(mtm, context, activation);
     ACTIVE_DELEGATE.with(|slot| {
         *slot.borrow_mut() = Some(delegate.clone());
     });

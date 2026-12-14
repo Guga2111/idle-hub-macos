@@ -1,6 +1,9 @@
 pub mod config;
 pub mod control;
+pub mod device_link;
 pub mod hub;
+pub mod hub_client;
+pub mod keychain;
 pub mod layout;
 #[cfg(target_os = "macos")]
 pub mod macos_app;

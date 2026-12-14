@@ -1,6 +1,11 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::device_link::{
+    default_mac_device_name, sanitize_device_name, validate_hub_url, DEFAULT_HUB_URL,
+};
+use crate::keychain::DEFAULT_KEYCHAIN_SERVICE;
+
 pub const DEFAULT_DB_FILENAME: &str = "idle-hub.sqlite3";
 pub const DEFAULT_RECONNECT_BACKOFF_MS: &[u64] = &[2_000, 5_000, 15_000];
 const MAX_BACKOFF_STEPS: usize = 10;
@@ -66,6 +71,9 @@ impl WindowState {
 pub struct AppConfig {
     pub state_dir: PathBuf,
     pub db_path: PathBuf,
+    pub hub_url: String,
+    pub keychain_service: String,
+    pub device_name: String,
     pub scheduling_policy: SchedulingPolicy,
     pub prevent_app_nap: bool,
     pub initial_window_state: WindowState,
@@ -73,6 +81,8 @@ pub struct AppConfig {
     pub auto_exit_secs: Option<u64>,
     pub reconnect_backoff_ms: Vec<u64>,
     pub trust_loopback_tls_for_testing: bool,
+    pub capture_browser_url_for_testing: bool,
+    pub skip_activation_for_testing: bool,
     pub show_help: bool,
 }
 
@@ -80,9 +90,16 @@ impl Default for AppConfig {
     fn default() -> Self {
         let state_dir = default_state_dir();
         let db_path = state_dir.join(DEFAULT_DB_FILENAME);
+        let hub_url = env::var("IDLE_HUB_SERVER_URL")
+            .ok()
+            .and_then(|v| validate_hub_url(&v).ok())
+            .unwrap_or_else(|| DEFAULT_HUB_URL.to_string());
         Self {
             state_dir,
             db_path,
+            hub_url,
+            keychain_service: DEFAULT_KEYCHAIN_SERVICE.to_string(),
+            device_name: default_mac_device_name(),
             scheduling_policy: SchedulingPolicy::None,
             prevent_app_nap: true,
             initial_window_state: WindowState::Visible,
@@ -90,6 +107,8 @@ impl Default for AppConfig {
             auto_exit_secs: None,
             reconnect_backoff_ms: DEFAULT_RECONNECT_BACKOFF_MS.to_vec(),
             trust_loopback_tls_for_testing: false,
+            capture_browser_url_for_testing: false,
+            skip_activation_for_testing: false,
             show_help: false,
         }
     }
@@ -122,6 +141,22 @@ impl AppConfig {
                     config.db_path = PathBuf::from(raw);
                     explicit_db_path = true;
                 }
+                "--hub-url" => {
+                    let raw = next_value(&mut iter, "--hub-url")?;
+                    config.hub_url = validate_hub_url(&raw)?;
+                }
+                "--keychain-service" => {
+                    let raw = next_value(&mut iter, "--keychain-service")?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+                        return Err("--keychain-service inválido".to_string());
+                    }
+                    config.keychain_service = trimmed.to_string();
+                }
+                "--device-name" => {
+                    let raw = next_value(&mut iter, "--device-name")?;
+                    config.device_name = sanitize_device_name(Some(&raw));
+                }
                 "--scheduling-policy" => {
                     let raw = next_value(&mut iter, "--scheduling-policy")?;
                     config.scheduling_policy = SchedulingPolicy::parse(&raw)?;
@@ -151,6 +186,12 @@ impl AppConfig {
                 "--trust-loopback-tls-for-testing" => {
                     config.trust_loopback_tls_for_testing = true;
                 }
+                "--capture-browser-url-for-testing" => {
+                    config.capture_browser_url_for_testing = true;
+                }
+                "--skip-activation-for-testing" => {
+                    config.skip_activation_for_testing = true;
+                }
                 other => {
                     return Err(format!(
                         "argumento desconhecido '{other}' (use --help para ver as opções)"
@@ -168,6 +209,9 @@ impl AppConfig {
 Opções:
   --state-dir <dir>                  Diretório de dados locais (padrão: ~/Library/Application Support/IdleHub)
   --db-path <arquivo>                Caminho explícito do banco SQLite local
+  --hub-url <url>                    Endereço base do servidor do Idle Hub (padrão: IDLE_HUB_SERVER_URL ou http://127.0.0.1:3000)
+  --keychain-service <serviço>       Identificador de serviço nas Chaves do macOS (padrão: com.idlehub.macos.device-link)
+  --device-name <nome>               Nome deste Mac exibido ao vincular
   --scheduling-policy <política>     WKInactiveSchedulingPolicy: none | throttle | suspend (padrão: none)
   --allow-app-nap                    Não cria asserção NSProcessInfo contra App Nap
   --window-state <estado>            Estado inicial: visible | minimized | hidden (padrão: visible)
@@ -175,6 +219,8 @@ Opções:
   --auto-exit-secs <seg>             Encerra o processo após N segundos
   --reconnect-backoff-ms <csv>       Atrasos de reconexão em ms separados por vírgula (padrão: 2000,5000,15000)
   --trust-loopback-tls-for-testing   Aceita certificado TLS local apenas em 127.0.0.1/localhost para testes E2E
+  --capture-browser-url-for-testing  Captura a URL de vínculo sem abrir aba no navegador externo em testes E2E
+  --skip-activation-for-testing      Ignora tela inicial de ativação apenas em suítes locais de regressão
   -h, --help                         Mostra esta ajuda"
     }
 }
@@ -293,5 +339,32 @@ mod tests {
     fn rejects_unknown_flags() {
         let err = AppConfig::from_args(["idle-hub".into(), "--bogus".into()]).unwrap_err();
         assert!(err.contains("argumento desconhecido"));
+    }
+
+    #[test]
+    fn parses_hub_url_keychain_service_and_device_name() {
+        let cfg = AppConfig::from_args([
+            "idle-hub".into(),
+            "--hub-url".into(),
+            "https://hub.example.com/".into(),
+            "--keychain-service".into(),
+            "com.idlehub.e2e".into(),
+            "--device-name".into(),
+            "Mac Studio M4".into(),
+            "--capture-browser-url-for-testing".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg.hub_url, "https://hub.example.com");
+        assert_eq!(cfg.keychain_service, "com.idlehub.e2e");
+        assert_eq!(cfg.device_name, "Mac Studio M4");
+        assert!(cfg.capture_browser_url_for_testing);
+        assert!(!cfg.skip_activation_for_testing);
+
+        assert!(AppConfig::from_args([
+            "idle-hub".into(),
+            "--hub-url".into(),
+            "http://remoto.example.com".into(),
+        ])
+        .is_err());
     }
 }

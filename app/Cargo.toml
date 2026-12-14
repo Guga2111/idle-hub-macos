@@ -14,7 +14,18 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-core-foundation = "0.3"
+objc2-core-foundation = { version = "0.3", features = [
+    "CFBase",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-security = { version = "0.3", features = [
+    "SecBase",
+    "SecItem",
+    "SecRandom",
+] }
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
     "NSBundle",

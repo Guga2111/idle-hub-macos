@@ -14,5 +14,6 @@ fn main() {
             info_plist.display()
         );
         println!("cargo:rustc-link-lib=framework=UserNotifications");
+        println!("cargo:rustc-link-lib=framework=Security");
     }
 }
