@@ -1,6 +1,11 @@
 # Rust build artifacts
 /app/target/
+/server/target/
 target/
+
+# Local environment secrets
+.env
+server/.env
 
 # macOS & temporary test files
 .DS_Store

@@ -1,0 +1,36 @@
+pub mod config;
+pub mod crypto;
+pub mod db;
+pub mod rate_limit;
+pub mod service;
+pub mod validation;
+pub mod web;
+
+use std::sync::Arc;
+
+use axum::Router;
+use sqlx::PgPool;
+
+use crate::config::ServerConfig;
+use crate::crypto::CryptoService;
+use crate::rate_limit::RateLimiter;
+use crate::service::AuthService;
+use crate::web::AppState;
+
+pub fn build_app(pool: PgPool, config: &ServerConfig) -> Result<Router, String> {
+    let crypto = Arc::new(
+        CryptoService::new(&config.crypto)
+            .map_err(|err| format!("falha ao inicializar serviço criptográfico: {err}"))?,
+    );
+    let rate_limiter = Arc::new(RateLimiter::new(config.rate_limits.clone()));
+    let auth = AuthService::new(pool, crypto, rate_limiter, config.session_ttl);
+
+    let state = AppState {
+        auth,
+        cookie_secure: config.cookie_secure,
+        trust_proxy: config.trust_proxy,
+        expected_origin: config.expected_origin().map(Arc::from),
+    };
+
+    Ok(web::build_router(state))
+}

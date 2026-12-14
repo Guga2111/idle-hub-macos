@@ -1,0 +1,294 @@
+use std::fmt;
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::config::CryptoConfig;
+use crate::validation::ValidationError;
+
+const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const RECOVERY_CODE_RAW_LEN: usize = 24; // 24 * 5 bits = 120 bits de entropia
+const RECOVERY_CODE_GROUP_LEN: usize = 4;
+const RECOVERY_DOMAIN_PREFIX: &str = "idle-hub:recovery:v1:";
+const SESSION_DOMAIN_PREFIX: &str = "idle-hub:session:v1:";
+
+#[derive(Debug, Clone)]
+pub struct CryptoError(String);
+
+impl fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+#[derive(Debug, Clone)]
+pub struct CryptoService {
+    params: Params,
+    dummy_argon2_hash: String,
+}
+
+impl CryptoService {
+    pub fn new(config: &CryptoConfig) -> Result<Self, CryptoError> {
+        let params = config.argon2_params().map_err(CryptoError)?;
+        let dummy_argon2_hash = hash_secret_with_params("idle-hub-dummy-timing-secret", &params)?;
+        Ok(Self {
+            params,
+            dummy_argon2_hash,
+        })
+    }
+
+    pub async fn hash_password(&self, password: String) -> Result<String, CryptoError> {
+        let params = self.params.clone();
+        tokio::task::spawn_blocking(move || hash_secret_with_params(&password, &params))
+            .await
+            .map_err(|err| CryptoError(format!("falha ao executar tarefa de hash: {err}")))?
+    }
+
+    pub async fn verify_password(
+        &self,
+        password: String,
+        stored_hash: String,
+    ) -> Result<bool, CryptoError> {
+        tokio::task::spawn_blocking(move || verify_secret(&password, &stored_hash))
+            .await
+            .map_err(|err| CryptoError(format!("falha ao verificar hash: {err}")))?
+    }
+
+    /// Executa verificação Argon2id contra um hash dummy quando o usuário ou código não existe,
+    /// reduzindo diferença de tempo de resposta contra enumeração de contas.
+    pub async fn verify_dummy(&self, candidate: String) -> Result<(), CryptoError> {
+        let dummy = self.dummy_argon2_hash.clone();
+        let _ = tokio::task::spawn_blocking(move || verify_secret(&candidate, &dummy))
+            .await
+            .map_err(|err| CryptoError(format!("falha ao verificar hash dummy: {err}")))?;
+        Ok(())
+    }
+
+    pub async fn hash_recovery_code(&self, canonical_code: String) -> Result<String, CryptoError> {
+        let params = self.params.clone();
+        tokio::task::spawn_blocking(move || {
+            let input = format!("{RECOVERY_DOMAIN_PREFIX}{canonical_code}");
+            hash_secret_with_params(&input, &params)
+        })
+        .await
+        .map_err(|err| {
+            CryptoError(format!(
+                "falha ao executar hash de código de recuperação: {err}"
+            ))
+        })?
+    }
+
+    pub async fn verify_recovery_code(
+        &self,
+        canonical_code: String,
+        stored_hash: String,
+    ) -> Result<bool, CryptoError> {
+        tokio::task::spawn_blocking(move || {
+            let input = format!("{RECOVERY_DOMAIN_PREFIX}{canonical_code}");
+            verify_secret(&input, &stored_hash)
+        })
+        .await
+        .map_err(|err| CryptoError(format!("falha ao verificar código de recuperação: {err}")))?
+    }
+}
+
+fn hash_secret_with_params(secret: &str, params: &Params) -> Result<String, CryptoError> {
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+    argon2
+        .hash_password(secret.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|err| CryptoError(format!("erro ao gerar hash Argon2id: {err}")))
+}
+
+fn verify_secret(secret: &str, stored_hash: &str) -> Result<bool, CryptoError> {
+    let parsed = PasswordHash::new(stored_hash)
+        .map_err(|err| CryptoError(format!("hash Argon2id armazenado inválido: {err}")))?;
+    Ok(Argon2::default()
+        .verify_password(secret.as_bytes(), &parsed)
+        .is_ok())
+}
+
+/// Gera um par `(exibicao_formatada, canonico)` para código de recuperação de uso único
+/// com 120 bits de entropia em Crockford Base32 (ex.: `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+pub fn generate_recovery_code() -> (String, String) {
+    let mut random_bytes = [0u8; RECOVERY_CODE_RAW_LEN];
+    OsRng.fill_bytes(&mut random_bytes);
+
+    let mut canonical = String::with_capacity(RECOVERY_CODE_RAW_LEN);
+    for byte in random_bytes {
+        // 256 é múltiplo exato de 32, portanto `byte & 0x1F` é uniforme sem viés de módulo.
+        let idx = (byte & 0x1F) as usize;
+        canonical.push(CROCKFORD_ALPHABET[idx] as char);
+    }
+
+    let display = format_recovery_code(&canonical);
+    (display, canonical)
+}
+
+pub fn format_recovery_code(canonical: &str) -> String {
+    let mut formatted = String::with_capacity(canonical.len() + canonical.len() / 4);
+    for (idx, ch) in canonical.chars().enumerate() {
+        if idx > 0 && idx % RECOVERY_CODE_GROUP_LEN == 0 {
+            formatted.push('-');
+        }
+        formatted.push(ch);
+    }
+    formatted
+}
+
+/// Normaliza o código de recuperação digitado pelo usuário:
+/// remove espaços e hífens, converte para maiúsculas e aplica equivalências Crockford
+/// (`I`/`L` -> `1`, `O` -> `0`).
+pub fn canonicalize_recovery_code(raw: &str) -> Result<String, ValidationError> {
+    let mut canonical = String::with_capacity(RECOVERY_CODE_RAW_LEN);
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch == '-' {
+            continue;
+        }
+        if !ch.is_ascii_alphanumeric() {
+            return Err(ValidationError::InvalidRecoveryCode(
+                "Formato de código de recuperação inválido.",
+            ));
+        }
+        let mapped = match ch.to_ascii_uppercase() {
+            'I' | 'L' => '1',
+            'O' => '0',
+            other => other,
+        };
+        if !CROCKFORD_ALPHABET.contains(&(mapped as u8)) {
+            return Err(ValidationError::InvalidRecoveryCode(
+                "Formato de código de recuperação inválido.",
+            ));
+        }
+        canonical.push(mapped);
+    }
+
+    if canonical.len() != RECOVERY_CODE_RAW_LEN {
+        return Err(ValidationError::InvalidRecoveryCode(
+            "O código de recuperação deve conter 24 caracteres válidos.",
+        ));
+    }
+
+    Ok(canonical)
+}
+
+/// Gera token opaco de alta entropia (256 bits em hexadecimal) para sessões web ou CSRF.
+pub fn generate_opaque_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Gera hash SHA-256 com separação de domínio para tokens de sessão de 256 bits.
+pub fn hash_session_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(SESSION_DOMAIN_PREFIX.as_bytes());
+    hasher.update(raw_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Gera chave anônima SHA-256 para indexação em memória (ex.: rate limiter por e-mail).
+pub fn hash_identifier_for_bucket(scope: &str, value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(scope.as_bytes());
+    hasher.update(b":");
+    hasher.update(value.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fast_crypto_for_unit_test() -> CryptoService {
+        CryptoService::new(&CryptoConfig {
+            argon2_m_cost_kib: 8_192,
+            argon2_t_cost: 1,
+            argon2_p_cost: 1,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn password_hash_is_argon2id_salted_and_verifiable() {
+        let crypto = fast_crypto_for_unit_test();
+        let password = "minha frase longa de teste".to_string();
+        let hash_a = crypto.hash_password(password.clone()).await.unwrap();
+        let hash_b = crypto.hash_password(password.clone()).await.unwrap();
+
+        assert!(hash_a.starts_with("$argon2id$v=19$"));
+        assert_ne!(hash_a, hash_b, "cada hash deve usar um salt distinto");
+        assert!(!hash_a.contains(&password));
+        assert!(crypto
+            .verify_password(password.clone(), hash_a.clone())
+            .await
+            .unwrap());
+        assert!(!crypto
+            .verify_password("outra frase longa qualquer".to_string(), hash_a)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn recovery_code_generation_canonicalization_and_argon2_hash() {
+        let crypto = fast_crypto_for_unit_test();
+        let (display, canonical) = generate_recovery_code();
+        assert_eq!(canonical.len(), 24);
+        assert_eq!(display.len(), 29); // 24 + 5 hífens
+        assert_eq!(canonicalize_recovery_code(&display).unwrap(), canonical);
+        assert_eq!(
+            canonicalize_recovery_code(&display.to_lowercase().replace('-', " ")).unwrap(),
+            canonical
+        );
+
+        let hash = crypto.hash_recovery_code(canonical.clone()).await.unwrap();
+        assert!(hash.starts_with("$argon2id$v=19$"));
+        assert!(!hash.contains(&canonical));
+        assert!(!hash.contains(&display));
+        assert!(crypto
+            .verify_recovery_code(canonical, hash.clone())
+            .await
+            .unwrap());
+        assert!(!crypto
+            .verify_recovery_code("000000000000000000000000".to_string(), hash)
+            .await
+            .unwrap());
+    }
+
+    #[test]
+    fn crockford_aliases_and_rejections() {
+        let parsed = canonicalize_recovery_code("iilo-0123-4567-89ab-cdef-ghjk").unwrap();
+        assert_eq!(parsed, "11100123456789ABCDEFGHJK");
+        assert!(canonicalize_recovery_code("curto").is_err());
+        assert!(canonicalize_recovery_code("UUUU-0123-4567-89AB-CDEF-GHJK").is_err());
+        assert!(canonicalize_recovery_code("0123-4567-89AB-CDEF-GHJK-!!!!").is_err());
+    }
+
+    #[test]
+    fn session_token_hash_is_deterministic_and_distinct_from_raw() {
+        let raw = generate_opaque_token();
+        assert_eq!(raw.len(), 64);
+        let hashed = hash_session_token(&raw);
+        assert_eq!(hashed.len(), 64);
+        assert_ne!(hashed, raw);
+        assert_eq!(hashed, hash_session_token(&raw));
+    }
+
+    #[test]
+    fn constant_time_equality_works() {
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc123", "abc1234"));
+    }
+}
