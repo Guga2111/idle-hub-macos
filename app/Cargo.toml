@@ -1,0 +1,57 @@
+[package]
+name = "idle-hub-webkit-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Protótipo mínimo em Rust + AppKit + WebKit para validar isolamento de perfis, execução em segundo plano e consumo de recursos no macOS 14+."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSUUID",
+    "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSGraphics",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-web-kit = { version = "0.3", features = [
+    "WKNavigation",
+    "WKNavigationDelegate",
+    "WKPreferences",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+    "block2",
+] }

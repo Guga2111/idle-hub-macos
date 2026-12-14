@@ -1,0 +1,215 @@
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::WindowState;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ControlCommand {
+    Status,
+    Switch { slot: usize },
+    Grid,
+    Window { state: String },
+    EvalJs { slot: usize, script: String },
+    Quit,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ControlResponse {
+    pub fn ok(data: Value) -> Self {
+        Self {
+            ok: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+pub struct ControlEnvelope {
+    pub command: ControlCommand,
+    pub reply_tx: mpsc::Sender<ControlResponse>,
+}
+
+pub struct ControlServer {
+    socket_path: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ControlServer {
+    pub fn start<F>(
+        socket_path: &Path,
+        command_tx: mpsc::Sender<ControlEnvelope>,
+        wake_main: F,
+    ) -> io::Result<Self>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(socket_path);
+        }
+
+        let listener = UnixListener::bind(socket_path)?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let wake = Arc::new(wake_main);
+
+        let handle = thread::Builder::new()
+            .name("idle-hub-control-ipc".into())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(stream) = incoming {
+                        let tx = command_tx.clone();
+                        let wake_cb = Arc::clone(&wake);
+                        let _ = thread::Builder::new()
+                            .name("idle-hub-control-conn".into())
+                            .spawn(move || {
+                                let _ = handle_client(stream, &tx, &*wake_cb);
+                            });
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path: socket_path.to_path_buf(),
+            stop_flag,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        // Desbloqueia `accept()` sem polling periódico nem wakeups em idle.
+        let woke = UnixStream::connect(&self.socket_path).is_ok();
+        if let Some(handle) = self.handle.take() {
+            if woke {
+                let _ = handle.join();
+            }
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn handle_client(
+    mut stream: UnixStream,
+    command_tx: &mpsc::Sender<ControlEnvelope>,
+    wake_main: &(dyn Fn() + Send + Sync),
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line)?;
+    if bytes == 0 {
+        return Ok(());
+    }
+
+    let response = match serde_json::from_str::<ControlCommand>(line.trim()) {
+        Ok(command) => {
+            if let ControlCommand::Window { ref state } = command {
+                if let Err(err) = WindowState::parse(state) {
+                    let payload = serde_json::to_string(&ControlResponse::err(err))
+                        .unwrap_or_else(|_| "{\"ok\":false}".into());
+                    writeln!(stream, "{payload}")?;
+                    return stream.flush();
+                }
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if command_tx
+                .send(ControlEnvelope { command, reply_tx })
+                .is_err()
+            {
+                ControlResponse::err("loop principal indisponível")
+            } else {
+                wake_main();
+                match reply_rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(resp) => resp,
+                    Err(_) => ControlResponse::err(
+                        "tempo esgotado aguardando resposta da thread principal",
+                    ),
+                }
+            }
+        }
+        Err(err) => ControlResponse::err(format!("comando JSON inválido: {err}")),
+    };
+
+    let serialized = serde_json::to_string(&response).unwrap_or_else(|_| {
+        json!({"ok": false, "error": "falha ao serializar resposta"}).to_string()
+    });
+    writeln!(stream, "{serialized}")?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn roundtrips_status_command_over_unix_socket() {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        let sock = PathBuf::from(format!("/tmp/ihc-{short}.sock"));
+        let (tx, rx) = mpsc::channel::<ControlEnvelope>();
+        let mut server = ControlServer::start(&sock, tx, || {}).unwrap();
+
+        let worker = thread::spawn(move || {
+            let env = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(env.command, ControlCommand::Status));
+            env.reply_tx
+                .send(ControlResponse::ok(json!({"sessions": 4})))
+                .unwrap();
+        });
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        writeln!(client, "{{\"cmd\":\"status\"}}").unwrap();
+        client.flush().unwrap();
+
+        let mut resp_line = String::new();
+        BufReader::new(client).read_line(&mut resp_line).unwrap();
+        let parsed: Value = serde_json::from_str(resp_line.trim()).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(true));
+        assert_eq!(parsed["data"]["sessions"], json!(4));
+
+        worker.join().unwrap();
+        server.stop();
+    }
+}

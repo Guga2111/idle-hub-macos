@@ -1,0 +1,10 @@
+# Rust build artifacts
+/app/target/
+target/
+
+# macOS & temporary test files
+.DS_Store
+*.sock
+*.tmp
+__pycache__/
+*.pyc
