@@ -16,10 +16,31 @@ use crate::config::WindowState;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
     Status,
-    Switch { slot: usize },
-    Grid,
-    Window { state: String },
-    EvalJs { slot: usize, script: String },
+    OpenNewTabPanel {
+        group_id: Option<String>,
+    },
+    CancelNewTab,
+    SubmitNewTab {
+        url: String,
+        game_name: Option<String>,
+        account_name: Option<String>,
+    },
+    SelectAccount {
+        account_id: String,
+    },
+    CloseSession {
+        account_id: String,
+    },
+    DeleteAccount {
+        account_id: String,
+    },
+    Window {
+        state: String,
+    },
+    EvalJs {
+        account_id: String,
+        script: String,
+    },
     Quit,
 }
 
@@ -111,7 +132,6 @@ impl ControlServer {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        // Desbloqueia `accept()` sem polling periódico nem wakeups em idle.
         let woke = UnixStream::connect(&self.socket_path).is_ok();
         if let Some(handle) = self.handle.take() {
             if woke {
@@ -161,7 +181,7 @@ fn handle_client(
                 ControlResponse::err("loop principal indisponível")
             } else {
                 wake_main();
-                match reply_rx.recv_timeout(Duration::from_secs(10)) {
+                match reply_rx.recv_timeout(Duration::from_secs(15)) {
                     Ok(resp) => resp,
                     Err(_) => ControlResponse::err(
                         "tempo esgotado aguardando resposta da thread principal",
@@ -195,7 +215,7 @@ mod tests {
             let env = rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(matches!(env.command, ControlCommand::Status));
             env.reply_tx
-                .send(ControlResponse::ok(json!({"sessions": 4})))
+                .send(ControlResponse::ok(json!({"active_sessions": 2})))
                 .unwrap();
         });
 
@@ -207,7 +227,7 @@ mod tests {
         BufReader::new(client).read_line(&mut resp_line).unwrap();
         let parsed: Value = serde_json::from_str(resp_line.trim()).unwrap();
         assert_eq!(parsed["ok"], Value::Bool(true));
-        assert_eq!(parsed["data"]["sessions"], json!(4));
+        assert_eq!(parsed["data"]["active_sessions"], json!(2));
 
         worker.join().unwrap();
         server.stop();

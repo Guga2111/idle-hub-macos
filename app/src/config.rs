@@ -1,8 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 
-pub const MAX_SESSIONS: usize = 4;
-pub const DEFAULT_PORT: u16 = 47_821;
+pub const DEFAULT_DB_FILENAME: &str = "idle-hub.sqlite3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulingPolicy {
@@ -60,60 +59,29 @@ impl WindowState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeWorkload {
-    Standard,
-    Canvas,
-}
-
-impl ProbeWorkload {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Canvas => "canvas",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "standard" => Ok(Self::Standard),
-            "canvas" => Ok(Self::Canvas),
-            other => Err(format!(
-                "workload de teste inválido '{other}'; use standard ou canvas"
-            )),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
-    pub sessions: usize,
-    pub port: u16,
     pub state_dir: PathBuf,
-    pub target_url: Option<String>,
-    pub seed_probe_storage: bool,
+    pub db_path: PathBuf,
     pub scheduling_policy: SchedulingPolicy,
     pub prevent_app_nap: bool,
     pub initial_window_state: WindowState,
     pub control_socket: Option<PathBuf>,
-    pub probe_workload: ProbeWorkload,
     pub auto_exit_secs: Option<u64>,
     pub show_help: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let state_dir = default_state_dir();
+        let db_path = state_dir.join(DEFAULT_DB_FILENAME);
         Self {
-            sessions: MAX_SESSIONS,
-            port: DEFAULT_PORT,
-            state_dir: default_state_dir(),
-            target_url: None,
-            seed_probe_storage: true,
+            state_dir,
+            db_path,
             scheduling_policy: SchedulingPolicy::None,
             prevent_app_nap: true,
             initial_window_state: WindowState::Visible,
             control_socket: None,
-            probe_workload: ProbeWorkload::Standard,
             auto_exit_secs: None,
             show_help: false,
         }
@@ -126,6 +94,7 @@ impl AppConfig {
         I: IntoIterator<Item = String>,
     {
         let mut config = Self::default();
+        let mut explicit_db_path = false;
         let mut iter = args.into_iter().skip(1);
 
         while let Some(arg) = iter.next() {
@@ -134,39 +103,17 @@ impl AppConfig {
                     config.show_help = true;
                     return Ok(config);
                 }
-                "--sessions" => {
-                    let raw = next_value(&mut iter, "--sessions")?;
-                    let parsed: usize = raw
-                        .parse()
-                        .map_err(|_| format!("valor inválido para --sessions: '{raw}'"))?;
-                    if parsed > MAX_SESSIONS {
-                        return Err(format!(
-                            "--sessions aceita entre 0 e {MAX_SESSIONS}; recebido {parsed}"
-                        ));
-                    }
-                    config.sessions = parsed;
-                }
-                "--port" => {
-                    let raw = next_value(&mut iter, "--port")?;
-                    config.port = raw
-                        .parse()
-                        .map_err(|_| format!("porta inválida para --port: '{raw}'"))?;
-                }
                 "--state-dir" => {
                     let raw = next_value(&mut iter, "--state-dir")?;
                     config.state_dir = PathBuf::from(raw);
-                }
-                "--url" => {
-                    let raw = next_value(&mut iter, "--url")?;
-                    if !(raw.starts_with("https://") || raw.starts_with("http://")) {
-                        return Err(format!(
-                            "--url deve iniciar com https:// ou http://; recebido '{raw}'"
-                        ));
+                    if !explicit_db_path {
+                        config.db_path = config.state_dir.join(DEFAULT_DB_FILENAME);
                     }
-                    config.target_url = Some(raw);
                 }
-                "--verify-only" => {
-                    config.seed_probe_storage = false;
+                "--db-path" => {
+                    let raw = next_value(&mut iter, "--db-path")?;
+                    config.db_path = PathBuf::from(raw);
+                    explicit_db_path = true;
                 }
                 "--scheduling-policy" => {
                     let raw = next_value(&mut iter, "--scheduling-policy")?;
@@ -182,10 +129,6 @@ impl AppConfig {
                 "--control-socket" => {
                     let raw = next_value(&mut iter, "--control-socket")?;
                     config.control_socket = Some(PathBuf::from(raw));
-                }
-                "--workload" => {
-                    let raw = next_value(&mut iter, "--workload")?;
-                    config.probe_workload = ProbeWorkload::parse(&raw)?;
                 }
                 "--auto-exit-secs" => {
                     let raw = next_value(&mut iter, "--auto-exit-secs")?;
@@ -206,19 +149,15 @@ impl AppConfig {
     }
 
     pub fn usage() -> &'static str {
-        "Uso: idle-hub-webkit-probe [OPÇÕES]
+        "Uso: idle-hub [OPÇÕES]
 
 Opções:
-  --sessions <0..4>               Número de sessões WebKit simultâneas (padrão: 4)
-  --port <porta>                  Porta fixa do servidor local de teste (padrão: 47821)
-  --state-dir <dir>               Diretório para persistir os UUIDs dos perfis
-  --url <https://...>             URL externa para abrir nos perfis isolados (jogo real)
-  --verify-only                   Na página local de teste, apenas lê cookies/storage sem gravar
+  --state-dir <dir>               Diretório de dados locais (padrão: ~/Library/Application Support/IdleHub)
+  --db-path <arquivo>             Caminho explícito do banco SQLite local
   --scheduling-policy <política>  WKInactiveSchedulingPolicy: none | throttle | suspend (padrão: none)
-  --allow-app-nap                 Não cria asserção NSProcessInfo contra App Nap (para comparação)
+  --allow-app-nap                 Não cria asserção NSProcessInfo contra App Nap
   --window-state <estado>         Estado inicial: visible | minimized | hidden (padrão: visible)
-  --workload <modo>               Carga da página de teste: standard | canvas (padrão: standard)
-  --control-socket <caminho>      Socket Unix local para automação e leitura de telemetria
+  --control-socket <caminho>      Socket Unix local para automação e validação
   --auto-exit-secs <seg>          Encerra o processo após N segundos
   -h, --help                      Mostra esta ajuda"
     }
@@ -237,9 +176,9 @@ pub fn default_state_dir() -> PathBuf {
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("IdleHubWebKitProbe")
+            .join("IdleHub")
     } else {
-        PathBuf::from(".idle-hub-webkit-probe")
+        PathBuf::from(".idle-hub")
     }
 }
 
@@ -249,71 +188,39 @@ mod tests {
 
     #[test]
     fn parses_defaults_cleanly() {
-        let cfg = AppConfig::from_args(["idle-hub-webkit-probe".to_string()]).unwrap();
-        assert_eq!(cfg.sessions, 4);
-        assert_eq!(cfg.port, DEFAULT_PORT);
-        assert!(cfg.seed_probe_storage);
+        let cfg = AppConfig::from_args(["idle-hub".to_string()]).unwrap();
         assert_eq!(cfg.scheduling_policy, SchedulingPolicy::None);
         assert!(cfg.prevent_app_nap);
         assert_eq!(cfg.initial_window_state, WindowState::Visible);
-        assert_eq!(cfg.probe_workload, ProbeWorkload::Standard);
-        assert!(cfg.target_url.is_none());
+        assert_eq!(cfg.db_path, cfg.state_dir.join(DEFAULT_DB_FILENAME));
+        assert!(cfg.control_socket.is_none());
     }
 
     #[test]
-    fn parses_all_flags() {
+    fn derives_db_path_from_state_dir_unless_explicit() {
         let cfg = AppConfig::from_args([
-            "bin".into(),
-            "--sessions".into(),
-            "1".into(),
-            "--port".into(),
-            "49000".into(),
+            "idle-hub".into(),
             "--state-dir".into(),
-            "/tmp/probe-state".into(),
-            "--url".into(),
-            "https://pmotschmann.github.io/Evolve/".into(),
-            "--verify-only".into(),
-            "--scheduling-policy".into(),
-            "suspend".into(),
-            "--allow-app-nap".into(),
-            "--window-state".into(),
-            "hidden".into(),
-            "--workload".into(),
-            "canvas".into(),
-            "--control-socket".into(),
-            "/tmp/probe.sock".into(),
-            "--auto-exit-secs".into(),
-            "30".into(),
+            "/tmp/ih-state".into(),
         ])
         .unwrap();
+        assert_eq!(cfg.state_dir, PathBuf::from("/tmp/ih-state"));
+        assert_eq!(cfg.db_path, PathBuf::from("/tmp/ih-state/idle-hub.sqlite3"));
 
-        assert_eq!(cfg.sessions, 1);
-        assert_eq!(cfg.port, 49000);
-        assert_eq!(cfg.state_dir, PathBuf::from("/tmp/probe-state"));
-        assert_eq!(
-            cfg.target_url.as_deref(),
-            Some("https://pmotschmann.github.io/Evolve/")
-        );
-        assert!(!cfg.seed_probe_storage);
-        assert_eq!(cfg.scheduling_policy, SchedulingPolicy::Suspend);
-        assert!(!cfg.prevent_app_nap);
-        assert_eq!(cfg.initial_window_state, WindowState::Hidden);
-        assert_eq!(cfg.probe_workload, ProbeWorkload::Canvas);
-        assert_eq!(cfg.control_socket, Some(PathBuf::from("/tmp/probe.sock")));
-        assert_eq!(cfg.auto_exit_secs, Some(30));
+        let cfg2 = AppConfig::from_args([
+            "idle-hub".into(),
+            "--db-path".into(),
+            "/tmp/custom.sqlite3".into(),
+            "--state-dir".into(),
+            "/tmp/ih-state".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg2.db_path, PathBuf::from("/tmp/custom.sqlite3"));
     }
 
     #[test]
-    fn rejects_invalid_session_count() {
-        let err =
-            AppConfig::from_args(["bin".into(), "--sessions".into(), "5".into()]).unwrap_err();
-        assert!(err.contains("entre 0 e 4"));
-    }
-
-    #[test]
-    fn rejects_non_http_url() {
-        let err = AppConfig::from_args(["bin".into(), "--url".into(), "file:///etc/passwd".into()])
-            .unwrap_err();
-        assert!(err.contains("https://"));
+    fn rejects_unknown_flags() {
+        let err = AppConfig::from_args(["idle-hub".into(), "--bogus".into()]).unwrap_err();
+        assert!(err.contains("argumento desconhecido"));
     }
 }

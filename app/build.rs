@@ -10,7 +10,7 @@ fn main() {
             PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let info_plist = manifest_dir.join("Info.plist");
         println!(
-            "cargo:rustc-link-arg-bin=idle-hub-webkit-probe=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            "cargo:rustc-link-arg-bin=idle-hub=-Wl,-sectcreate,__TEXT,__info_plist,{}",
             info_plist.display()
         );
     }

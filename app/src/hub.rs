@@ -1,0 +1,503 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use uuid::Uuid;
+
+use crate::model::{
+    AccountProfile, GameGroup, GameGroupView, HubError, MAX_CONCURRENT_SESSIONS_PER_GAME,
+};
+use crate::storage::HubStorage;
+use crate::url_policy::validate_game_url;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectOutcome {
+    Focused(AccountProfile),
+    Activated(AccountProfile),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseSessionOutcome {
+    pub closed_account: AccountProfile,
+    pub next_selected: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteAccountOutcome {
+    pub deleted_account: AccountProfile,
+    pub next_selected: Option<Uuid>,
+}
+
+pub struct HubManager {
+    storage: HubStorage,
+    selected_account_id: Option<Uuid>,
+}
+
+impl HubManager {
+    pub fn open(db_path: &Path) -> Result<Self, HubError> {
+        let storage = HubStorage::open(db_path)?;
+        Self::from_storage(storage)
+    }
+
+    pub fn open_in_memory() -> Result<Self, HubError> {
+        let storage = HubStorage::open_in_memory()?;
+        Self::from_storage(storage)
+    }
+
+    fn from_storage(mut storage: HubStorage) -> Result<Self, HubError> {
+        let accounts = storage.list_accounts()?;
+        let stored_selected = storage.get_selected_account_id()?;
+
+        let resolved_selected = stored_selected
+            .filter(|id| accounts.iter().any(|acc| acc.id == *id && acc.is_active))
+            .or_else(|| accounts.iter().find(|acc| acc.is_active).map(|acc| acc.id));
+
+        if resolved_selected != stored_selected {
+            storage.set_selected_account_id(resolved_selected)?;
+        }
+
+        Ok(Self {
+            storage,
+            selected_account_id: resolved_selected,
+        })
+    }
+
+    pub fn open_new_tab(
+        &mut self,
+        raw_url: &str,
+        game_name: Option<&str>,
+        account_name: Option<&str>,
+    ) -> Result<(GameGroup, AccountProfile), HubError> {
+        let validated = validate_game_url(raw_url)?;
+        let (group, account) =
+            self.storage
+                .create_account_session(&validated, game_name, account_name)?;
+        self.selected_account_id = Some(account.id);
+        Ok((group, account))
+    }
+
+    pub fn select_account(&mut self, account_id: Uuid) -> Result<SelectOutcome, HubError> {
+        let account = self
+            .storage
+            .find_account(account_id)?
+            .ok_or(HubError::AccountNotFound(account_id))?;
+
+        if account.is_active {
+            self.storage.set_selected_account_id(Some(account.id))?;
+            self.selected_account_id = Some(account.id);
+            Ok(SelectOutcome::Focused(account))
+        } else {
+            let activated = self.storage.set_account_active(account.id, true)?;
+            self.selected_account_id = Some(activated.id);
+            Ok(SelectOutcome::Activated(activated))
+        }
+    }
+
+    pub fn close_session(&mut self, account_id: Uuid) -> Result<CloseSessionOutcome, HubError> {
+        let closed = self.storage.set_account_active(account_id, false)?;
+        let next_selected = if self.selected_account_id == Some(account_id) {
+            let fallback = self.pick_fallback_active(closed.group_id, Some(account_id))?;
+            self.storage.set_selected_account_id(fallback)?;
+            self.selected_account_id = fallback;
+            fallback
+        } else {
+            self.selected_account_id
+        };
+
+        Ok(CloseSessionOutcome {
+            closed_account: closed,
+            next_selected,
+        })
+    }
+
+    pub fn delete_account(&mut self, account_id: Uuid) -> Result<DeleteAccountOutcome, HubError> {
+        let deleted = self.storage.delete_account(account_id)?;
+        let next_selected = if self.selected_account_id == Some(account_id) {
+            let fallback = self.pick_fallback_active(deleted.group_id, Some(account_id))?;
+            self.storage.set_selected_account_id(fallback)?;
+            self.selected_account_id = fallback;
+            fallback
+        } else {
+            self.selected_account_id
+        };
+
+        Ok(DeleteAccountOutcome {
+            deleted_account: deleted,
+            next_selected,
+        })
+    }
+
+    pub fn sidebar_groups(&self) -> Result<Vec<GameGroupView>, HubError> {
+        let groups = self.storage.list_groups()?;
+        let accounts = self.storage.list_accounts()?;
+
+        let mut grouped: HashMap<Uuid, Vec<AccountProfile>> = HashMap::new();
+        for account in accounts {
+            grouped.entry(account.group_id).or_default().push(account);
+        }
+
+        let mut views = Vec::with_capacity(groups.len());
+        for group in groups {
+            let group_accounts = grouped.remove(&group.id).unwrap_or_default();
+            let active_count = group_accounts.iter().filter(|acc| acc.is_active).count();
+            views.push(GameGroupView {
+                group,
+                accounts: group_accounts,
+                active_count,
+                max_concurrent_sessions: MAX_CONCURRENT_SESSIONS_PER_GAME,
+            });
+        }
+
+        Ok(views)
+    }
+
+    pub fn active_accounts(&self) -> Result<Vec<AccountProfile>, HubError> {
+        Ok(self
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|acc| acc.is_active)
+            .collect())
+    }
+
+    pub fn active_session_count(&self) -> Result<usize, HubError> {
+        Ok(self.active_accounts()?.len())
+    }
+
+    pub fn find_account(&self, account_id: Uuid) -> Result<Option<AccountProfile>, HubError> {
+        self.storage.find_account(account_id)
+    }
+
+    pub fn group_prefill(&self, group_id: Uuid) -> Result<Option<(GameGroup, String)>, HubError> {
+        let Some(group) = self.storage.find_group(group_id)? else {
+            return Ok(None);
+        };
+        let accounts = self.storage.list_accounts()?;
+        let url = accounts
+            .into_iter()
+            .find(|acc| acc.group_id == group_id)
+            .map(|acc| acc.url)
+            .unwrap_or_else(|| format!("https://{}/", group.group_key));
+        Ok(Some((group, url)))
+    }
+
+    pub fn selected_account_id(&self) -> Option<Uuid> {
+        self.selected_account_id
+    }
+
+    fn pick_fallback_active(
+        &self,
+        preferred_group_id: Uuid,
+        exclude_account_id: Option<Uuid>,
+    ) -> Result<Option<Uuid>, HubError> {
+        let accounts = self.storage.list_accounts()?;
+        if let Some(same_group) = accounts.iter().find(|acc| {
+            acc.is_active
+                && acc.group_id == preferred_group_id
+                && Some(acc.id) != exclude_account_id
+        }) {
+            return Ok(Some(same_group.id));
+        }
+        Ok(accounts
+            .iter()
+            .find(|acc| acc.is_active && Some(acc.id) != exclude_account_id)
+            .map(|acc| acc.id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+
+    use super::*;
+    use crate::url_policy::UrlValidationError;
+
+    fn temp_db_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "idle-hub-mgr-test-{label}-{}",
+            Uuid::new_v4().simple()
+        ));
+        let db = dir.join("idle-hub.sqlite3");
+        (dir, db)
+    }
+
+    #[test]
+    fn rejects_non_https_urls_without_mutating_state() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+
+        let err = hub
+            .open_new_tab("http://pmotschmann.github.io/Evolve/", Some("Evolve"), None)
+            .unwrap_err();
+        assert_eq!(err, HubError::InvalidUrl(UrlValidationError::InsecureHttp));
+        assert!(err.to_string().contains("https://"));
+
+        let err2 = hub
+            .open_new_tab("file:///etc/hosts", None, None)
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            HubError::InvalidUrl(UrlValidationError::UnsupportedScheme(_))
+        ));
+
+        assert!(hub.sidebar_groups().unwrap().is_empty());
+        assert_eq!(hub.selected_account_id(), None);
+    }
+
+    #[test]
+    fn groups_tabs_by_game_origin_and_assigns_distinct_profile_uuids() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+
+        let (g1, a1) = hub
+            .open_new_tab(
+                "https://pmotschmann.github.io/Evolve/",
+                Some("Evolve Idle"),
+                Some("Conta Principal"),
+            )
+            .unwrap();
+        let (g2, a2) = hub
+            .open_new_tab(
+                "https://www.pmotschmann.github.io/Evolve/?tab=2",
+                Some("Nome Ignorado Pois Grupo Existe"),
+                Some("Farm 2"),
+            )
+            .unwrap();
+        let (g3, a3) = hub
+            .open_new_tab(
+                "https://trimps.github.io/",
+                Some("Trimps"),
+                Some("Trimps 1"),
+            )
+            .unwrap();
+
+        assert_eq!(g1.id, g2.id);
+        assert_eq!(g1.name, "Evolve Idle");
+        assert_ne!(g1.id, g3.id);
+        assert_ne!(a1.data_store_uuid, a2.data_store_uuid);
+        assert_ne!(a1.data_store_uuid, a3.data_store_uuid);
+        assert_ne!(a2.data_store_uuid, a3.data_store_uuid);
+
+        let sidebar = hub.sidebar_groups().unwrap();
+        assert_eq!(sidebar.len(), 2);
+        assert_eq!(sidebar[0].group.name, "Evolve Idle");
+        assert_eq!(sidebar[0].active_count, 2);
+        assert_eq!(sidebar[0].accounts.len(), 2);
+        assert_eq!(sidebar[0].accounts[0].account_name, "Conta Principal");
+        assert_eq!(sidebar[0].accounts[1].account_name, "Farm 2");
+
+        assert_eq!(sidebar[1].group.name, "Trimps");
+        assert_eq!(sidebar[1].active_count, 1);
+        assert_eq!(sidebar[1].accounts[0].account_name, "Trimps 1");
+    }
+
+    #[test]
+    fn blocks_fifth_simultaneous_session_in_same_game_and_allows_after_closing_one() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let game_url = "https://pmotschmann.github.io/Evolve/";
+
+        let mut accounts = Vec::new();
+        for idx in 1..=4 {
+            let (_, acc) = hub
+                .open_new_tab(game_url, Some("Evolve Idle"), Some(&format!("Conta {idx}")))
+                .unwrap();
+            accounts.push(acc);
+        }
+
+        let uuids: HashSet<Uuid> = accounts.iter().map(|a| a.data_store_uuid).collect();
+        assert_eq!(uuids.len(), 4);
+
+        // 5a sessão simultânea no mesmo jogo deve ser bloqueada com orientação clara.
+        let fifth_err = hub
+            .open_new_tab(game_url, Some("Evolve Idle"), Some("Conta 5"))
+            .unwrap_err();
+        match &fifth_err {
+            HubError::GameSessionLimitReached {
+                group_name,
+                active_count,
+                limit,
+                ..
+            } => {
+                assert_eq!(group_name, "Evolve Idle");
+                assert_eq!(*active_count, 4);
+                assert_eq!(*limit, 4);
+            }
+            other => panic!("esperado GameSessionLimitReached, obtido {other:?}"),
+        }
+        assert!(fifth_err.to_string().contains("Encerre uma sessão"));
+
+        // Encerrar a Conta 1 mantém o perfil salvo (inativo) e libera vaga para abrir a Conta 5.
+        let close_out = hub.close_session(accounts[0].id).unwrap();
+        assert!(!close_out.closed_account.is_active);
+        assert_eq!(
+            close_out.closed_account.data_store_uuid,
+            accounts[0].data_store_uuid
+        );
+
+        let (_, acc5) = hub
+            .open_new_tab(game_url, Some("Evolve Idle"), Some("Conta 5"))
+            .unwrap();
+        assert_ne!(acc5.data_store_uuid, accounts[0].data_store_uuid);
+
+        // Com Contas 2, 3, 4 e 5 ativas (4/4), tentar reativar a Conta 1 salva também é bloqueado.
+        let reactivate_err = hub.select_account(accounts[0].id).unwrap_err();
+        assert!(matches!(
+            reactivate_err,
+            HubError::GameSessionLimitReached {
+                active_count: 4,
+                limit: 4,
+                ..
+            }
+        ));
+
+        // Encerrar Conta 5 permite reativar Conta 1 preservando exatamente seu UUID original.
+        hub.close_session(acc5.id).unwrap();
+        let reopened = hub.select_account(accounts[0].id).unwrap();
+        match reopened {
+            SelectOutcome::Activated(acc) => {
+                assert!(acc.is_active);
+                assert_eq!(acc.id, accounts[0].id);
+                assert_eq!(acc.data_store_uuid, accounts[0].data_store_uuid);
+            }
+            other => panic!("esperado SelectOutcome::Activated, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforces_session_limit_independently_per_game() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let game_a = "https://pmotschmann.github.io/Evolve/";
+        let game_b = "https://trimps.github.io/";
+
+        let mut game_a_accounts = Vec::new();
+        for idx in 1..=4 {
+            let (_, acc) = hub
+                .open_new_tab(game_a, Some("Jogo A"), Some(&format!("A-{idx}")))
+                .unwrap();
+            game_a_accounts.push(acc);
+        }
+
+        // Jogo A atingiu 4/4.
+        assert!(matches!(
+            hub.open_new_tab(game_a, Some("Jogo A"), Some("A-5")),
+            Err(HubError::GameSessionLimitReached { .. })
+        ));
+
+        // Jogo B continua completamente livre para abrir até 4 sessões simultâneas.
+        let mut game_b_accounts = Vec::new();
+        for idx in 1..=4 {
+            let (_, acc) = hub
+                .open_new_tab(game_b, Some("Jogo B"), Some(&format!("B-{idx}")))
+                .unwrap();
+            game_b_accounts.push(acc);
+        }
+
+        // 5a sessão no Jogo B é bloqueada.
+        assert!(matches!(
+            hub.open_new_tab(game_b, Some("Jogo B"), Some("B-5")),
+            Err(HubError::GameSessionLimitReached { .. })
+        ));
+
+        // Encerrar uma sessão no Jogo B NÃO libera vaga no Jogo A.
+        hub.close_session(game_b_accounts[0].id).unwrap();
+        assert!(matches!(
+            hub.open_new_tab(game_a, Some("Jogo A"), Some("A-5")),
+            Err(HubError::GameSessionLimitReached { .. })
+        ));
+
+        // Mas libera vaga no próprio Jogo B.
+        hub.open_new_tab(game_b, Some("Jogo B"), Some("B-5"))
+            .unwrap();
+
+        let sidebar = hub.sidebar_groups().unwrap();
+        assert_eq!(sidebar.len(), 2);
+        assert_eq!(sidebar[0].active_count, 4);
+        assert_eq!(sidebar[1].active_count, 4);
+        assert_eq!(hub.active_session_count().unwrap(), 8);
+    }
+
+    #[test]
+    fn restores_groups_accounts_uuids_and_selection_after_app_reopen() {
+        let (dir, db_path) = temp_db_path("reopen");
+
+        let (expected_groups, expected_active_uuids, expected_selected) = {
+            let mut hub = HubManager::open(&db_path).unwrap();
+            let (_, a1) = hub
+                .open_new_tab(
+                    "https://pmotschmann.github.io/Evolve/",
+                    Some("Evolve Idle"),
+                    Some("Conta 1"),
+                )
+                .unwrap();
+            let (_, a2) = hub
+                .open_new_tab(
+                    "https://pmotschmann.github.io/Evolve/",
+                    Some("Evolve Idle"),
+                    Some("Conta 2"),
+                )
+                .unwrap();
+            let (_, b1) = hub
+                .open_new_tab(
+                    "https://trimps.github.io/",
+                    Some("Trimps"),
+                    Some("Trimps 1"),
+                )
+                .unwrap();
+
+            // Deixa a2 inativa e seleciona a1 explicitamente.
+            hub.close_session(a2.id).unwrap();
+            hub.select_account(a1.id).unwrap();
+
+            let groups = hub.sidebar_groups().unwrap();
+            let active_uuids = vec![a1.data_store_uuid, b1.data_store_uuid];
+            (groups, active_uuids, Some(a1.id))
+        };
+
+        let reopened = HubManager::open(&db_path).unwrap();
+        assert_eq!(reopened.selected_account_id(), expected_selected);
+        assert_eq!(reopened.sidebar_groups().unwrap(), expected_groups);
+
+        let restored_active_uuids: Vec<Uuid> = reopened
+            .active_accounts()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.data_store_uuid)
+            .collect();
+        assert_eq!(restored_active_uuids, expected_active_uuids);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_non_colliding_default_account_names_and_frees_slot_on_delete() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let url = "https://trimps.github.io/";
+
+        let (group, a1) = hub.open_new_tab(url, None, None).unwrap();
+        let (_, a2) = hub.open_new_tab(url, None, None).unwrap();
+        let (_, a3) = hub.open_new_tab(url, None, None).unwrap();
+        let (_, a4) = hub.open_new_tab(url, None, None).unwrap();
+
+        assert_eq!(group.name, "trimps.github.io");
+        assert_eq!(a1.account_name, "Conta 1");
+        assert_eq!(a2.account_name, "Conta 2");
+        assert_eq!(a3.account_name, "Conta 3");
+        assert_eq!(a4.account_name, "Conta 4");
+
+        let (prefill_group, prefill_url) = hub.group_prefill(group.id).unwrap().unwrap();
+        assert_eq!(prefill_group.id, group.id);
+        assert_eq!(prefill_url, "https://trimps.github.io/");
+
+        // Remover Conta 2 libera vaga e próximo nome padrão reutiliza "Conta 2" sem colisão.
+        hub.delete_account(a2.id).unwrap();
+        let (_, replacement) = hub.open_new_tab(url, None, None).unwrap();
+        assert_eq!(replacement.account_name, "Conta 2");
+        assert_ne!(replacement.data_store_uuid, a2.data_store_uuid);
+
+        // Remover todas as contas limpa o grupo e zera seleção.
+        for id in [a1.id, a3.id, a4.id, replacement.id] {
+            hub.delete_account(id).unwrap();
+        }
+        assert!(hub.sidebar_groups().unwrap().is_empty());
+        assert_eq!(hub.selected_account_id(), None);
+        assert_eq!(hub.active_session_count().unwrap(), 0);
+    }
+}

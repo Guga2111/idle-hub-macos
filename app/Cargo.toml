@@ -1,12 +1,14 @@
 [package]
-name = "idle-hub-webkit-probe"
+name = "idle-hub"
 version = "0.1.0"
 edition = "2021"
-description = "Protótipo mínimo em Rust + AppKit + WebKit para validar isolamento de perfis, execução em segundo plano e consumo de recursos no macOS 14+."
+description = "Idle Hub para macOS — abas nativas com AppKit + WebKit, agrupamento por jogo e perfis isolados persistentes."
 
 [dependencies]
+rusqlite = "0.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -31,19 +33,33 @@ objc2-foundation = { version = "0.3", features = [
 ] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    "NSBox",
     "NSButton",
+    "NSClipView",
     "NSColor",
     "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
     "NSGraphics",
     "NSMenu",
     "NSMenuItem",
+    "NSParagraphStyle",
     "NSResponder",
     "NSRunningApplication",
+    "NSScrollView",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
+    "NSText",
+    "NSTextField",
     "NSView",
     "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "0.3", features = [
+    "CALayer",
     "objc2-core-foundation",
 ] }
 objc2-web-kit = { version = "0.3", features = [

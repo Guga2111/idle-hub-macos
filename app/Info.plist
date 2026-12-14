@@ -5,13 +5,13 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>pt-BR</string>
     <key>CFBundleExecutable</key>
-    <string>idle-hub-webkit-probe</string>
+    <string>idle-hub</string>
     <key>CFBundleIdentifier</key>
-    <string>com.idlehub.webkit-probe</string>
+    <string>com.idlehub.macos</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Idle Hub WebKit Probe</string>
+    <string>Idle Hub</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -20,11 +20,6 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-    </dict>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

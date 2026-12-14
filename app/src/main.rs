@@ -1,7 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use idle_hub_webkit_probe::config::AppConfig;
+use idle_hub::config::AppConfig;
 
 fn main() -> ExitCode {
     let config = match AppConfig::from_args(env::args()) {
@@ -19,8 +19,8 @@ fn main() -> ExitCode {
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(err) = idle_hub_webkit_probe::macos_app::run(config) {
-            eprintln!("Erro ao executar protótipo WebKit: {err}");
+        if let Err(err) = idle_hub::macos_app::run(config) {
+            eprintln!("Erro ao executar Idle Hub: {err}");
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
 
     #[cfg(not(target_os = "macos"))]
     {
-        eprintln!("Este protótipo requer macOS 14+ com AppKit e WebKit.");
+        eprintln!("Idle Hub requer macOS 14+ com AppKit e WebKit.");
         ExitCode::FAILURE
     }
 }
