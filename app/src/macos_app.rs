@@ -8,14 +8,14 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
-    NSEventModifierFlags, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode,
-    NSMenu, NSMenuItem, NSScrollView, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField,
-    NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSScrollView, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSActivityOptions, NSError, NSNotification, NSObject,
@@ -31,12 +31,20 @@ use uuid::Uuid;
 use crate::config::{AppConfig, SchedulingPolicy, WindowState};
 use crate::control::{ControlCommand, ControlEnvelope, ControlResponse, ControlServer};
 use crate::hub::{HubManager, SelectOutcome};
-use crate::model::{AccountProfile, GameGroupView};
+use crate::layout::{
+    compute_grid_tile_rects, compute_webview_visibility, select_grid_account_ids, RectF,
+    MAX_GRID_TILES,
+};
+use crate::model::{AccountProfile, GameGroupView, ViewMode};
 
 const SIDEBAR_WIDTH: f64 = 276.0;
-const SIDEBAR_HEADER_HEIGHT: f64 = 58.0;
+const SIDEBAR_HEADER_HEIGHT: f64 = 96.0;
 const NEW_TAB_CARD_WIDTH: f64 = 540.0;
 const NEW_TAB_CARD_HEIGHT: f64 = 420.0;
+const GRID_PADDING: f64 = 8.0;
+const GRID_GAP: f64 = 8.0;
+const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
+const GRID_TILE_BORDER_INSET: f64 = 1.0;
 
 #[link(name = "System", kind = "dylib")]
 extern "C" {
@@ -90,26 +98,21 @@ impl FlippedView {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MainViewMode {
-    Game(Uuid),
-    NewTab,
-}
-
-impl MainViewMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Game(_) => "game",
-            Self::NewTab => "new_tab",
-        }
-    }
-}
-
 struct ActiveWebView {
+    instance_id: u64,
     account_id: Uuid,
     data_store_uuid: Uuid,
     url: String,
+    data_store: Retained<WKWebsiteDataStore>,
     webview: Retained<WKWebView>,
+}
+
+struct GridTileControls {
+    container: Retained<NSBox>,
+    header_bar: Retained<NSView>,
+    select_button: Retained<NSButton>,
+    shortcut_label: Retained<NSTextField>,
+    focus_button: Retained<NSButton>,
 }
 
 struct NewTabControls {
@@ -121,11 +124,21 @@ struct NewTabControls {
     error_box: Retained<NSBox>,
     error_label: Retained<NSTextField>,
     cancel_button: Retained<NSButton>,
+    submit_button: Retained<NSButton>,
 }
 
 struct SidebarControls {
     subtitle_label: Retained<NSTextField>,
+    add_button: Retained<NSButton>,
+    focus_mode_button: Retained<NSButton>,
+    grid_mode_button: Retained<NSButton>,
     scroll_view: Retained<NSScrollView>,
+}
+
+struct MenuControls {
+    focus_view_item: Retained<NSMenuItem>,
+    grid_view_item: Retained<NSMenuItem>,
+    account_slot_items: Vec<Retained<NSMenuItem>>,
 }
 
 struct RuntimeContext {
@@ -141,16 +154,28 @@ struct AppDelegateIvars {
     sidebar_controls: OnceCell<SidebarControls>,
     main_area: OnceCell<Retained<NSView>>,
     game_container: OnceCell<Retained<NSView>>,
+    grid_backdrop: OnceCell<Retained<NSBox>>,
+    grid_tiles: OnceCell<Vec<GridTileControls>>,
     new_tab_controls: OnceCell<NewTabControls>,
-    status_item: OnceCell<Retained<NSStatusItem>>,
+    menu_controls: OnceCell<MenuControls>,
+    status_item: RefCell<Option<Retained<NSStatusItem>>>,
+    status_menu_actions: RefCell<Vec<(String, isize)>>,
+    status_menu_account_ids: RefCell<Vec<Uuid>>,
     webviews: RefCell<HashMap<Uuid, ActiveWebView>>,
+    shutdown_data_stores: RefCell<Vec<Retained<WKWebsiteDataStore>>>,
+    next_webview_instance_id: Cell<u64>,
     sidebar_account_ids: RefCell<Vec<Uuid>>,
     sidebar_group_ids: RefCell<Vec<Uuid>>,
-    main_view_mode: Cell<MainViewMode>,
+    grid_slot_account_ids: RefCell<Vec<Uuid>>,
+    showing_new_tab: Cell<bool>,
+    view_mode: Cell<ViewMode>,
     window_state: Cell<WindowState>,
     new_tab_error: RefCell<Option<String>>,
     sidebar_notice: RefCell<Option<String>>,
     activity_token: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    defer_quit_terminate: Cell<bool>,
+    is_terminating: Cell<bool>,
+    last_shutdown_closed_webviews: Cell<usize>,
 }
 
 define_class!(
@@ -181,16 +206,12 @@ define_class!(
             _sender: &NSApplication,
             has_visible_windows: bool,
         ) -> bool {
-            if !has_visible_windows {
-                self.apply_window_state(WindowState::Visible);
-            }
-            true
+            self.handle_dock_reopen(has_visible_windows)
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn application_will_terminate(&self, _notification: &NSNotification) {
-            self.release_activity_assertion();
-            self.ivars().webviews.borrow_mut().clear();
+            self.teardown_all_sessions();
             self.ivars().context.borrow_mut().take();
         }
     }
@@ -202,15 +223,26 @@ define_class!(
             false
         }
 
+        #[unsafe(method(windowWillMiniaturize:))]
+        fn window_will_miniaturize(&self, _notification: &NSNotification) {
+            self.ivars().window_state.set(WindowState::Minimized);
+            self.relayout_views();
+            self.rebuild_status_menu();
+        }
+
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _notification: &NSNotification) {
             self.ivars().window_state.set(WindowState::Minimized);
+            self.relayout_views();
+            self.rebuild_status_menu();
         }
 
         #[unsafe(method(windowDidDeminiaturize:))]
         fn window_did_deminiaturize(&self, _notification: &NSNotification) {
             self.ivars().window_state.set(WindowState::Visible);
             self.relayout_views();
+            self.rebuild_status_menu();
+            self.focus_active_surface();
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -226,8 +258,21 @@ define_class!(
             self.apply_window_state(WindowState::Visible);
         }
 
+        #[unsafe(method(closeWindowToMenuBar:))]
+        fn action_close_window_to_menu_bar(&self, _sender: Option<&AnyObject>) {
+            self.close_window_to_menu_bar();
+        }
+
+        #[unsafe(method(minimizeWindow:))]
+        fn action_minimize_window(&self, _sender: Option<&AnyObject>) {
+            self.apply_window_state(WindowState::Minimized);
+        }
+
         #[unsafe(method(openNewTab:))]
         fn action_open_new_tab(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
             self.open_new_tab_panel(None);
         }
 
@@ -257,6 +302,62 @@ define_class!(
             self.cancel_new_tab_panel();
         }
 
+        #[unsafe(method(setFocusView:))]
+        fn action_set_focus_view(&self, _sender: Option<&AnyObject>) {
+            let _ = self.set_view_mode(ViewMode::Focus, true);
+        }
+
+        #[unsafe(method(setGridView:))]
+        fn action_set_grid_view(&self, _sender: Option<&AnyObject>) {
+            let _ = self.set_view_mode(ViewMode::Grid, true);
+        }
+
+        #[unsafe(method(toggleViewMode:))]
+        fn action_toggle_view_mode(&self, _sender: Option<&AnyObject>) {
+            let next = self.ivars().view_mode.get().toggle();
+            let _ = self.set_view_mode(next, true);
+        }
+
+        #[unsafe(method(selectGridTile:))]
+        fn action_select_grid_tile(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    let _ = self.select_grid_tile(tag as usize, false);
+                }
+            }
+        }
+
+        #[unsafe(method(focusGridTile:))]
+        fn action_focus_grid_tile(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    let _ = self.select_grid_tile(tag as usize, true);
+                }
+            }
+        }
+
+        #[unsafe(method(selectAccountShortcut:))]
+        fn action_select_account_shortcut(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    let _ = self.select_account_by_slot(tag as usize);
+                }
+            }
+        }
+
+        #[unsafe(method(selectPreviousAccount:))]
+        fn action_select_previous_account(&self, _sender: Option<&AnyObject>) {
+            let _ = self.select_adjacent_account(false);
+        }
+
+        #[unsafe(method(selectNextAccount:))]
+        fn action_select_next_account(&self, _sender: Option<&AnyObject>) {
+            let _ = self.select_adjacent_account(true);
+        }
+
         #[unsafe(method(selectAccountFromSidebar:))]
         fn action_select_account_from_sidebar(&self, sender: Option<&AnyObject>) {
             if let Some(obj) = sender {
@@ -270,6 +371,25 @@ define_class!(
                         .copied()
                     {
                         let _ = self.select_or_activate_account(account_id);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(selectAccountFromStatusMenu:))]
+        fn action_select_account_from_status_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    if let Some(account_id) = self
+                        .ivars()
+                        .status_menu_account_ids
+                        .borrow()
+                        .get(tag as usize)
+                        .copied()
+                    {
+                        let _ = self.select_or_activate_account(account_id);
+                        self.apply_window_state(WindowState::Visible);
                     }
                 }
             }
@@ -295,8 +415,10 @@ define_class!(
 
         #[unsafe(method(closeSelectedSession:))]
         fn action_close_selected_session(&self, _sender: Option<&AnyObject>) {
-            if let MainViewMode::Game(account_id) = self.ivars().main_view_mode.get() {
-                let _ = self.close_account_session(account_id);
+            if !self.ivars().showing_new_tab.get() {
+                if let Some(account_id) = self.current_selected_account_id() {
+                    let _ = self.close_account_session(account_id);
+                }
             }
         }
 
@@ -326,9 +448,8 @@ define_class!(
 
         #[unsafe(method(quitApp:))]
         fn action_quit_app(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
-            let app = NSApplication::sharedApplication(mtm);
-            app.terminate(None);
+            let defer = self.ivars().defer_quit_terminate.get();
+            self.quit_app_cleanly(defer);
         }
     }
 );
@@ -336,11 +457,8 @@ define_class!(
 impl AppDelegate {
     fn new(mtm: MainThreadMarker, context: RuntimeContext) -> Retained<Self> {
         let initial_window_state = context.config.initial_window_state;
-        let initial_mode = context
-            .hub
-            .selected_account_id()
-            .map(MainViewMode::Game)
-            .unwrap_or(MainViewMode::NewTab);
+        let initial_view_mode = context.hub.view_mode();
+        let initial_showing_new_tab = context.hub.selected_account_id().is_none();
 
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
             context: RefCell::new(Some(context)),
@@ -348,28 +466,42 @@ impl AppDelegate {
             sidebar_controls: OnceCell::new(),
             main_area: OnceCell::new(),
             game_container: OnceCell::new(),
+            grid_backdrop: OnceCell::new(),
+            grid_tiles: OnceCell::new(),
             new_tab_controls: OnceCell::new(),
-            status_item: OnceCell::new(),
+            menu_controls: OnceCell::new(),
+            status_item: RefCell::new(None),
+            status_menu_actions: RefCell::new(Vec::new()),
+            status_menu_account_ids: RefCell::new(Vec::new()),
             webviews: RefCell::new(HashMap::new()),
+            shutdown_data_stores: RefCell::new(Vec::new()),
+            next_webview_instance_id: Cell::new(1),
             sidebar_account_ids: RefCell::new(Vec::new()),
             sidebar_group_ids: RefCell::new(Vec::new()),
-            main_view_mode: Cell::new(initial_mode),
+            grid_slot_account_ids: RefCell::new(Vec::new()),
+            showing_new_tab: Cell::new(initial_showing_new_tab),
+            view_mode: Cell::new(initial_view_mode),
             window_state: Cell::new(initial_window_state),
             new_tab_error: RefCell::new(None),
             sidebar_notice: RefCell::new(None),
             activity_token: RefCell::new(None),
+            defer_quit_terminate: Cell::new(false),
+            is_terminating: Cell::new(false),
+            last_shutdown_closed_webviews: Cell::new(0),
         });
         unsafe { msg_send![super(this), init] }
     }
 
     fn setup_runtime(&self) {
         let mtm = MainThreadMarker::from(self);
-        let (config, restored_active_accounts) = {
+        let (config, restored_active_accounts, restored_view_mode) = {
             let guard = self.ivars().context.borrow();
             let ctx = guard.as_ref().expect("RuntimeContext indisponível");
             let active = ctx.hub.active_accounts().unwrap_or_default();
-            (ctx.config.clone(), active)
+            (ctx.config.clone(), active, ctx.hub.view_mode())
         };
+
+        self.ivars().view_mode.set(restored_view_mode);
 
         self.setup_main_menu(mtm);
         self.setup_status_item(mtm);
@@ -379,34 +511,22 @@ impl AppDelegate {
             self.create_webview_for_account(mtm, account, config.scheduling_policy);
         }
 
-        if let Some(selected_id) = self.current_selected_account_id() {
-            self.ivars()
-                .main_view_mode
-                .set(MainViewMode::Game(selected_id));
-        } else {
-            self.ivars().main_view_mode.set(MainViewMode::NewTab);
-        }
+        let has_selected = self.current_selected_account_id().is_some();
+        self.ivars().showing_new_tab.set(!has_selected);
 
         self.sync_activity_assertion();
+        self.sync_view_mode_controls();
         self.rebuild_sidebar();
         self.relayout_views();
+        self.rebuild_status_menu();
         self.update_window_title();
         self.apply_window_state(config.initial_window_state);
-
-        if self.ivars().main_view_mode.get() == MainViewMode::NewTab {
-            self.focus_url_field();
-        }
+        self.focus_active_surface();
 
         if let Some(secs) = config.auto_exit_secs {
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(secs));
-                unsafe {
-                    dispatch_async_f(
-                        std::ptr::addr_of!(_dispatch_main_q),
-                        std::ptr::null_mut(),
-                        quit_on_main,
-                    );
-                }
+                schedule_terminate_on_main();
             });
         }
     }
@@ -442,18 +562,97 @@ impl AppDelegate {
             Some(self),
         );
         tabs_menu.addItem(&new_tab_item);
+        tabs_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let prev_account_item = self.make_menu_item(
+            mtm,
+            "Conta anterior",
+            sel!(selectPreviousAccount:),
+            "[",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        tabs_menu.addItem(&prev_account_item);
+
+        let next_account_item = self.make_menu_item(
+            mtm,
+            "Próxima conta",
+            sel!(selectNextAccount:),
+            "]",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        tabs_menu.addItem(&next_account_item);
+        tabs_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let mut account_slot_items = Vec::with_capacity(MAX_GRID_TILES);
+        for slot in 0..MAX_GRID_TILES {
+            let key = (slot + 1).to_string();
+            let title = format!("Conta {}", slot + 1);
+            let item = self.make_menu_item(
+                mtm,
+                &title,
+                sel!(selectAccountShortcut:),
+                &key,
+                NSEventModifierFlags::Command,
+                Some(self),
+            );
+            item.setTag(slot as isize);
+            tabs_menu.addItem(&item);
+            account_slot_items.push(item);
+        }
+
+        tabs_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let close_tab_item = self.make_menu_item(
             mtm,
             "Encerrar sessão atual",
             sel!(closeSelectedSession:),
-            "w",
+            "W",
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
             Some(self),
         );
         tabs_menu.addItem(&close_tab_item);
         tabs_menu_item.setSubmenu(Some(&tabs_menu));
         main_menu.addItem(&tabs_menu_item);
+
+        // Menu Visualizar (Foco / Grade)
+        let view_menu_item = NSMenuItem::new(mtm);
+        let view_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Visualizar"));
+
+        let toggle_view_item = self.make_menu_item(
+            mtm,
+            "Alternar foco e grade",
+            sel!(toggleViewMode:),
+            "g",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        view_menu.addItem(&toggle_view_item);
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let focus_view_item = self.make_menu_item(
+            mtm,
+            "Visão em foco",
+            sel!(setFocusView:),
+            "1",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            Some(self),
+        );
+        view_menu.addItem(&focus_view_item);
+
+        let grid_view_item = self.make_menu_item(
+            mtm,
+            "Visão em grade",
+            sel!(setGridView:),
+            "2",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            Some(self),
+        );
+        view_menu.addItem(&grid_view_item);
+
+        view_menu_item.setSubmenu(Some(&view_menu));
+        main_menu.addItem(&view_menu_item);
 
         // Menu Editar (First Responder para ⌘C/⌘V/⌘X/⌘A funcionarem em NSTextField e WKWebView)
         let edit_menu_item = NSMenuItem::new(mtm);
@@ -463,7 +662,7 @@ impl AppDelegate {
             (
                 "Refazer",
                 sel!(redo:),
-                "z",
+                "Z",
                 NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
             ),
             ("Recortar", sel!(cut:), "x", NSEventModifierFlags::Command),
@@ -482,7 +681,49 @@ impl AppDelegate {
         edit_menu_item.setSubmenu(Some(&edit_menu));
         main_menu.addItem(&edit_menu_item);
 
+        // Menu Janela (⌘W oculta janela na barra de menus; ⌘M minimiza)
+        let window_menu_item = NSMenuItem::new(mtm);
+        let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Janela"));
+        let close_window_item = self.make_menu_item(
+            mtm,
+            "Fechar janela",
+            sel!(closeWindowToMenuBar:),
+            "w",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        window_menu.addItem(&close_window_item);
+
+        let minimize_window_item = self.make_menu_item(
+            mtm,
+            "Minimizar",
+            sel!(minimizeWindow:),
+            "m",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        window_menu.addItem(&minimize_window_item);
+        window_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let show_window_item = self.make_menu_item(
+            mtm,
+            "Mostrar janela",
+            sel!(showWindow:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        window_menu.addItem(&show_window_item);
+
+        window_menu_item.setSubmenu(Some(&window_menu));
+        main_menu.addItem(&window_menu_item);
+
         app.setMainMenu(Some(&main_menu));
+        let _ = self.ivars().menu_controls.set(MenuControls {
+            focus_view_item,
+            grid_view_item,
+            account_slot_items,
+        });
     }
 
     fn make_menu_item(
@@ -516,18 +757,171 @@ impl AppDelegate {
         let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = status_item.button(mtm) {
             button.setTitle(ns_string!("IdleHub"));
+            button.setToolTip(Some(ns_string!("Idle Hub — execução na barra de menus")));
+        }
+        *self.ivars().status_item.borrow_mut() = Some(status_item);
+        self.rebuild_status_menu();
+    }
+
+    fn rebuild_status_menu(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let status_item = { self.ivars().status_item.borrow().clone() };
+        let Some(status_item) = status_item else {
+            return;
+        };
+
+        let (groups, selected_id) = {
+            let guard = self.ivars().context.borrow();
+            match guard.as_ref() {
+                Some(ctx) => (
+                    ctx.hub.sidebar_groups().unwrap_or_default(),
+                    ctx.hub.selected_account_id(),
+                ),
+                None => (Vec::new(), None),
+            }
+        };
+
+        let active_count: usize = groups.iter().map(|g| g.active_count).sum();
+        let view_mode = self.ivars().view_mode.get();
+        let window_state = self.ivars().window_state.get();
+
+        if let Some(button) = status_item.button(mtm) {
+            let title = if active_count > 0 {
+                format!("IdleHub ({active_count})")
+            } else {
+                "IdleHub".to_string()
+            };
+            button.setTitle(&NSString::from_str(&title));
+            let state_desc = match window_state {
+                WindowState::Visible => "janela visível",
+                WindowState::Minimized => "janela minimizada",
+                WindowState::Hidden => "em segundo plano",
+            };
+            let mode_desc = match view_mode {
+                ViewMode::Focus => "Foco",
+                ViewMode::Grid => "Grade",
+            };
+            let tip =
+                format!("Idle Hub — {active_count} sessões ativas · {mode_desc} · {state_desc}");
+            button.setToolTip(Some(&NSString::from_str(&tip)));
         }
 
         let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        let mut actions: Vec<(String, isize)> = Vec::new();
+        let mut menu_account_ids: Vec<Uuid> = Vec::new();
+        let mut next_idx: isize = 0;
+
+        let mode_label = match view_mode {
+            ViewMode::Focus => "Foco",
+            ViewMode::Grid => "Grade",
+        };
+        let window_label = match window_state {
+            WindowState::Visible => "Janela visível",
+            WindowState::Minimized => "Minimizado",
+            WindowState::Hidden => "Em segundo plano",
+        };
+        let summary_text = match active_count {
+            0 => format!("Nenhuma sessão ativa · {window_label}"),
+            1 => format!("1 sessão ativa · {mode_label} · {window_label}"),
+            n => format!("{n} sessões ativas · {mode_label} · {window_label}"),
+        };
+        let summary_item = self.make_menu_item(
+            mtm,
+            &summary_text,
+            sel!(showWindow:),
+            "",
+            NSEventModifierFlags::empty(),
+            None,
+        );
+        summary_item.setEnabled(false);
+        menu.addItem(&summary_item);
+        next_idx += 1;
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        next_idx += 1;
+
+        // Mostrar / reabrir janela
+        let show_title = match window_state {
+            WindowState::Visible => "Trazer janela para frente",
+            WindowState::Minimized => "Restaurar janela",
+            WindowState::Hidden => "Reabrir janela",
+        };
         let show_item = self.make_menu_item(
             mtm,
-            "Mostrar janela",
+            show_title,
             sel!(showWindow:),
             "",
             NSEventModifierFlags::empty(),
             Some(self),
         );
         menu.addItem(&show_item);
+        actions.push(("show_window".to_string(), next_idx));
+        next_idx += 1;
+
+        if window_state == WindowState::Visible {
+            let hide_item = self.make_menu_item(
+                mtm,
+                "Ocultar janela na barra de menus",
+                sel!(closeWindowToMenuBar:),
+                "",
+                NSEventModifierFlags::empty(),
+                Some(self),
+            );
+            menu.addItem(&hide_item);
+            actions.push(("hide_window".to_string(), next_idx));
+            next_idx += 1;
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        next_idx += 1;
+
+        // Alternância Foco / Grade no menu da barra de menus
+        let focus_item = self.make_menu_item(
+            mtm,
+            "Visão em foco",
+            sel!(setFocusView:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        focus_item.setState(if view_mode == ViewMode::Focus {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        menu.addItem(&focus_item);
+        actions.push(("set_focus".to_string(), next_idx));
+        next_idx += 1;
+
+        let grid_item = self.make_menu_item(
+            mtm,
+            "Visão em grade",
+            sel!(setGridView:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        grid_item.setState(if view_mode == ViewMode::Grid {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        menu.addItem(&grid_item);
+        actions.push(("set_grid".to_string(), next_idx));
+        next_idx += 1;
+
+        let toggle_item = self.make_menu_item(
+            mtm,
+            "Alternar foco e grade",
+            sel!(toggleViewMode:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        menu.addItem(&toggle_item);
+        actions.push(("toggle_view_mode".to_string(), next_idx));
+        next_idx += 1;
 
         let new_tab_item = self.make_menu_item(
             mtm,
@@ -538,8 +932,48 @@ impl AppDelegate {
             Some(self),
         );
         menu.addItem(&new_tab_item);
+        actions.push(("new_tab".to_string(), next_idx));
+        next_idx += 1;
+
+        // Lista rápida das sessões ativas
+        let active_entries: Vec<(&str, &AccountProfile)> = groups
+            .iter()
+            .flat_map(|g| {
+                g.accounts
+                    .iter()
+                    .filter(|acc| acc.is_active)
+                    .map(move |acc| (g.group.name.as_str(), acc))
+            })
+            .collect();
+
+        if !active_entries.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            next_idx += 1;
+
+            for (group_name, acc) in active_entries {
+                let tag = menu_account_ids.len() as isize;
+                menu_account_ids.push(acc.id);
+                let title = format!("● {group_name} · {}", acc.account_name);
+                let item = self.make_menu_item(
+                    mtm,
+                    &title,
+                    sel!(selectAccountFromStatusMenu:),
+                    "",
+                    NSEventModifierFlags::empty(),
+                    Some(self),
+                );
+                item.setTag(tag);
+                if selected_id == Some(acc.id) {
+                    item.setState(NSControlStateValueOn);
+                }
+                menu.addItem(&item);
+                actions.push((format!("select_account:{}", acc.id), next_idx));
+                next_idx += 1;
+            }
+        }
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        next_idx += 1;
 
         let quit_item = self.make_menu_item(
             mtm,
@@ -550,9 +984,11 @@ impl AppDelegate {
             Some(self),
         );
         menu.addItem(&quit_item);
+        actions.push(("quit".to_string(), next_idx));
 
         status_item.setMenu(Some(&menu));
-        let _ = self.ivars().status_item.set(status_item);
+        *self.ivars().status_menu_actions.borrow_mut() = actions;
+        *self.ivars().status_menu_account_ids.borrow_mut() = menu_account_ids;
     }
 
     fn setup_window(&self, mtm: MainThreadMarker) {
@@ -593,7 +1029,7 @@ impl AppDelegate {
         );
         sidebar_box.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
 
-        // Cabeçalho da sidebar com título e botão +
+        // Cabeçalho da sidebar com título, botão + e seletor Foco / Grade
         let header_rect = NSRect::new(
             NSPoint::new(0.0, root_bounds.size.height - SIDEBAR_HEADER_HEIGHT),
             NSSize::new(SIDEBAR_WIDTH, SIDEBAR_HEADER_HEIGHT),
@@ -606,7 +1042,7 @@ impl AppDelegate {
         let title_label = make_label(
             mtm,
             "Idle Hub",
-            NSRect::new(NSPoint::new(16.0, 28.0), NSSize::new(180.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 66.0), NSSize::new(180.0, 22.0)),
             &NSFont::boldSystemFontOfSize(15.0),
             &NSColor::labelColor(),
         );
@@ -615,25 +1051,61 @@ impl AppDelegate {
         let subtitle_label = make_label(
             mtm,
             "0 sessões ativas",
-            NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(190.0, 16.0)),
+            NSRect::new(NSPoint::new(16.0, 48.0), NSSize::new(190.0, 16.0)),
             &NSFont::systemFontOfSize(11.0),
             &NSColor::secondaryLabelColor(),
         );
         header.addSubview(&subtitle_label);
 
-        let add_btn = self.make_button(
+        let add_button = self.make_button(
             mtm,
             "+",
             NSRect::new(
-                NSPoint::new(SIDEBAR_WIDTH - 46.0, 15.0),
+                NSPoint::new(SIDEBAR_WIDTH - 46.0, 54.0),
                 NSSize::new(32.0, 28.0),
             ),
             sel!(openNewTab:),
             -1,
         );
-        add_btn.setFont(Some(&NSFont::boldSystemFontOfSize(16.0)));
-        add_btn.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
-        header.addSubview(&add_btn);
+        add_button.setFont(Some(&NSFont::boldSystemFontOfSize(16.0)));
+        add_button.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
+        header.addSubview(&add_button);
+
+        // Alternador Foco / Grade na sidebar
+        let toggle_track = make_custom_box(
+            mtm,
+            NSRect::new(
+                NSPoint::new(14.0, 11.0),
+                NSSize::new(SIDEBAR_WIDTH - 28.0, 28.0),
+            ),
+            &NSColor::controlBackgroundColor(),
+            7.0,
+        );
+        toggle_track.setBorderWidth(1.0);
+        toggle_track.setBorderColor(&NSColor::separatorColor());
+
+        let half_w = ((SIDEBAR_WIDTH - 28.0) - 6.0) / 2.0;
+        let focus_mode_button = self.make_button(
+            mtm,
+            "Foco",
+            NSRect::new(NSPoint::new(2.0, 2.0), NSSize::new(half_w, 24.0)),
+            sel!(setFocusView:),
+            -1,
+        );
+        focus_mode_button.setToolTip(Some(ns_string!("Visão em foco — 1 conta (⌘G)")));
+        toggle_track.addSubview(&focus_mode_button);
+
+        let grid_mode_button = self.make_button(
+            mtm,
+            "Grade",
+            NSRect::new(NSPoint::new(4.0 + half_w, 2.0), NSSize::new(half_w, 24.0)),
+            sel!(setGridView:),
+            -1,
+        );
+        grid_mode_button.setToolTip(Some(ns_string!("Visão em grade — lado a lado (⌘G)")));
+        toggle_track.addSubview(&grid_mode_button);
+
+        header.addSubview(&toggle_track);
 
         let header_sep = NSBox::initWithFrame(
             NSBox::alloc(mtm),
@@ -676,7 +1148,7 @@ impl AppDelegate {
         divider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         root_view.addSubview(&divider);
 
-        // Área principal (100% jogo selecionado OU painel Nova Aba)
+        // Área principal (Foco 100% jogo, Grade lado a lado OU painel Nova Aba)
         let main_rect = NSRect::new(
             NSPoint::new(SIDEBAR_WIDTH + 1.0, 0.0),
             NSSize::new(
@@ -691,27 +1163,125 @@ impl AppDelegate {
         );
         root_view.addSubview(&main_area);
 
-        // Container exclusivo para WKWebViews (preenche 100% da área principal)
+        // Container para WKWebViews (em Foco 100% tela; em Grade, backdrop + 4 molduras atrás das WebViews)
         let game_container = NSView::initWithFrame(NSView::alloc(mtm), main_area.bounds());
         game_container.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         game_container.setWantsLayer(true);
+
+        let grid_backdrop = make_custom_box(
+            mtm,
+            game_container.bounds(),
+            &NSColor::underPageBackgroundColor(),
+            0.0,
+        );
+        grid_backdrop.setHidden(true);
+        game_container.addSubview(&grid_backdrop);
+
+        let mut grid_tiles = Vec::with_capacity(MAX_GRID_TILES);
+        for slot in 0..MAX_GRID_TILES {
+            let tile = self.build_grid_tile_controls(mtm, slot);
+            game_container.addSubview(&tile.container);
+            grid_tiles.push(tile);
+        }
+
         main_area.addSubview(&game_container);
 
         // Painel nativo de Nova Aba (+)
         let new_tab_controls = self.build_new_tab_panel(mtm, main_area.bounds());
         main_area.addSubview(&new_tab_controls.overlay);
 
+        // Cadeia inicial de keyView para navegação por teclado
+        unsafe {
+            add_button.setNextKeyView(Some(&focus_mode_button));
+            focus_mode_button.setNextKeyView(Some(&grid_mode_button));
+            grid_mode_button.setNextKeyView(Some(&add_button));
+        }
+        window.setInitialFirstResponder(Some(&new_tab_controls.url_field));
+
         let _ = self.ivars().sidebar_controls.set(SidebarControls {
             subtitle_label,
+            add_button,
+            focus_mode_button,
+            grid_mode_button,
             scroll_view,
         });
         let _ = self.ivars().main_area.set(main_area);
         let _ = self.ivars().game_container.set(game_container);
+        let _ = self.ivars().grid_backdrop.set(grid_backdrop);
+        let _ = self.ivars().grid_tiles.set(grid_tiles);
         let _ = self.ivars().new_tab_controls.set(new_tab_controls);
         let _ = self.ivars().window.set(window);
+    }
+
+    fn build_grid_tile_controls(
+        &self,
+        mtm: MainThreadMarker,
+        slot_index: usize,
+    ) -> GridTileControls {
+        let initial_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 240.0));
+        let container =
+            make_custom_box(mtm, initial_frame, &NSColor::controlBackgroundColor(), 8.0);
+        container.setBorderWidth(1.0);
+        container.setBorderColor(&NSColor::separatorColor());
+        container.setHidden(true);
+
+        let header_bar = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, initial_frame.size.height - GRID_TILE_HEADER_HEIGHT),
+                NSSize::new(initial_frame.size.width, GRID_TILE_HEADER_HEIGHT),
+            ),
+        );
+
+        let select_button = self.make_button(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(8.0, 3.0), NSSize::new(180.0, 22.0)),
+            sel!(selectGridTile:),
+            slot_index as isize,
+        );
+        select_button.setBordered(false);
+        select_button.setAlignment(NSTextAlignment::Left);
+        select_button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let title_font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
+        select_button.setFont(Some(&title_font));
+        select_button.setToolTip(Some(ns_string!("Selecionar esta conta na grade")));
+        header_bar.addSubview(&select_button);
+
+        let shortcut_text = format!("⌘{}", slot_index + 1);
+        let shortcut_label = make_label(
+            mtm,
+            &shortcut_text,
+            NSRect::new(NSPoint::new(190.0, 5.0), NSSize::new(28.0, 18.0)),
+            &NSFont::systemFontOfSize(10.5),
+            &NSColor::secondaryLabelColor(),
+        );
+        shortcut_label.setAlignment(NSTextAlignment::Right);
+        header_bar.addSubview(&shortcut_label);
+
+        let focus_button = self.make_button(
+            mtm,
+            "Focar",
+            NSRect::new(NSPoint::new(224.0, 3.0), NSSize::new(66.0, 22.0)),
+            sel!(focusGridTile:),
+            slot_index as isize,
+        );
+        focus_button.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        focus_button.setToolTip(Some(ns_string!("Abrir esta conta em visão de foco")));
+        header_bar.addSubview(&focus_button);
+
+        container.addSubview(&header_bar);
+
+        GridTileControls {
+            container,
+            header_bar,
+            select_button,
+            shortcut_label,
+            focus_button,
+        }
     }
 
     fn build_new_tab_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> NewTabControls {
@@ -853,6 +1423,15 @@ impl AppDelegate {
         cancel_button.setKeyEquivalent(ns_string!("\u{1b}"));
         card.addSubview(&cancel_button);
 
+        // Anel completo de keyView para Tab / Shift-Tab no formulário Nova Aba
+        unsafe {
+            url_field.setNextKeyView(Some(&game_name_field));
+            game_name_field.setNextKeyView(Some(&account_name_field));
+            account_name_field.setNextKeyView(Some(&cancel_button));
+            cancel_button.setNextKeyView(Some(&submit_button));
+            submit_button.setNextKeyView(Some(&url_field));
+        }
+
         overlay.addSubview(&card);
 
         NewTabControls {
@@ -864,6 +1443,7 @@ impl AppDelegate {
             error_box,
             error_label,
             cancel_button,
+            submit_button,
         }
     }
 
@@ -916,10 +1496,7 @@ impl AppDelegate {
                 &wk_config,
             )
         };
-        webview.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
+        webview.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         webview.setHidden(true);
         container.addSubview(&webview);
 
@@ -929,12 +1506,17 @@ impl AppDelegate {
             let _ = unsafe { webview.loadRequest(&request) };
         }
 
+        let instance_id = self.ivars().next_webview_instance_id.get();
+        self.ivars().next_webview_instance_id.set(instance_id + 1);
+
         self.ivars().webviews.borrow_mut().insert(
             account.id,
             ActiveWebView {
+                instance_id,
                 account_id: account.id,
                 data_store_uuid: account.data_store_uuid,
                 url: account.url.clone(),
+                data_store,
                 webview,
             },
         );
@@ -947,6 +1529,172 @@ impl AppDelegate {
             }
             active.webview.setHidden(true);
             active.webview.removeFromSuperview();
+        }
+    }
+
+    fn teardown_all_sessions(&self) -> usize {
+        if self.ivars().is_terminating.replace(true) {
+            return self.ivars().last_shutdown_closed_webviews.get();
+        }
+
+        let drained: Vec<ActiveWebView> = self
+            .ivars()
+            .webviews
+            .borrow_mut()
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        let closed_count = drained.len();
+        let mut stores = self.ivars().shutdown_data_stores.borrow_mut();
+        for active in drained {
+            // Mantém o WKWebsiteDataStore vivo até NSApplicationWillTerminateNotification
+            // para que o WebKit.Networking conclua o flush de cookies em disco antes do exit(0).
+            stores.push(active.data_store);
+            unsafe {
+                active.webview.stopLoading();
+            }
+            active.webview.setHidden(true);
+            active.webview.removeFromSuperview();
+        }
+        drop(stores);
+
+        self.release_activity_assertion();
+
+        if let Some(status_item) = self.ivars().status_item.borrow_mut().take() {
+            let status_bar = NSStatusBar::systemStatusBar();
+            status_bar.removeStatusItem(&status_item);
+        }
+
+        self.ivars().last_shutdown_closed_webviews.set(closed_count);
+        closed_count
+    }
+
+    fn quit_app_cleanly(&self, defer_terminate: bool) -> usize {
+        let closed_count = self.teardown_all_sessions();
+        if defer_terminate {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(60));
+                schedule_terminate_on_main();
+            });
+        } else {
+            let mtm = MainThreadMarker::from(self);
+            let app = NSApplication::sharedApplication(mtm);
+            app.terminate(None);
+        }
+        closed_count
+    }
+
+    fn set_view_mode(
+        &self,
+        mode: ViewMode,
+        leave_new_tab_if_sessions_exist: bool,
+    ) -> Result<ViewMode, String> {
+        let updated = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let Some(ctx) = guard.as_mut() else {
+                return Err("RuntimeContext indisponível".into());
+            };
+            ctx.hub.set_view_mode(mode).map_err(|err| err.to_string())?
+        };
+
+        self.ivars().view_mode.set(updated);
+        if leave_new_tab_if_sessions_exist && !self.ivars().webviews.borrow().is_empty() {
+            self.set_new_tab_error(None);
+            self.ivars().showing_new_tab.set(false);
+        }
+
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        self.focus_active_surface();
+        Ok(updated)
+    }
+
+    fn select_grid_tile(
+        &self,
+        slot_index: usize,
+        switch_to_focus: bool,
+    ) -> Result<AccountProfile, String> {
+        let account_id = self
+            .ivars()
+            .grid_slot_account_ids
+            .borrow()
+            .get(slot_index)
+            .copied()
+            .ok_or_else(|| format!("posição {slot_index} da grade não possui conta ativa"))?;
+
+        let account = self.select_or_activate_account(account_id)?;
+        if switch_to_focus {
+            self.set_view_mode(ViewMode::Focus, true)?;
+        }
+        Ok(account)
+    }
+
+    fn select_account_by_slot(&self, slot_index: usize) -> Result<Option<AccountProfile>, String> {
+        let mtm = MainThreadMarker::from(self);
+        let (selected, policy) = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let Some(ctx) = guard.as_mut() else {
+                return Ok(None);
+            };
+            (
+                ctx.hub
+                    .select_account_by_slot(slot_index)
+                    .map_err(|err| err.to_string())?,
+                ctx.config.scheduling_policy,
+            )
+        };
+
+        if let Some(account) = selected {
+            *self.ivars().sidebar_notice.borrow_mut() = None;
+            self.set_new_tab_error(None);
+            self.create_webview_for_account(mtm, &account, policy);
+            self.ivars().showing_new_tab.set(false);
+            self.sync_activity_assertion();
+            self.sync_view_mode_controls();
+            self.rebuild_sidebar();
+            self.relayout_views();
+            self.rebuild_status_menu();
+            self.update_window_title();
+            self.focus_active_surface();
+            Ok(Some(account))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn select_adjacent_account(&self, forward: bool) -> Result<Option<AccountProfile>, String> {
+        let mtm = MainThreadMarker::from(self);
+        let (selected, policy) = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let Some(ctx) = guard.as_mut() else {
+                return Ok(None);
+            };
+            (
+                ctx.hub
+                    .select_adjacent_account(forward)
+                    .map_err(|err| err.to_string())?,
+                ctx.config.scheduling_policy,
+            )
+        };
+
+        if let Some(account) = selected {
+            *self.ivars().sidebar_notice.borrow_mut() = None;
+            self.set_new_tab_error(None);
+            self.create_webview_for_account(mtm, &account, policy);
+            self.ivars().showing_new_tab.set(false);
+            self.sync_activity_assertion();
+            self.sync_view_mode_controls();
+            self.rebuild_sidebar();
+            self.relayout_views();
+            self.rebuild_status_menu();
+            self.update_window_title();
+            self.focus_active_surface();
+            Ok(Some(account))
+        } else {
+            Ok(None)
         }
     }
 
@@ -976,23 +1724,24 @@ impl AppDelegate {
 
         self.set_new_tab_error(None);
         *self.ivars().sidebar_notice.borrow_mut() = None;
-        self.ivars().main_view_mode.set(MainViewMode::NewTab);
+        self.ivars().showing_new_tab.set(true);
         self.relayout_views();
         self.rebuild_sidebar();
+        self.rebuild_status_menu();
         self.update_window_title();
-        self.focus_url_field();
+        self.focus_active_surface();
     }
 
     fn cancel_new_tab_panel(&self) {
         if let Some(selected_id) = self.current_selected_account_id() {
             if self.ivars().webviews.borrow().contains_key(&selected_id) {
                 self.set_new_tab_error(None);
-                self.ivars()
-                    .main_view_mode
-                    .set(MainViewMode::Game(selected_id));
+                self.ivars().showing_new_tab.set(false);
                 self.relayout_views();
                 self.rebuild_sidebar();
+                self.rebuild_status_menu();
                 self.update_window_title();
+                self.focus_active_surface();
             }
         }
     }
@@ -1037,13 +1786,14 @@ impl AppDelegate {
                 self.set_new_tab_error(None);
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 self.create_webview_for_account(mtm, &account, policy);
-                self.ivars()
-                    .main_view_mode
-                    .set(MainViewMode::Game(account.id));
+                self.ivars().showing_new_tab.set(false);
                 self.sync_activity_assertion();
+                self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.relayout_views();
+                self.rebuild_status_menu();
                 self.update_window_title();
+                self.focus_active_surface();
                 Ok((group, account))
             }
             Err(err) => {
@@ -1066,28 +1816,18 @@ impl AppDelegate {
         };
 
         match outcome {
-            Ok(SelectOutcome::Focused(account)) => {
+            Ok(SelectOutcome::Focused(account)) | Ok(SelectOutcome::Activated(account)) => {
                 *self.ivars().sidebar_notice.borrow_mut() = None;
+                self.set_new_tab_error(None);
                 self.create_webview_for_account(mtm, &account, policy);
-                self.ivars()
-                    .main_view_mode
-                    .set(MainViewMode::Game(account.id));
+                self.ivars().showing_new_tab.set(false);
                 self.sync_activity_assertion();
+                self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.relayout_views();
+                self.rebuild_status_menu();
                 self.update_window_title();
-                Ok(account)
-            }
-            Ok(SelectOutcome::Activated(account)) => {
-                *self.ivars().sidebar_notice.borrow_mut() = None;
-                self.create_webview_for_account(mtm, &account, policy);
-                self.ivars()
-                    .main_view_mode
-                    .set(MainViewMode::Game(account.id));
-                self.sync_activity_assertion();
-                self.rebuild_sidebar();
-                self.relayout_views();
-                self.update_window_title();
+                self.focus_active_surface();
                 Ok(account)
             }
             Err(err) => {
@@ -1111,17 +1851,20 @@ impl AppDelegate {
                 self.destroy_webview(account_id);
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 match closed.next_selected {
-                    Some(next_id) => {
-                        self.ivars().main_view_mode.set(MainViewMode::Game(next_id));
+                    Some(_) => {
+                        self.ivars().showing_new_tab.set(false);
                     }
                     None => {
                         self.open_new_tab_panel(None);
                     }
                 }
                 self.sync_activity_assertion();
+                self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.relayout_views();
+                self.rebuild_status_menu();
                 self.update_window_title();
+                self.focus_active_surface();
                 Ok(closed.closed_account)
             }
             Err(err) => Err(err.to_string()),
@@ -1152,17 +1895,20 @@ impl AppDelegate {
 
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 match deleted.next_selected {
-                    Some(next_id) => {
-                        self.ivars().main_view_mode.set(MainViewMode::Game(next_id));
+                    Some(_) => {
+                        self.ivars().showing_new_tab.set(false);
                     }
                     None => {
                         self.open_new_tab_panel(None);
                     }
                 }
                 self.sync_activity_assertion();
+                self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.relayout_views();
+                self.rebuild_status_menu();
                 self.update_window_title();
+                self.focus_active_surface();
                 Ok(deleted.deleted_account)
             }
             Err(err) => Err(err.to_string()),
@@ -1187,12 +1933,94 @@ impl AppDelegate {
         }
     }
 
-    fn focus_url_field(&self) {
-        if let (Some(window), Some(controls)) = (
-            self.ivars().window.get(),
-            self.ivars().new_tab_controls.get(),
-        ) {
-            let _ = window.makeFirstResponder(Some(&controls.url_field));
+    fn focus_active_surface(&self) {
+        if self.ivars().window_state.get() != WindowState::Visible {
+            return;
+        }
+        let Some(window) = self.ivars().window.get() else {
+            return;
+        };
+
+        if self.ivars().showing_new_tab.get() {
+            if let Some(controls) = self.ivars().new_tab_controls.get() {
+                let _ = window.makeFirstResponder(Some(&controls.url_field));
+            }
+        } else if let Some(selected_id) = self.current_selected_account_id() {
+            if let Some(entry) = self.ivars().webviews.borrow().get(&selected_id) {
+                if !entry.webview.isHidden() {
+                    let _ = window.makeFirstResponder(Some(&entry.webview));
+                }
+            }
+        }
+    }
+
+    fn sync_view_mode_controls(&self) {
+        let mode = self.ivars().view_mode.get();
+        if let Some(sidebar) = self.ivars().sidebar_controls.get() {
+            let active_font =
+                unsafe { NSFont::systemFontOfSize_weight(12.0, NSFontWeightSemibold) };
+            let inactive_font = NSFont::systemFontOfSize(12.0);
+            if mode == ViewMode::Focus {
+                sidebar.focus_mode_button.setFont(Some(&active_font));
+                sidebar
+                    .focus_mode_button
+                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
+                sidebar.grid_mode_button.setFont(Some(&inactive_font));
+                sidebar
+                    .grid_mode_button
+                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            } else {
+                sidebar.focus_mode_button.setFont(Some(&inactive_font));
+                sidebar
+                    .focus_mode_button
+                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                sidebar.grid_mode_button.setFont(Some(&active_font));
+                sidebar
+                    .grid_mode_button
+                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
+            }
+        }
+
+        if let Some(menus) = self.ivars().menu_controls.get() {
+            menus.focus_view_item.setState(if mode == ViewMode::Focus {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            menus.grid_view_item.setState(if mode == ViewMode::Grid {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+
+            let (active_accounts, selected_id) = {
+                let guard = self.ivars().context.borrow();
+                match guard.as_ref() {
+                    Some(ctx) => (
+                        ctx.hub.active_accounts().unwrap_or_default(),
+                        ctx.hub.selected_account_id(),
+                    ),
+                    None => (Vec::new(), None),
+                }
+            };
+            let slots = select_grid_account_ids(&active_accounts, selected_id);
+            for (idx, item) in menus.account_slot_items.iter().enumerate() {
+                if let Some(acc_id) = slots.get(idx) {
+                    if let Some(acc) = active_accounts.iter().find(|a| a.id == *acc_id) {
+                        let title = format!("Conta {}: {}", idx + 1, acc.account_name);
+                        item.setTitle(&NSString::from_str(&title));
+                        item.setState(if selected_id == Some(acc.id) {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                        continue;
+                    }
+                }
+                let fallback = format!("Conta {}", idx + 1);
+                item.setTitle(&NSString::from_str(&fallback));
+                item.setState(NSControlStateValueOff);
+            }
         }
     }
 
@@ -1201,26 +2029,47 @@ impl AppDelegate {
         guard.as_ref().and_then(|ctx| ctx.hub.selected_account_id())
     }
 
+    fn current_main_view_mode_str(&self) -> &'static str {
+        if self.ivars().showing_new_tab.get() {
+            "new_tab"
+        } else {
+            match self.ivars().view_mode.get() {
+                ViewMode::Focus => "game",
+                ViewMode::Grid => "grid",
+            }
+        }
+    }
+
     fn rebuild_sidebar(&self) {
         let mtm = MainThreadMarker::from(self);
         let Some(sidebar) = self.ivars().sidebar_controls.get() else {
             return;
         };
 
-        let (groups, total_active) = {
+        let (groups, total_active, active_accounts, selected_id) = {
             let guard = self.ivars().context.borrow();
             let Some(ctx) = guard.as_ref() else {
                 return;
             };
             let groups = ctx.hub.sidebar_groups().unwrap_or_default();
-            let active = groups.iter().map(|g| g.active_count).sum::<usize>();
-            (groups, active)
+            let active_count = groups.iter().map(|g| g.active_count).sum::<usize>();
+            let active_accounts = ctx.hub.active_accounts().unwrap_or_default();
+            (
+                groups,
+                active_count,
+                active_accounts,
+                ctx.hub.selected_account_id(),
+            )
         };
 
+        let mode_suffix = match self.ivars().view_mode.get() {
+            ViewMode::Focus => "Foco",
+            ViewMode::Grid => "Grade",
+        };
         let subtitle_text = match total_active {
             0 => "Nenhuma sessão ativa".to_string(),
-            1 => "1 sessão ativa".to_string(),
-            n => format!("{n} sessões ativas"),
+            1 => format!("1 sessão ativa · {mode_suffix}"),
+            n => format!("{n} sessões ativas · {mode_suffix}"),
         };
         sidebar
             .subtitle_label
@@ -1228,6 +2077,11 @@ impl AppDelegate {
 
         let mut account_ids = Vec::new();
         let mut group_ids = Vec::new();
+        let mut sidebar_focus_buttons: Vec<Retained<NSButton>> = Vec::new();
+
+        let grid_slots = select_grid_account_ids(&active_accounts, selected_id);
+        let is_grid =
+            !self.ivars().showing_new_tab.get() && self.ivars().view_mode.get() == ViewMode::Grid;
 
         let scroll_bounds = sidebar.scroll_view.bounds();
         let doc_width = scroll_bounds.size.width.max(SIDEBAR_WIDTH);
@@ -1290,9 +2144,10 @@ impl AppDelegate {
             doc_view.addSubview(&empty_label);
             y += 124.0;
         } else {
-            let active_view_account = match self.ivars().main_view_mode.get() {
-                MainViewMode::Game(id) => Some(id),
-                MainViewMode::NewTab => None,
+            let active_view_account = if self.ivars().showing_new_tab.get() {
+                None
+            } else {
+                selected_id
             };
 
             let group_font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightSemibold) };
@@ -1371,9 +2226,14 @@ impl AppDelegate {
                     account_ids.push(account.id);
 
                     let is_selected = active_view_account == Some(account.id);
+                    let slot_pos = grid_slots.iter().position(|id| *id == account.id);
+                    let in_visible_grid = is_grid && slot_pos.is_some();
+
                     let row_h = 32.0;
                     let fill = if is_selected {
                         NSColor::controlAccentColor().colorWithAlphaComponent(0.18)
+                    } else if in_visible_grid {
+                        NSColor::controlAccentColor().colorWithAlphaComponent(0.08)
                     } else if account.is_active {
                         NSColor::controlBackgroundColor().colorWithAlphaComponent(0.45)
                     } else {
@@ -1393,11 +2253,14 @@ impl AppDelegate {
                         row_box.setBorderColor(
                             &NSColor::controlAccentColor().colorWithAlphaComponent(0.55),
                         );
+                    } else if in_visible_grid {
+                        row_box.setBorderWidth(1.0);
+                        row_box.setBorderColor(&NSColor::separatorColor());
                     }
 
                     let row_w = inner_w - 4.0;
                     let btn_w = if account.is_active {
-                        row_w - 30.0
+                        row_w - 56.0
                     } else {
                         row_w - 54.0
                     };
@@ -1431,8 +2294,25 @@ impl AppDelegate {
                     let acc_tip = format!("{} — perfil {}", account.url, short_uuid);
                     select_btn.setToolTip(Some(&NSString::from_str(&acc_tip)));
                     row_box.addSubview(&select_btn);
+                    sidebar_focus_buttons.push(select_btn);
 
                     if account.is_active {
+                        if let Some(slot) = slot_pos {
+                            let hint = format!("⌘{}", slot + 1);
+                            let hint_label = make_label(
+                                mtm,
+                                &hint,
+                                NSRect::new(
+                                    NSPoint::new(row_w - 50.0, 7.0),
+                                    NSSize::new(24.0, 16.0),
+                                ),
+                                &NSFont::systemFontOfSize(10.0),
+                                &NSColor::secondaryLabelColor(),
+                            );
+                            hint_label.setAlignment(NSTextAlignment::Right);
+                            row_box.addSubview(&hint_label);
+                        }
+
                         let close_btn = self.make_button(
                             mtm,
                             "×",
@@ -1489,6 +2369,29 @@ impl AppDelegate {
         ));
         sidebar.scroll_view.setDocumentView(Some(&doc_view));
 
+        // Atualiza cadeia de navegação keyView da sidebar (header -> botões de conta -> header)
+        unsafe {
+            sidebar
+                .add_button
+                .setNextKeyView(Some(&sidebar.focus_mode_button));
+            sidebar
+                .focus_mode_button
+                .setNextKeyView(Some(&sidebar.grid_mode_button));
+            if let Some(first_btn) = sidebar_focus_buttons.first() {
+                sidebar.grid_mode_button.setNextKeyView(Some(first_btn));
+                for pair in sidebar_focus_buttons.windows(2) {
+                    pair[0].setNextKeyView(Some(&pair[1]));
+                }
+                if let Some(last_btn) = sidebar_focus_buttons.last() {
+                    last_btn.setNextKeyView(Some(&sidebar.add_button));
+                }
+            } else {
+                sidebar
+                    .grid_mode_button
+                    .setNextKeyView(Some(&sidebar.add_button));
+            }
+        }
+
         *self.ivars().sidebar_account_ids.borrow_mut() = account_ids;
         *self.ivars().sidebar_group_ids.borrow_mut() = group_ids;
     }
@@ -1503,9 +2406,16 @@ impl AppDelegate {
         let Some(new_tab) = self.ivars().new_tab_controls.get() else {
             return;
         };
+        let Some(grid_backdrop) = self.ivars().grid_backdrop.get() else {
+            return;
+        };
+        let Some(grid_tiles) = self.ivars().grid_tiles.get() else {
+            return;
+        };
 
         let bounds = main_area.bounds();
         game_container.setFrame(bounds);
+        grid_backdrop.setFrame(game_container.bounds());
         new_tab.overlay.setFrame(bounds);
 
         let card_x = ((bounds.size.width - NEW_TAB_CARD_WIDTH) * 0.5).max(20.0);
@@ -1515,25 +2425,159 @@ impl AppDelegate {
             NSSize::new(NEW_TAB_CARD_WIDTH, NEW_TAB_CARD_HEIGHT),
         ));
 
-        let force_hidden = self.ivars().window_state.get() == WindowState::Hidden;
+        let (groups, active_accounts, selected_id) = {
+            let guard = self.ivars().context.borrow();
+            match guard.as_ref() {
+                Some(ctx) => (
+                    ctx.hub.sidebar_groups().unwrap_or_default(),
+                    ctx.hub.active_accounts().unwrap_or_default(),
+                    ctx.hub.selected_account_id(),
+                ),
+                None => (Vec::new(), Vec::new(), None),
+            }
+        };
+
+        let window_state = self.ivars().window_state.get();
+        let showing_new_tab = self.ivars().showing_new_tab.get();
+        let view_mode = self.ivars().view_mode.get();
+
+        let visibility_plan = compute_webview_visibility(
+            window_state,
+            showing_new_tab,
+            view_mode,
+            &active_accounts,
+            selected_id,
+        );
+
+        let grid_ids = select_grid_account_ids(&active_accounts, selected_id);
+        *self.ivars().grid_slot_account_ids.borrow_mut() = grid_ids.clone();
+
         let webviews = self.ivars().webviews.borrow();
         let has_active_game = !webviews.is_empty();
         new_tab.cancel_button.setHidden(!has_active_game);
 
-        match self.ivars().main_view_mode.get() {
-            MainViewMode::Game(selected_id) => {
-                new_tab.overlay.setHidden(true);
-                game_container.setHidden(false);
+        if showing_new_tab {
+            new_tab.overlay.setHidden(false);
+            game_container.setHidden(true);
+            grid_backdrop.setHidden(true);
+            for tile in grid_tiles {
+                tile.container.setHidden(true);
+            }
+            for entry in webviews.values() {
+                entry.webview.setHidden(true);
+            }
+            return;
+        }
+
+        new_tab.overlay.setHidden(true);
+        game_container.setHidden(false);
+
+        match view_mode {
+            ViewMode::Focus => {
+                grid_backdrop.setHidden(true);
+                for tile in grid_tiles {
+                    tile.container.setHidden(true);
+                }
+                let full_bounds = game_container.bounds();
                 for (id, entry) in webviews.iter() {
-                    entry.webview.setFrame(game_container.bounds());
-                    entry.webview.setHidden(force_hidden || *id != selected_id);
+                    entry.webview.setFrame(full_bounds);
+                    entry.webview.setHidden(visibility_plan.is_hidden(*id));
                 }
             }
-            MainViewMode::NewTab => {
-                new_tab.overlay.setHidden(false);
-                game_container.setHidden(true);
-                for entry in webviews.values() {
-                    entry.webview.setHidden(true);
+            ViewMode::Grid => {
+                let window_is_visible = window_state == WindowState::Visible;
+                grid_backdrop.setHidden(!window_is_visible);
+
+                let group_names: HashMap<Uuid, String> = groups
+                    .iter()
+                    .map(|g| (g.group.id, g.group.name.clone()))
+                    .collect();
+                let accounts_by_id: HashMap<Uuid, &AccountProfile> =
+                    active_accounts.iter().map(|acc| (acc.id, acc)).collect();
+
+                let container_bounds = game_container.bounds();
+                let geoms = compute_grid_tile_rects(
+                    container_bounds.size.width,
+                    container_bounds.size.height,
+                    grid_ids.len(),
+                    GRID_PADDING,
+                    GRID_GAP,
+                    GRID_TILE_HEADER_HEIGHT,
+                    GRID_TILE_BORDER_INSET,
+                );
+
+                // Oculta todas as WebViews fora da grade (ou todas se janela minimizada/oculta)
+                for (id, entry) in webviews.iter() {
+                    if visibility_plan.is_hidden(*id) {
+                        entry.webview.setHidden(true);
+                    }
+                }
+
+                for (slot_idx, tile) in grid_tiles.iter().enumerate() {
+                    if let (Some(&acc_id), Some(geom)) =
+                        (grid_ids.get(slot_idx), geoms.get(slot_idx))
+                    {
+                        let is_selected = selected_id == Some(acc_id);
+                        let tile_ns_rect = to_ns_rect(geom.tile_frame);
+                        tile.container.setFrame(tile_ns_rect);
+                        tile.container.setHidden(!window_is_visible);
+
+                        if is_selected {
+                            tile.container.setBorderWidth(1.5);
+                            tile.container
+                                .setBorderColor(&NSColor::controlAccentColor());
+                        } else {
+                            tile.container.setBorderWidth(1.0);
+                            tile.container.setBorderColor(&NSColor::separatorColor());
+                        }
+
+                        let tile_w = geom.tile_frame.width;
+                        let tile_h = geom.tile_frame.height;
+                        tile.header_bar.setFrame(NSRect::new(
+                            NSPoint::new(0.0, (tile_h - GRID_TILE_HEADER_HEIGHT).max(0.0)),
+                            NSSize::new(tile_w, GRID_TILE_HEADER_HEIGHT),
+                        ));
+
+                        let focus_w = 56.0;
+                        let shortcut_w = 26.0;
+                        let title_w = (tile_w - focus_w - shortcut_w - 22.0).max(40.0);
+                        tile.select_button.setFrame(NSRect::new(
+                            NSPoint::new(8.0, 3.0),
+                            NSSize::new(title_w, 22.0),
+                        ));
+                        tile.shortcut_label.setFrame(NSRect::new(
+                            NSPoint::new(8.0 + title_w + 2.0, 5.0),
+                            NSSize::new(shortcut_w, 18.0),
+                        ));
+                        tile.focus_button.setFrame(NSRect::new(
+                            NSPoint::new(tile_w - focus_w - 6.0, 3.0),
+                            NSSize::new(focus_w, 22.0),
+                        ));
+
+                        let label = if let Some(acc) = accounts_by_id.get(&acc_id) {
+                            let game_name = group_names
+                                .get(&acc.group_id)
+                                .map(String::as_str)
+                                .unwrap_or("Jogo");
+                            format!("● {game_name} · {}", acc.account_name)
+                        } else {
+                            format!("● Conta {}", slot_idx + 1)
+                        };
+                        tile.select_button.setTitle(&NSString::from_str(&label));
+                        let title_font = if is_selected {
+                            unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightSemibold) }
+                        } else {
+                            unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) }
+                        };
+                        tile.select_button.setFont(Some(&title_font));
+
+                        if let Some(entry) = webviews.get(&acc_id) {
+                            entry.webview.setFrame(to_ns_rect(geom.webview_frame));
+                            entry.webview.setHidden(visibility_plan.is_hidden(acc_id));
+                        }
+                    } else {
+                        tile.container.setHidden(true);
+                    }
                 }
             }
         }
@@ -1543,26 +2587,33 @@ impl AppDelegate {
         let Some(window) = self.ivars().window.get() else {
             return;
         };
-        let title = match self.ivars().main_view_mode.get() {
-            MainViewMode::NewTab => "Idle Hub — Nova aba".to_string(),
-            MainViewMode::Game(selected_id) => {
-                let guard = self.ivars().context.borrow();
-                guard
-                    .as_ref()
-                    .and_then(|ctx| {
-                        let groups = ctx.hub.sidebar_groups().ok()?;
-                        for g in groups {
-                            if let Some(acc) = g.accounts.into_iter().find(|a| a.id == selected_id)
-                            {
-                                return Some(format!(
-                                    "Idle Hub — {} · {}",
-                                    g.group.name, acc.account_name
-                                ));
+        let title = if self.ivars().showing_new_tab.get() {
+            "Idle Hub — Nova aba".to_string()
+        } else {
+            let guard = self.ivars().context.borrow();
+            let view_mode = self.ivars().view_mode.get();
+            match view_mode {
+                ViewMode::Focus => {
+                    let selected_id = guard.as_ref().and_then(|ctx| ctx.hub.selected_account_id());
+                    selected_id
+                        .and_then(|sel| {
+                            let groups = guard.as_ref()?.hub.sidebar_groups().ok()?;
+                            for g in groups {
+                                if let Some(acc) = g.accounts.into_iter().find(|a| a.id == sel) {
+                                    return Some(format!(
+                                        "Idle Hub — {} · {}",
+                                        g.group.name, acc.account_name
+                                    ));
+                                }
                             }
-                        }
-                        None
-                    })
-                    .unwrap_or_else(|| "Idle Hub".to_string())
+                            None
+                        })
+                        .unwrap_or_else(|| "Idle Hub".to_string())
+                }
+                ViewMode::Grid => {
+                    let grid_count = self.ivars().grid_slot_account_ids.borrow().len();
+                    format!("Idle Hub — Grade ({grid_count} sessões)")
+                }
             }
         };
         window.setTitle(&NSString::from_str(&title));
@@ -1585,26 +2636,30 @@ impl AppDelegate {
                 let app = NSApplication::sharedApplication(mtm);
                 #[allow(deprecated)]
                 app.activateIgnoringOtherApps(true);
+                self.rebuild_status_menu();
+                self.focus_active_surface();
             }
             WindowState::Minimized => {
+                // Diretriz #260 / #262: ao minimizar, aplicar setHidden(true) nas WKWebViews mantendo sessões ativas.
+                self.ivars().window_state.set(state);
+                self.relayout_views();
                 if !window.isVisible() {
                     window.orderFront(None);
                 }
                 if !window.isMiniaturized() {
                     window.miniaturize(None);
                 }
-                self.ivars().window_state.set(state);
+                self.rebuild_status_menu();
             }
             WindowState::Hidden => {
                 if window.isMiniaturized() {
                     window.deminiaturize(None);
                 }
-                // Diretriz #260: ocultar explicitamente todas as WKWebViews antes de orderOut.
-                for entry in self.ivars().webviews.borrow().values() {
-                    entry.webview.setHidden(true);
-                }
-                window.orderOut(None);
+                // Diretriz #260 / #262: ocultar explicitamente todas as WKWebViews antes de orderOut.
                 self.ivars().window_state.set(state);
+                self.relayout_views();
+                window.orderOut(None);
+                self.rebuild_status_menu();
             }
         }
     }
@@ -1643,6 +2698,311 @@ impl AppDelegate {
                 process_info.endActivity(&token);
             }
         }
+    }
+
+    fn dispatch_keyboard_shortcut(&self, key: &str, modifiers: &[String]) -> Result<bool, String> {
+        let mtm = MainThreadMarker::from(self);
+        let Some(window) = self.ivars().window.get() else {
+            return Err("janela indisponível".into());
+        };
+        let app = NSApplication::sharedApplication(mtm);
+
+        let mut flags = NSEventModifierFlags::empty();
+        for m in modifiers {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "command" | "cmd" | "super" => flags |= NSEventModifierFlags::Command,
+                "shift" => flags |= NSEventModifierFlags::Shift,
+                "option" | "alt" => flags |= NSEventModifierFlags::Option,
+                "control" | "ctrl" => flags |= NSEventModifierFlags::Control,
+                other => return Err(format!("modificador de teclado inválido '{other}'")),
+            }
+        }
+
+        let ns_chars = NSString::from_str(key);
+        let key_code = macos_keycode_for_key(key);
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            window.windowNumber(),
+            None,
+            &ns_chars,
+            &ns_chars,
+            false,
+            key_code,
+        )
+        .ok_or_else(|| "falha ao construir NSEvent de teclado".to_string())?;
+
+        self.ivars().defer_quit_terminate.set(true);
+        let handled_by_menu = app
+            .mainMenu()
+            .map(|menu| menu.performKeyEquivalent(&event))
+            .unwrap_or(false);
+        let handled = if handled_by_menu {
+            true
+        } else {
+            window.performKeyEquivalent(&event)
+        };
+        self.ivars().defer_quit_terminate.set(false);
+        Ok(handled)
+    }
+
+    fn close_window_to_menu_bar(&self) {
+        if let Some(window) = self.ivars().window.get() {
+            if self.ivars().window_state.get() == WindowState::Visible && window.isVisible() {
+                window.performClose(None);
+                return;
+            }
+        }
+        self.apply_window_state(WindowState::Hidden);
+    }
+
+    fn handle_dock_reopen(&self, has_visible_windows: bool) -> bool {
+        if !has_visible_windows || self.ivars().window_state.get() != WindowState::Visible {
+            self.apply_window_state(WindowState::Visible);
+        }
+        true
+    }
+
+    fn trigger_status_menu_action(&self, action: &str) -> Result<(), String> {
+        let mtm = MainThreadMarker::from(self);
+        let status_item = self.ivars().status_item.borrow().clone();
+        let Some(status_item) = status_item else {
+            return Err("NSStatusItem indisponível".into());
+        };
+        let Some(menu) = status_item.menu(mtm) else {
+            return Err("menu da barra de menus indisponível".into());
+        };
+        let item_index = self
+            .ivars()
+            .status_menu_actions
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == action)
+            .map(|(_, idx)| *idx)
+            .ok_or_else(|| format!("ação '{action}' não encontrada no menu da barra de menus"))?;
+
+        self.ivars().defer_quit_terminate.set(true);
+        menu.performActionForItemAtIndex(item_index);
+        self.ivars().defer_quit_terminate.set(false);
+        Ok(())
+    }
+
+    fn advance_key_view(&self, backward: bool) {
+        let Some(window) = self.ivars().window.get() else {
+            return;
+        };
+        if let Some(responder) = window.firstResponder() {
+            // Quando um NSTextField está em foco, o firstResponder é o field editor (NSTextView)
+            // cujo delegate é o próprio NSTextField (é assim que Tab/Shift-Tab navega no AppKit).
+            let owner_view: Option<Retained<NSView>> = unsafe {
+                let responds: bool = msg_send![&responder, respondsToSelector: sel!(delegate)];
+                if responds {
+                    let del: Option<Retained<AnyObject>> = msg_send![&responder, delegate];
+                    del.and_then(|d| {
+                        let is_view: bool = msg_send![&d, isKindOfClass: NSView::class()];
+                        if is_view {
+                            Some(Retained::cast_unchecked::<NSView>(d))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(view) = owner_view {
+                if backward {
+                    window.selectKeyViewPrecedingView(&view);
+                } else {
+                    window.selectKeyViewFollowingView(&view);
+                }
+                return;
+            }
+        }
+        if backward {
+            window.selectPreviousKeyView(None);
+        } else {
+            window.selectNextKeyView(None);
+        }
+    }
+
+    fn describe_first_responder(&self) -> String {
+        let Some(window) = self.ivars().window.get() else {
+            return "none".to_string();
+        };
+        let Some(responder) = window.firstResponder() else {
+            return "none".to_string();
+        };
+
+        let resp_ptr: *const AnyObject = (&*responder as *const _) as *const AnyObject;
+        let delegate_ptr: Option<*const AnyObject> = unsafe {
+            let responds: bool = msg_send![&responder, respondsToSelector: sel!(delegate)];
+            if responds {
+                let del: Option<Retained<AnyObject>> = msg_send![&responder, delegate];
+                del.map(|d| &*d as *const AnyObject)
+            } else {
+                None
+            }
+        };
+
+        let matches_view = |view: &NSView| -> bool {
+            let view_ptr: *const AnyObject = (view as *const NSView).cast();
+            std::ptr::eq(resp_ptr, view_ptr)
+                || delegate_ptr.is_some_and(|d| std::ptr::eq(d, view_ptr))
+        };
+
+        if let Some(nt) = self.ivars().new_tab_controls.get() {
+            if matches_view(&nt.url_field) {
+                return "url_field".to_string();
+            }
+            if matches_view(&nt.game_name_field) {
+                return "game_name_field".to_string();
+            }
+            if matches_view(&nt.account_name_field) {
+                return "account_name_field".to_string();
+            }
+            if matches_view(&nt.cancel_button) {
+                return "cancel_button".to_string();
+            }
+            if matches_view(&nt.submit_button) {
+                return "submit_button".to_string();
+            }
+        }
+
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            if matches_view(&sb.add_button) {
+                return "sidebar_add_button".to_string();
+            }
+            if matches_view(&sb.focus_mode_button) {
+                return "sidebar_focus_button".to_string();
+            }
+            if matches_view(&sb.grid_mode_button) {
+                return "sidebar_grid_button".to_string();
+            }
+        }
+
+        let is_view: bool = unsafe { msg_send![&responder, isKindOfClass: NSView::class()] };
+        for (id, entry) in self.ivars().webviews.borrow().iter() {
+            if matches_view(&entry.webview) {
+                return format!("webview:{id}");
+            }
+            if is_view {
+                let resp_view: &NSView = unsafe { &*((&*responder as *const _) as *const NSView) };
+                if resp_view.isDescendantOf(&entry.webview) {
+                    return format!("webview:{id}");
+                }
+            }
+        }
+
+        let win_ptr: *const AnyObject = (&**window as *const NSWindow).cast();
+        if std::ptr::eq(resp_ptr, win_ptr) {
+            return "window".to_string();
+        }
+
+        format!("other:{}", responder.class().name().to_string_lossy())
+    }
+
+    fn describe_new_tab_key_view_chain(&self) -> Vec<String> {
+        let Some(nt) = self.ivars().new_tab_controls.get() else {
+            return Vec::new();
+        };
+
+        let identify = |view: &NSView| -> String {
+            let ptr = view as *const NSView;
+            if std::ptr::eq(ptr, (&*nt.url_field) as *const _ as *const NSView) {
+                "url_field".to_string()
+            } else if std::ptr::eq(ptr, (&*nt.game_name_field) as *const _ as *const NSView) {
+                "game_name_field".to_string()
+            } else if std::ptr::eq(ptr, (&*nt.account_name_field) as *const _ as *const NSView) {
+                "account_name_field".to_string()
+            } else if std::ptr::eq(ptr, (&*nt.cancel_button) as *const _ as *const NSView) {
+                "cancel_button".to_string()
+            } else if std::ptr::eq(ptr, (&*nt.submit_button) as *const _ as *const NSView) {
+                "submit_button".to_string()
+            } else {
+                "other".to_string()
+            }
+        };
+
+        let mut chain = Vec::new();
+        let start: Retained<NSView> =
+            Retained::into_super(Retained::into_super(nt.url_field.clone()));
+        let mut current = Some(start.clone());
+        for _ in 0..8 {
+            let Some(view) = current else {
+                break;
+            };
+            chain.push(identify(&view));
+            let next = unsafe { view.nextKeyView() };
+            if let Some(ref next_view) = next {
+                if std::ptr::eq((&**next_view) as *const NSView, (&*start) as *const NSView) {
+                    break;
+                }
+            }
+            current = next;
+        }
+        chain
+    }
+
+    fn collect_main_menu_shortcuts(&self) -> Vec<Value> {
+        let mtm = MainThreadMarker::from(self);
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(main_menu) = app.mainMenu() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let top_items = main_menu.itemArray();
+        for top in top_items.iter() {
+            let Some(sub) = top.submenu() else {
+                continue;
+            };
+            let menu_name = sub.title().to_string();
+            for item in sub.itemArray().iter() {
+                let key = item.keyEquivalent().to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                let mods = item.keyEquivalentModifierMask();
+                let mut mod_list = Vec::new();
+                if mods.contains(NSEventModifierFlags::Command) {
+                    mod_list.push("command");
+                }
+                if mods.contains(NSEventModifierFlags::Shift) {
+                    mod_list.push("shift");
+                }
+                if mods.contains(NSEventModifierFlags::Option) {
+                    mod_list.push("option");
+                }
+                if mods.contains(NSEventModifierFlags::Control) {
+                    mod_list.push("control");
+                }
+                out.push(json!({
+                    "menu": menu_name,
+                    "title": item.title().to_string(),
+                    "key": key,
+                    "modifiers": mod_list,
+                }));
+            }
+        }
+        out
+    }
+
+    fn collect_status_menu_titles(&self) -> Vec<String> {
+        let mtm = MainThreadMarker::from(self);
+        let status_item = self.ivars().status_item.borrow().clone();
+        let Some(status_item) = status_item else {
+            return Vec::new();
+        };
+        let Some(menu) = status_item.menu(mtm) else {
+            return Vec::new();
+        };
+        menu.itemArray()
+            .iter()
+            .filter(|item| !item.isSeparatorItem())
+            .map(|item| item.title().to_string())
+            .collect()
     }
 
     fn drain_control_commands(&self) {
@@ -1698,8 +3058,7 @@ impl AppDelegate {
                 game_name,
                 account_name,
             } => {
-                // Exercita exatamente os campos nativos NSTextField do painel Nova Aba.
-                if self.ivars().main_view_mode.get() != MainViewMode::NewTab {
+                if !self.ivars().showing_new_tab.get() {
                     self.open_new_tab_panel(None);
                 }
                 if let Some(controls) = self.ivars().new_tab_controls.get() {
@@ -1743,6 +3102,119 @@ impl AppDelegate {
                         let _ = envelope.reply_tx.send(ControlResponse::err(err_msg));
                     }
                 }
+            }
+            ControlCommand::SetViewMode { mode } => match ViewMode::parse(&mode) {
+                Ok(parsed) => match self.set_view_mode(parsed, true) {
+                    Ok(applied) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "view_mode": applied.as_str(),
+                            "status": self.build_status_json()
+                        })));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                },
+                Err(err) => {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                }
+            },
+            ControlCommand::ToggleViewMode => {
+                let next = self.ivars().view_mode.get().toggle();
+                match self.set_view_mode(next, true) {
+                    Ok(applied) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "view_mode": applied.as_str(),
+                            "status": self.build_status_json()
+                        })));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                }
+            }
+            ControlCommand::SelectGridTile { slot_index } => {
+                match self.select_grid_tile(slot_index, false) {
+                    Ok(account) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "account": account,
+                            "status": self.build_status_json()
+                        })));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                }
+            }
+            ControlCommand::FocusGridTile { slot_index } => {
+                match self.select_grid_tile(slot_index, true) {
+                    Ok(account) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "account": account,
+                            "status": self.build_status_json()
+                        })));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                }
+            }
+            ControlCommand::TriggerShortcut { key, modifiers } => {
+                match self.dispatch_keyboard_shortcut(&key, &modifiers) {
+                    Ok(handled) => {
+                        let quitting = self.ivars().is_terminating.get();
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "handled": handled,
+                            "quitting": quitting,
+                            "closed_webviews": self.ivars().last_shutdown_closed_webviews.get(),
+                            "status": self.build_status_json()
+                        })));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                }
+            }
+            ControlCommand::TriggerMenuBarItem { action } => {
+                match self.trigger_status_menu_action(&action) {
+                    Ok(()) => {
+                        let quitting = self.ivars().is_terminating.get();
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "action": action,
+                            "quitting": quitting,
+                            "closed_webviews": self.ivars().last_shutdown_closed_webviews.get(),
+                            "status": self.build_status_json()
+                        })));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                }
+            }
+            ControlCommand::TriggerWindowCloseButton => {
+                self.close_window_to_menu_bar();
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "status": self.build_status_json()
+                })));
+            }
+            ControlCommand::TriggerDockReopen => {
+                let has_visible = self
+                    .ivars()
+                    .window
+                    .get()
+                    .map(|w| w.isVisible() && !w.isMiniaturized())
+                    .unwrap_or(false);
+                let _ = self.handle_dock_reopen(has_visible);
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "status": self.build_status_json()
+                })));
+            }
+            ControlCommand::AdvanceKeyView { backward } => {
+                self.advance_key_view(backward);
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "first_responder": self.describe_first_responder(),
+                    "status": self.build_status_json()
+                })));
             }
             ControlCommand::CloseSession { account_id } => {
                 let Ok(uuid) = Uuid::parse_str(&account_id) else {
@@ -1836,12 +3308,13 @@ impl AppDelegate {
                 }
             }
             ControlCommand::Quit => {
-                let _ = envelope
-                    .reply_tx
-                    .send(ControlResponse::ok(json!({ "quitting": true })));
-                let mtm = MainThreadMarker::from(self);
-                let app = NSApplication::sharedApplication(mtm);
-                app.terminate(None);
+                let closed_webviews = self.quit_app_cleanly(true);
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "quitting": true,
+                    "closed_webviews": closed_webviews,
+                    "active_webviews_count": self.ivars().webviews.borrow().len(),
+                    "activity_assertion_active": self.ivars().activity_token.borrow().is_some(),
+                })));
             }
         }
     }
@@ -1849,12 +3322,14 @@ impl AppDelegate {
     fn build_status_json(&self) -> Value {
         let (config, groups, selected_id) = {
             let guard = self.ivars().context.borrow();
-            let ctx = guard.as_ref().expect("RuntimeContext indisponível");
-            (
-                ctx.config.clone(),
-                ctx.hub.sidebar_groups().unwrap_or_default(),
-                ctx.hub.selected_account_id(),
-            )
+            match guard.as_ref() {
+                Some(ctx) => (
+                    Some(ctx.config.clone()),
+                    ctx.hub.sidebar_groups().unwrap_or_default(),
+                    ctx.hub.selected_account_id(),
+                ),
+                None => (None, Vec::new(), None),
+            }
         };
 
         let webviews = self.ivars().webviews.borrow();
@@ -1876,19 +3351,53 @@ impl AppDelegate {
             .map(|w| w.account_id.to_string())
             .collect::<Vec<_>>();
 
+        let grid_slot_ids = self.ivars().grid_slot_account_ids.borrow().clone();
+        let grid_tiles_json: Vec<Value> = self
+            .ivars()
+            .grid_tiles
+            .get()
+            .map(|tiles| {
+                grid_slot_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, acc_id)| {
+                        let tile = tiles.get(idx)?;
+                        let tile_frame = tile.container.frame();
+                        let wv_frame = webviews.get(acc_id).map(|w| w.webview.frame());
+                        Some(json!({
+                            "slot_index": idx,
+                            "account_id": acc_id.to_string(),
+                            "selected": selected_id == Some(*acc_id),
+                            "hidden": tile.container.isHidden(),
+                            "tile_frame": ns_rect_to_json(tile_frame),
+                            "webview_frame": wv_frame.map(ns_rect_to_json),
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         json!({
             "pid": std::process::id(),
-            "db_path": config.db_path.display().to_string(),
-            "scheduling_policy": config.scheduling_policy.as_str(),
-            "prevent_app_nap": config.prevent_app_nap,
+            "db_path": config.as_ref().map(|c| c.db_path.display().to_string()),
+            "scheduling_policy": config.as_ref().map(|c| c.scheduling_policy.as_str()),
+            "prevent_app_nap": config.as_ref().map(|c| c.prevent_app_nap).unwrap_or(false),
             "activity_assertion_active": self.ivars().activity_token.borrow().is_some(),
             "window_state": self.ivars().window_state.get().as_str(),
             "window_visible": window_visible,
             "window_miniaturized": window_miniaturized,
-            "main_view_mode": self.ivars().main_view_mode.get().as_str(),
+            "view_mode": self.ivars().view_mode.get().as_str(),
+            "main_view_mode": self.current_main_view_mode_str(),
             "selected_account_id": selected_id.map(|id| id.to_string()),
             "active_webviews_count": webviews.len(),
             "visible_webview_account_ids": main_area_visible_webviews,
+            "grid_visible_account_ids": grid_slot_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "grid_tiles": grid_tiles_json,
+            "status_item_installed": self.ivars().status_item.borrow().is_some(),
+            "status_menu_titles": self.collect_status_menu_titles(),
+            "main_menu_shortcuts": self.collect_main_menu_shortcuts(),
+            "first_responder": self.describe_first_responder(),
+            "new_tab_key_view_chain": self.describe_new_tab_key_view_chain(),
             "new_tab_error": self.ivars().new_tab_error.borrow().clone(),
             "sidebar_notice": self.ivars().sidebar_notice.borrow().clone(),
             "sidebar_groups": groups_json,
@@ -1905,7 +3414,15 @@ fn serialize_group_view(
         .iter()
         .map(|acc| {
             let wv = webviews.get(&acc.id);
-            let (has_webview, webview_hidden, web_pid, current_url, webview_uuid) = match wv {
+            let (
+                has_webview,
+                webview_instance_id,
+                webview_hidden,
+                webview_frame,
+                web_pid,
+                current_url,
+                webview_uuid,
+            ) = match wv {
                 Some(entry) => {
                     let web_pid: i32 = unsafe {
                         let responds: bool = msg_send![
@@ -1927,13 +3444,15 @@ fn serialize_group_view(
                     };
                     (
                         true,
+                        Some(entry.instance_id),
                         Some(entry.webview.isHidden()),
+                        Some(ns_rect_to_json(entry.webview.frame())),
                         web_pid,
                         loaded_url.unwrap_or_else(|| entry.url.clone()),
                         Some(entry.data_store_uuid.to_string()),
                     )
                 }
-                None => (false, None, 0, acc.url.clone(), None),
+                None => (false, None, None, None, 0, acc.url.clone(), None),
             };
             json!({
                 "id": acc.id.to_string(),
@@ -1944,7 +3463,9 @@ fn serialize_group_view(
                 "webview_data_store_uuid": webview_uuid,
                 "is_active": acc.is_active,
                 "has_webview": has_webview,
+                "webview_instance_id": webview_instance_id,
                 "webview_hidden": webview_hidden,
+                "webview_frame": webview_frame,
                 "web_content_pid": web_pid,
             })
         })
@@ -1958,6 +3479,47 @@ fn serialize_group_view(
         "max_concurrent_sessions": group_view.max_concurrent_sessions,
         "accounts": accounts_json,
     })
+}
+
+fn to_ns_rect(rect: RectF) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.x, rect.y),
+        NSSize::new(rect.width, rect.height),
+    )
+}
+
+fn ns_rect_to_json(rect: NSRect) -> Value {
+    json!({
+        "x": rect.origin.x,
+        "y": rect.origin.y,
+        "width": rect.size.width,
+        "height": rect.size.height,
+    })
+}
+
+fn macos_keycode_for_key(key: &str) -> u16 {
+    match key.to_ascii_lowercase().as_str() {
+        "a" => 0,
+        "c" => 8,
+        "g" => 5,
+        "m" => 46,
+        "q" => 12,
+        "t" => 17,
+        "v" => 9,
+        "w" => 13,
+        "x" => 7,
+        "z" => 6,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "[" => 33,
+        "]" => 30,
+        "\u{1b}" => 53,
+        "\r" => 36,
+        "\t" => 48,
+        _ => 0,
+    }
 }
 
 fn make_custom_box(
@@ -2017,6 +3579,16 @@ fn make_input_field(
     field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
     field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     field
+}
+
+fn schedule_terminate_on_main() {
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of!(_dispatch_main_q),
+            std::ptr::null_mut(),
+            quit_on_main,
+        );
+    }
 }
 
 extern "C" fn quit_on_main(_ctx: *mut c_void) {

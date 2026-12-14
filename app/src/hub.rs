@@ -3,8 +3,9 @@ use std::path::Path;
 
 use uuid::Uuid;
 
+use crate::layout::select_grid_account_ids;
 use crate::model::{
-    AccountProfile, GameGroup, GameGroupView, HubError, MAX_CONCURRENT_SESSIONS_PER_GAME,
+    AccountProfile, GameGroup, GameGroupView, HubError, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::storage::HubStorage;
 use crate::url_policy::validate_game_url;
@@ -30,6 +31,7 @@ pub struct DeleteAccountOutcome {
 pub struct HubManager {
     storage: HubStorage,
     selected_account_id: Option<Uuid>,
+    view_mode: ViewMode,
 }
 
 impl HubManager {
@@ -46,6 +48,7 @@ impl HubManager {
     fn from_storage(mut storage: HubStorage) -> Result<Self, HubError> {
         let accounts = storage.list_accounts()?;
         let stored_selected = storage.get_selected_account_id()?;
+        let view_mode = storage.get_view_mode()?;
 
         let resolved_selected = stored_selected
             .filter(|id| accounts.iter().any(|acc| acc.id == *id && acc.is_active))
@@ -58,6 +61,7 @@ impl HubManager {
         Ok(Self {
             storage,
             selected_account_id: resolved_selected,
+            view_mode,
         })
     }
 
@@ -182,6 +186,67 @@ impl HubManager {
 
     pub fn selected_account_id(&self) -> Option<Uuid> {
         self.selected_account_id
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) -> Result<ViewMode, HubError> {
+        if self.view_mode != mode {
+            self.storage.set_view_mode(mode)?;
+            self.view_mode = mode;
+        }
+        Ok(self.view_mode)
+    }
+
+    pub fn toggle_view_mode(&mut self) -> Result<ViewMode, HubError> {
+        self.set_view_mode(self.view_mode.toggle())
+    }
+
+    pub fn grid_account_ids(&self) -> Result<Vec<Uuid>, HubError> {
+        let active = self.active_accounts()?;
+        Ok(select_grid_account_ids(&active, self.selected_account_id))
+    }
+
+    pub fn select_account_by_slot(
+        &mut self,
+        slot_index: usize,
+    ) -> Result<Option<AccountProfile>, HubError> {
+        let slots = self.grid_account_ids()?;
+        let Some(&account_id) = slots.get(slot_index) else {
+            return Ok(None);
+        };
+        match self.select_account(account_id)? {
+            SelectOutcome::Focused(acc) | SelectOutcome::Activated(acc) => Ok(Some(acc)),
+        }
+    }
+
+    pub fn select_adjacent_account(
+        &mut self,
+        forward: bool,
+    ) -> Result<Option<AccountProfile>, HubError> {
+        let active = self.active_accounts()?;
+        if active.is_empty() {
+            return Ok(None);
+        }
+        let target_index = match self
+            .selected_account_id
+            .and_then(|sel_id| active.iter().position(|acc| acc.id == sel_id))
+        {
+            Some(idx) => {
+                if forward {
+                    (idx + 1) % active.len()
+                } else {
+                    (idx + active.len() - 1) % active.len()
+                }
+            }
+            None => 0,
+        };
+        let target_id = active[target_index].id;
+        match self.select_account(target_id)? {
+            SelectOutcome::Focused(acc) | SelectOutcome::Activated(acc) => Ok(Some(acc)),
+        }
     }
 
     fn pick_fallback_active(
@@ -538,5 +603,136 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn toggles_focus_and_grid_preserving_sessions_uuids_and_persisting_view_mode() {
+        let (dir, db_path) = temp_db_path("view-mode");
+
+        let (ids, uuids) = {
+            let mut hub = HubManager::open(&db_path).unwrap();
+            assert_eq!(hub.view_mode(), ViewMode::Focus);
+
+            let mut ids = Vec::new();
+            let mut uuids = Vec::new();
+            for idx in 1..=4 {
+                let (_, acc) = hub
+                    .open_new_tab(
+                        "https://pmotschmann.github.io/Evolve/",
+                        Some("Evolve Idle"),
+                        Some(&format!("Conta {idx}")),
+                    )
+                    .unwrap();
+                ids.push(acc.id);
+                uuids.push(acc.data_store_uuid);
+            }
+
+            assert_eq!(hub.toggle_view_mode().unwrap(), ViewMode::Grid);
+            assert_eq!(hub.grid_account_ids().unwrap(), ids);
+
+            let active_after_grid: Vec<Uuid> = hub
+                .active_accounts()
+                .unwrap()
+                .into_iter()
+                .map(|a| a.data_store_uuid)
+                .collect();
+            assert_eq!(active_after_grid, uuids);
+
+            (ids, uuids)
+        };
+
+        // Reabrir o hub restaura o modo grade e todas as sessões/UUIDs intactos.
+        let mut reopened = HubManager::open(&db_path).unwrap();
+        assert_eq!(reopened.view_mode(), ViewMode::Grid);
+        assert_eq!(reopened.grid_account_ids().unwrap(), ids);
+        let restored_uuids: Vec<Uuid> = reopened
+            .active_accounts()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.data_store_uuid)
+            .collect();
+        assert_eq!(restored_uuids, uuids);
+
+        // Alternar de volta para foco preserva todas as sessões e persiste.
+        assert_eq!(reopened.toggle_view_mode().unwrap(), ViewMode::Focus);
+        assert_eq!(reopened.active_session_count().unwrap(), 4);
+        drop(reopened);
+
+        let reopened_focus = HubManager::open(&db_path).unwrap();
+        assert_eq!(reopened_focus.view_mode(), ViewMode::Focus);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyboard_account_navigation_supports_slots_and_adjacent_wrapping() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+
+        let mut a_ids = Vec::new();
+        for idx in 1..=4 {
+            let (_, acc) = hub
+                .open_new_tab(
+                    "https://pmotschmann.github.io/Evolve/",
+                    Some("Evolve Idle"),
+                    Some(&format!("Evolve {idx}")),
+                )
+                .unwrap();
+            a_ids.push(acc.id);
+        }
+
+        let mut b_ids = Vec::new();
+        for idx in 1..=2 {
+            let (_, acc) = hub
+                .open_new_tab(
+                    "https://trimps.github.io/",
+                    Some("Trimps"),
+                    Some(&format!("Trimps {idx}")),
+                )
+                .unwrap();
+            b_ids.push(acc.id);
+        }
+
+        // Seleciona Evolve 1: slots ⌘1..⌘4 correspondem às 4 contas de Evolve Idle.
+        hub.select_account(a_ids[0]).unwrap();
+        assert_eq!(hub.select_account_by_slot(2).unwrap().unwrap().id, a_ids[2]);
+        assert_eq!(hub.select_account_by_slot(3).unwrap().unwrap().id, a_ids[3]);
+        assert!(hub.select_account_by_slot(4).unwrap().is_none());
+
+        // ⌘] avança de Evolve 4 para Trimps 1, depois Trimps 2, depois dá a volta para Evolve 1.
+        assert_eq!(
+            hub.select_adjacent_account(true).unwrap().unwrap().id,
+            b_ids[0]
+        );
+        assert_eq!(hub.grid_account_ids().unwrap(), b_ids);
+        assert_eq!(hub.select_account_by_slot(1).unwrap().unwrap().id, b_ids[1]);
+        assert_eq!(
+            hub.select_adjacent_account(true).unwrap().unwrap().id,
+            a_ids[0]
+        );
+
+        // ⌘[ volta de Evolve 1 para Trimps 2.
+        assert_eq!(
+            hub.select_adjacent_account(false).unwrap().unwrap().id,
+            b_ids[1]
+        );
+    }
+
+    #[test]
+    fn closing_all_sessions_preserves_view_mode_preference() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let (_, a1) = hub
+            .open_new_tab(
+                "https://pmotschmann.github.io/Evolve/",
+                Some("Evolve Idle"),
+                Some("Conta 1"),
+            )
+            .unwrap();
+        hub.set_view_mode(ViewMode::Grid).unwrap();
+        hub.close_session(a1.id).unwrap();
+
+        assert_eq!(hub.selected_account_id(), None);
+        assert_eq!(hub.active_session_count().unwrap(), 0);
+        assert_eq!(hub.view_mode(), ViewMode::Grid);
+        assert!(hub.select_adjacent_account(true).unwrap().is_none());
+        assert!(hub.select_account_by_slot(0).unwrap().is_none());
     }
 }

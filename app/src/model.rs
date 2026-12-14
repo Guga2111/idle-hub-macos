@@ -8,6 +8,40 @@ use crate::url_policy::UrlValidationError;
 pub const MAX_CONCURRENT_SESSIONS_PER_GAME: usize = 4;
 pub const MAX_LABEL_LEN: usize = 80;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    #[default]
+    Focus,
+    Grid,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Focus => "focus",
+            Self::Grid => "grid",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "focus" | "foco" => Ok(Self::Focus),
+            "grid" | "grade" => Ok(Self::Grid),
+            other => Err(format!(
+                "modo de visualização inválido '{other}'; use focus ou grid"
+            )),
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Focus => Self::Grid,
+            Self::Grid => Self::Focus,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameGroup {
     pub id: Uuid,

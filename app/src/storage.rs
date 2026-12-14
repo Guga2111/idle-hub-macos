@@ -7,11 +7,13 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::model::{
-    sanitize_optional_label, AccountProfile, GameGroup, HubError, MAX_CONCURRENT_SESSIONS_PER_GAME,
+    sanitize_optional_label, AccountProfile, GameGroup, HubError, ViewMode,
+    MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::url_policy::ValidatedGameUrl;
 
 const SELECTED_ACCOUNT_KEY: &str = "selected_account_id";
+const VIEW_MODE_KEY: &str = "view_mode";
 
 pub struct HubStorage {
     conn: Connection,
@@ -384,6 +386,34 @@ impl HubStorage {
         Ok(())
     }
 
+    pub fn get_view_mode(&self) -> Result<ViewMode, HubError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                [VIEW_MODE_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+
+        match val {
+            Some(raw) => Ok(ViewMode::parse(&raw).unwrap_or(ViewMode::Focus)),
+            None => Ok(ViewMode::Focus),
+        }
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) -> Result<(), HubError> {
+        self.conn
+            .execute(
+                "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![VIEW_MODE_KEY, mode.as_str()],
+            )
+            .map_err(map_db_err)?;
+        Ok(())
+    }
+
     pub fn table_names(&self) -> Result<Vec<String>, HubError> {
         let mut stmt = self
             .conn
@@ -657,5 +687,34 @@ mod tests {
         storage.delete_account(acc.id).unwrap();
         assert!(storage.list_accounts().unwrap().is_empty());
         assert!(storage.list_groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn persists_view_mode_in_app_state_and_defaults_to_focus() {
+        let dir =
+            std::env::temp_dir().join(format!("idle-hub-db-viewmode-{}", Uuid::new_v4().simple()));
+        let db_path = dir.join("idle-hub.sqlite3");
+
+        {
+            let mut storage = HubStorage::open(&db_path).unwrap();
+            assert_eq!(storage.get_view_mode().unwrap(), ViewMode::Focus);
+            storage.set_view_mode(ViewMode::Grid).unwrap();
+            assert_eq!(storage.get_view_mode().unwrap(), ViewMode::Grid);
+        }
+
+        {
+            let mut reopened = HubStorage::open(&db_path).unwrap();
+            assert_eq!(reopened.get_view_mode().unwrap(), ViewMode::Grid);
+            assert_eq!(
+                reopened.table_names().unwrap(),
+                vec!["account_profiles", "app_state", "game_groups"]
+            );
+            reopened.set_view_mode(ViewMode::Focus).unwrap();
+        }
+
+        let reopened_again = HubStorage::open(&db_path).unwrap();
+        assert_eq!(reopened_again.get_view_mode().unwrap(), ViewMode::Focus);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

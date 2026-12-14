@@ -1,6 +1,7 @@
 pub mod config;
 pub mod control;
 pub mod hub;
+pub mod layout;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
 pub mod model;

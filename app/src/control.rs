@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::WindowState;
+use crate::model::ViewMode;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -27,6 +28,30 @@ pub enum ControlCommand {
     },
     SelectAccount {
         account_id: String,
+    },
+    SetViewMode {
+        mode: String,
+    },
+    ToggleViewMode,
+    SelectGridTile {
+        slot_index: usize,
+    },
+    FocusGridTile {
+        slot_index: usize,
+    },
+    TriggerShortcut {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    TriggerMenuBarItem {
+        action: String,
+    },
+    TriggerWindowCloseButton,
+    TriggerDockReopen,
+    AdvanceKeyView {
+        #[serde(default)]
+        backward: bool,
     },
     CloseSession {
         account_id: String,
@@ -173,6 +198,14 @@ fn handle_client(
                     return stream.flush();
                 }
             }
+            if let ControlCommand::SetViewMode { ref mode } = command {
+                if let Err(err) = ViewMode::parse(mode) {
+                    let payload = serde_json::to_string(&ControlResponse::err(err))
+                        .unwrap_or_else(|_| "{\"ok\":false}".into());
+                    writeln!(stream, "{payload}")?;
+                    return stream.flush();
+                }
+            }
             let (reply_tx, reply_rx) = mpsc::channel();
             if command_tx
                 .send(ControlEnvelope { command, reply_tx })
@@ -231,5 +264,46 @@ mod tests {
 
         worker.join().unwrap();
         server.stop();
+    }
+
+    #[test]
+    fn parses_view_mode_shortcut_and_menubar_control_commands() {
+        let set_grid: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"set_view_mode","mode":"grid"}"#).unwrap();
+        assert!(matches!(set_grid, ControlCommand::SetViewMode { mode } if mode == "grid"));
+
+        let toggle: ControlCommand = serde_json::from_str(r#"{"cmd":"toggle_view_mode"}"#).unwrap();
+        assert!(matches!(toggle, ControlCommand::ToggleViewMode));
+
+        let shortcut: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"trigger_shortcut","key":"g","modifiers":["command"]}"#)
+                .unwrap();
+        assert!(matches!(
+            shortcut,
+            ControlCommand::TriggerShortcut { ref key, ref modifiers }
+                if key == "g" && modifiers == &vec!["command".to_string()]
+        ));
+
+        let menu_bar: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"trigger_menu_bar_item","action":"show_window"}"#)
+                .unwrap();
+        assert!(matches!(
+            menu_bar,
+            ControlCommand::TriggerMenuBarItem { ref action } if action == "show_window"
+        ));
+
+        let focus_tile: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"focus_grid_tile","slot_index":2}"#).unwrap();
+        assert!(matches!(
+            focus_tile,
+            ControlCommand::FocusGridTile { slot_index: 2 }
+        ));
+
+        let advance_kv: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"advance_key_view","backward":true}"#).unwrap();
+        assert!(matches!(
+            advance_kv,
+            ControlCommand::AdvanceKeyView { backward: true }
+        ));
     }
 }

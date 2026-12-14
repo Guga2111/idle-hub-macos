@@ -1,0 +1,769 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::WindowState;
+use crate::model::{AccountProfile, ViewMode};
+
+pub const MAX_GRID_TILES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RectF {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl RectF {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn top(self) -> f64 {
+        self.y + self.height
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.top()
+            && self.top() > other.y
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridTileGeometry {
+    pub slot_index: usize,
+    pub tile_frame: RectF,
+    pub webview_frame: RectF,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebViewVisibilityPlan {
+    pub visible_account_ids: Vec<Uuid>,
+    pub hidden_account_ids: Vec<Uuid>,
+}
+
+impl WebViewVisibilityPlan {
+    pub fn is_hidden(&self, account_id: Uuid) -> bool {
+        !self.visible_account_ids.contains(&account_id)
+    }
+}
+
+/// Seleciona até `MAX_GRID_TILES` (4) contas ativas para exibição lado a lado na grade.
+///
+/// Regras:
+/// - Com até 4 sessões ativas no total: exibe todas na ordem determinística da sidebar,
+///   mantendo a grade estável ao alternar foco entre elas.
+/// - Com mais de 4 sessões ativas no total (ex.: 4 no Jogo A + 4 no Jogo B): exibe as
+///   sessões ativas do grupo de jogo da conta selecionada (até 4). Se esse grupo tiver
+///   apenas 1 sessão ativa, completa com outras sessões ativas até 4 preservando a ordem.
+pub fn select_grid_account_ids(
+    active_accounts: &[AccountProfile],
+    selected_account_id: Option<Uuid>,
+) -> Vec<Uuid> {
+    if active_accounts.is_empty() {
+        return Vec::new();
+    }
+
+    if active_accounts.len() <= MAX_GRID_TILES {
+        return active_accounts.iter().map(|acc| acc.id).collect();
+    }
+
+    let anchor = selected_account_id
+        .and_then(|id| active_accounts.iter().find(|acc| acc.id == id))
+        .unwrap_or(&active_accounts[0]);
+
+    let same_group: Vec<Uuid> = active_accounts
+        .iter()
+        .filter(|acc| acc.group_id == anchor.group_id)
+        .take(MAX_GRID_TILES)
+        .map(|acc| acc.id)
+        .collect();
+
+    if same_group.len() >= 2 {
+        return same_group;
+    }
+
+    let mut chosen: HashSet<Uuid> = same_group.into_iter().collect();
+    for acc in active_accounts {
+        if chosen.len() >= MAX_GRID_TILES {
+            break;
+        }
+        chosen.insert(acc.id);
+    }
+
+    active_accounts
+        .iter()
+        .filter(|acc| chosen.contains(&acc.id))
+        .map(|acc| acc.id)
+        .collect()
+}
+
+/// Calcula a geometria responsiva dos quadros da grade em coordenadas AppKit (origem inferior esquerda).
+///
+/// - 1 sessão: 1×1 preenchendo a área.
+/// - 2 sessões: 2 colunas lado a lado em janelas largas (ou 2 linhas em janelas muito estreitas).
+/// - 3 sessões: 2 quadros na linha superior + 1 quadro na linha inferior ocupando a largura total.
+/// - 4 sessões: grade 2×2 clássica (topo-esq, topo-dir, base-esq, base-dir).
+pub fn compute_grid_tile_rects(
+    bounds_width: f64,
+    bounds_height: f64,
+    count: usize,
+    padding: f64,
+    gap: f64,
+    header_height: f64,
+    border_inset: f64,
+) -> Vec<GridTileGeometry> {
+    let clamped = count.min(MAX_GRID_TILES);
+    if clamped == 0 {
+        return Vec::new();
+    }
+
+    let avail_w = (bounds_width - padding * 2.0).max(1.0);
+    let avail_h = (bounds_height - padding * 2.0).max(1.0);
+
+    let tile_frames: Vec<RectF> = match clamped {
+        1 => vec![RectF::new(padding, padding, avail_w, avail_h)],
+        2 => {
+            if avail_w >= 560.0 || avail_w >= avail_h * 0.9 {
+                let left_w = ((avail_w - gap) / 2.0).floor().max(1.0);
+                let right_w = (avail_w - gap - left_w).max(1.0);
+                vec![
+                    RectF::new(padding, padding, left_w, avail_h),
+                    RectF::new(padding + left_w + gap, padding, right_w, avail_h),
+                ]
+            } else {
+                let bot_h = ((avail_h - gap) / 2.0).floor().max(1.0);
+                let top_h = (avail_h - gap - bot_h).max(1.0);
+                vec![
+                    RectF::new(padding, padding + bot_h + gap, avail_w, top_h),
+                    RectF::new(padding, padding, avail_w, bot_h),
+                ]
+            }
+        }
+        3 => {
+            let bot_h = ((avail_h - gap) / 2.0).floor().max(1.0);
+            let top_h = (avail_h - gap - bot_h).max(1.0);
+            let left_w = ((avail_w - gap) / 2.0).floor().max(1.0);
+            let right_w = (avail_w - gap - left_w).max(1.0);
+            vec![
+                RectF::new(padding, padding + bot_h + gap, left_w, top_h),
+                RectF::new(
+                    padding + left_w + gap,
+                    padding + bot_h + gap,
+                    right_w,
+                    top_h,
+                ),
+                RectF::new(padding, padding, avail_w, bot_h),
+            ]
+        }
+        _ => {
+            let bot_h = ((avail_h - gap) / 2.0).floor().max(1.0);
+            let top_h = (avail_h - gap - bot_h).max(1.0);
+            let left_w = ((avail_w - gap) / 2.0).floor().max(1.0);
+            let right_w = (avail_w - gap - left_w).max(1.0);
+            vec![
+                RectF::new(padding, padding + bot_h + gap, left_w, top_h),
+                RectF::new(
+                    padding + left_w + gap,
+                    padding + bot_h + gap,
+                    right_w,
+                    top_h,
+                ),
+                RectF::new(padding, padding, left_w, bot_h),
+                RectF::new(padding + left_w + gap, padding, right_w, bot_h),
+            ]
+        }
+    };
+
+    tile_frames
+        .into_iter()
+        .enumerate()
+        .map(|(slot_index, tile_frame)| {
+            let webview_frame = RectF::new(
+                tile_frame.x + border_inset,
+                tile_frame.y + border_inset,
+                (tile_frame.width - 2.0 * border_inset).max(1.0),
+                (tile_frame.height - header_height - border_inset).max(1.0),
+            );
+            GridTileGeometry {
+                slot_index,
+                tile_frame,
+                webview_frame,
+            }
+        })
+        .collect()
+}
+
+/// Política única de visibilidade de `WKWebView`s (fonte da verdade para AppKit e testes).
+///
+/// Diretriz #260 / #262:
+/// - Quando a janela está `Hidden` (barra de menus) ou `Minimized`, ou quando o painel
+///   `Nova aba` está aberto, TODAS as `WKWebView`s recebem `setHidden(true)`.
+/// - Quando a janela está `Visible` e exibindo sessões:
+///   - `ViewMode::Focus`: apenas a conta selecionada fica visível (`setHidden(false)`).
+///   - `ViewMode::Grid`: apenas as contas da grade (até 4) ficam visíveis (`setHidden(false)`).
+pub fn compute_webview_visibility(
+    window_state: WindowState,
+    is_new_tab_open: bool,
+    view_mode: ViewMode,
+    active_accounts: &[AccountProfile],
+    selected_account_id: Option<Uuid>,
+) -> WebViewVisibilityPlan {
+    if active_accounts.is_empty()
+        || is_new_tab_open
+        || !matches!(window_state, WindowState::Visible)
+    {
+        return WebViewVisibilityPlan {
+            visible_account_ids: Vec::new(),
+            hidden_account_ids: active_accounts.iter().map(|acc| acc.id).collect(),
+        };
+    }
+
+    let visible_account_ids = match view_mode {
+        ViewMode::Focus => {
+            let resolved = selected_account_id
+                .filter(|id| active_accounts.iter().any(|acc| acc.id == *id))
+                .unwrap_or(active_accounts[0].id);
+            vec![resolved]
+        }
+        ViewMode::Grid => select_grid_account_ids(active_accounts, selected_account_id),
+    };
+
+    let visible_set: HashSet<Uuid> = visible_account_ids.iter().copied().collect();
+    let hidden_account_ids = active_accounts
+        .iter()
+        .filter(|acc| !visible_set.contains(&acc.id))
+        .map(|acc| acc.id)
+        .collect();
+
+    WebViewVisibilityPlan {
+        visible_account_ids,
+        hidden_account_ids,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLifecycleEvent {
+    CloseWindowRequested,
+    MinimizeRequested,
+    ReopenWindowRequested,
+    QuitRequested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowLifecycleEffect {
+    pub next_window_state: WindowState,
+    pub hide_all_webviews: bool,
+    pub keep_sessions_running: bool,
+    pub keep_activity_assertion: bool,
+    pub terminate_app: bool,
+}
+
+/// Modela o ciclo de vida da janela e execução na barra de menus (Critério 2 e 3 da #262).
+pub fn evaluate_window_lifecycle(
+    event: WindowLifecycleEvent,
+    has_active_sessions: bool,
+) -> WindowLifecycleEffect {
+    match event {
+        WindowLifecycleEvent::CloseWindowRequested => WindowLifecycleEffect {
+            next_window_state: WindowState::Hidden,
+            hide_all_webviews: true,
+            keep_sessions_running: has_active_sessions,
+            keep_activity_assertion: has_active_sessions,
+            terminate_app: false,
+        },
+        WindowLifecycleEvent::MinimizeRequested => WindowLifecycleEffect {
+            next_window_state: WindowState::Minimized,
+            hide_all_webviews: true,
+            keep_sessions_running: has_active_sessions,
+            keep_activity_assertion: has_active_sessions,
+            terminate_app: false,
+        },
+        WindowLifecycleEvent::ReopenWindowRequested => WindowLifecycleEffect {
+            next_window_state: WindowState::Visible,
+            hide_all_webviews: false,
+            keep_sessions_running: has_active_sessions,
+            keep_activity_assertion: has_active_sessions,
+            terminate_app: false,
+        },
+        WindowLifecycleEvent::QuitRequested => WindowLifecycleEffect {
+            next_window_state: WindowState::Hidden,
+            hide_all_webviews: true,
+            keep_sessions_running: false,
+            keep_activity_assertion: false,
+            terminate_app: true,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    QuitApp,
+    NewTab,
+    ToggleViewMode,
+    SetFocusView,
+    SetGridView,
+    SelectAccountSlot(usize),
+    SelectPreviousAccount,
+    SelectNextAccount,
+    CloseSelectedSession,
+    CloseWindowToMenuBar,
+    MinimizeWindow,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShortcutModifiers {
+    pub command: bool,
+    pub shift: bool,
+    pub option: bool,
+    pub control: bool,
+}
+
+impl ShortcutModifiers {
+    pub const CMD: Self = Self {
+        command: true,
+        shift: false,
+        option: false,
+        control: false,
+    };
+
+    pub const CMD_SHIFT: Self = Self {
+        command: true,
+        shift: true,
+        option: false,
+        control: false,
+    };
+
+    pub const CMD_OPTION: Self = Self {
+        command: true,
+        shift: false,
+        option: true,
+        control: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutBinding {
+    pub action: ShortcutAction,
+    pub key: &'static str,
+    pub modifiers: ShortcutModifiers,
+    pub menu_title: &'static str,
+}
+
+pub const APP_SHORTCUTS: &[ShortcutBinding] = &[
+    ShortcutBinding {
+        action: ShortcutAction::QuitApp,
+        key: "q",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Sair do Idle Hub",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::NewTab,
+        key: "t",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Nova aba de jogo",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::ToggleViewMode,
+        key: "g",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Alternar foco e grade",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SetFocusView,
+        key: "1",
+        modifiers: ShortcutModifiers::CMD_OPTION,
+        menu_title: "Visão em foco",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SetGridView,
+        key: "2",
+        modifiers: ShortcutModifiers::CMD_OPTION,
+        menu_title: "Visão em grade",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectAccountSlot(0),
+        key: "1",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Conta 1",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectAccountSlot(1),
+        key: "2",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Conta 2",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectAccountSlot(2),
+        key: "3",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Conta 3",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectAccountSlot(3),
+        key: "4",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Conta 4",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectPreviousAccount,
+        key: "[",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Conta anterior",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectNextAccount,
+        key: "]",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Próxima conta",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::CloseSelectedSession,
+        key: "W",
+        modifiers: ShortcutModifiers::CMD_SHIFT,
+        menu_title: "Encerrar sessão atual",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::CloseWindowToMenuBar,
+        key: "w",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Fechar janela",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::MinimizeWindow,
+        key: "m",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Minimizar",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::Undo,
+        key: "z",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Desfazer",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::Redo,
+        key: "Z",
+        modifiers: ShortcutModifiers::CMD_SHIFT,
+        menu_title: "Refazer",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::Cut,
+        key: "x",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Recortar",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::Copy,
+        key: "c",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Copiar",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::Paste,
+        key: "v",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Colar",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::SelectAll,
+        key: "a",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Selecionar tudo",
+    },
+];
+
+pub fn find_shortcut_action(key: &str, modifiers: ShortcutModifiers) -> Option<ShortcutAction> {
+    APP_SHORTCUTS
+        .iter()
+        .find(|binding| binding.key.eq_ignore_ascii_case(key) && binding.modifiers == modifiers)
+        .map(|binding| binding.action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_account(group_id: Uuid, name: &str, sort_order: i64) -> AccountProfile {
+        AccountProfile {
+            id: Uuid::new_v4(),
+            group_id,
+            account_name: name.to_string(),
+            url: "https://example.com/game".to_string(),
+            data_store_uuid: Uuid::new_v4(),
+            is_active: true,
+            sort_order,
+            created_at: 1000,
+            updated_at: 1000,
+        }
+    }
+
+    #[test]
+    fn grid_selection_shows_all_when_four_or_fewer_and_scopes_to_selected_group_above_four() {
+        let group_a = Uuid::new_v4();
+        let group_b = Uuid::new_v4();
+
+        let a1 = make_account(group_a, "A1", 0);
+        let a2 = make_account(group_a, "A2", 1);
+        let b1 = make_account(group_b, "B1", 0);
+        let b2 = make_account(group_b, "B2", 1);
+
+        // Até 4 sessões totais (2+2): mostra todas as 4 lado a lado sem trocar ao selecionar outra.
+        let four_mixed = vec![a1.clone(), a2.clone(), b1.clone(), b2.clone()];
+        assert_eq!(
+            select_grid_account_ids(&four_mixed, Some(a1.id)),
+            vec![a1.id, a2.id, b1.id, b2.id]
+        );
+        assert_eq!(
+            select_grid_account_ids(&four_mixed, Some(b2.id)),
+            vec![a1.id, a2.id, b1.id, b2.id]
+        );
+
+        // Com 8 sessões (4 no Grupo A + 4 no Grupo B): exibe as 4 contas do grupo selecionado.
+        let a3 = make_account(group_a, "A3", 2);
+        let a4 = make_account(group_a, "A4", 3);
+        let b3 = make_account(group_b, "B3", 2);
+        let b4 = make_account(group_b, "B4", 3);
+        let eight = vec![
+            a1.clone(),
+            a2.clone(),
+            a3.clone(),
+            a4.clone(),
+            b1.clone(),
+            b2.clone(),
+            b3.clone(),
+            b4.clone(),
+        ];
+
+        assert_eq!(
+            select_grid_account_ids(&eight, Some(a2.id)),
+            vec![a1.id, a2.id, a3.id, a4.id]
+        );
+        assert_eq!(
+            select_grid_account_ids(&eight, Some(b3.id)),
+            vec![b1.id, b2.id, b3.id, b4.id]
+        );
+
+        // Se o grupo selecionado tiver apenas 1 conta e houver >4 ativas no total, inclui a selecionada e completa até 4.
+        let group_c = Uuid::new_v4();
+        let c1 = make_account(group_c, "C1", 0);
+        let nine = vec![a1.clone(), a2.clone(), a3.clone(), a4.clone(), c1.clone()];
+        let picked = select_grid_account_ids(&nine, Some(c1.id));
+        assert_eq!(picked.len(), 4);
+        assert!(picked.contains(&c1.id));
+    }
+
+    #[test]
+    fn grid_geometry_never_overlaps_and_respects_header_insets() {
+        for count in 1..=4 {
+            let tiles = compute_grid_tile_rects(960.0, 720.0, count, 8.0, 8.0, 28.0, 1.0);
+            assert_eq!(tiles.len(), count);
+            for (i, t) in tiles.iter().enumerate() {
+                assert!(t.tile_frame.x >= 8.0 && t.tile_frame.y >= 8.0);
+                assert!(t.tile_frame.right() <= 952.001 && t.tile_frame.top() <= 712.001);
+                assert!(t.webview_frame.width > 100.0 && t.webview_frame.height > 100.0);
+                // WebView nunca invade a barra de título de 28px no topo do quadro.
+                assert!((t.webview_frame.top() - (t.tile_frame.top() - 28.0)).abs() < 0.01);
+
+                for other in tiles.iter().skip(i + 1) {
+                    assert!(
+                        !t.tile_frame.intersects(other.tile_frame),
+                        "quadros {i} e {} sobrepostos para count={count}",
+                        other.slot_index
+                    );
+                }
+            }
+        }
+
+        // Em janela estreita com 2 contas, empilha verticalmente; em janela larga, lado a lado.
+        let wide_two = compute_grid_tile_rects(960.0, 720.0, 2, 8.0, 8.0, 28.0, 1.0);
+        assert!(wide_two[1].tile_frame.x > wide_two[0].tile_frame.right());
+        assert!((wide_two[0].tile_frame.y - wide_two[1].tile_frame.y).abs() < 0.01);
+
+        let narrow_two = compute_grid_tile_rects(420.0, 760.0, 2, 8.0, 8.0, 28.0, 1.0);
+        assert!(narrow_two[0].tile_frame.y > narrow_two[1].tile_frame.top());
+    }
+
+    #[test]
+    fn visibility_policy_hides_all_webviews_when_minimized_hidden_or_new_tab() {
+        let group_a = Uuid::new_v4();
+        let accounts: Vec<AccountProfile> = (0..4)
+            .map(|i| make_account(group_a, &format!("Conta {}", i + 1), i))
+            .collect();
+        let selected = accounts[1].id;
+
+        // Visível em foco: apenas a selecionada visível, 3 ocultas.
+        let focus_visible = compute_webview_visibility(
+            WindowState::Visible,
+            false,
+            ViewMode::Focus,
+            &accounts,
+            Some(selected),
+        );
+        assert_eq!(focus_visible.visible_account_ids, vec![selected]);
+        assert_eq!(focus_visible.hidden_account_ids.len(), 3);
+        assert!(!focus_visible.is_hidden(selected));
+        assert!(focus_visible.is_hidden(accounts[0].id));
+
+        // Visível em grade: todas as 4 visíveis, 0 ocultas.
+        let grid_visible = compute_webview_visibility(
+            WindowState::Visible,
+            false,
+            ViewMode::Grid,
+            &accounts,
+            Some(selected),
+        );
+        assert_eq!(grid_visible.visible_account_ids.len(), 4);
+        assert!(grid_visible.hidden_account_ids.is_empty());
+
+        // Minimizada (tanto em foco quanto em grade): TODAS ocultas (setHidden(true)).
+        for mode in [ViewMode::Focus, ViewMode::Grid] {
+            let minimized = compute_webview_visibility(
+                WindowState::Minimized,
+                false,
+                mode,
+                &accounts,
+                Some(selected),
+            );
+            assert!(minimized.visible_account_ids.is_empty());
+            assert_eq!(minimized.hidden_account_ids.len(), 4);
+
+            // Sem janela (barra de menus): TODAS ocultas (setHidden(true)).
+            let hidden = compute_webview_visibility(
+                WindowState::Hidden,
+                false,
+                mode,
+                &accounts,
+                Some(selected),
+            );
+            assert!(hidden.visible_account_ids.is_empty());
+            assert_eq!(hidden.hidden_account_ids.len(), 4);
+
+            // Painel Nova Aba aberto: TODAS ocultas.
+            let new_tab = compute_webview_visibility(
+                WindowState::Visible,
+                true,
+                mode,
+                &accounts,
+                Some(selected),
+            );
+            assert!(new_tab.visible_account_ids.is_empty());
+            assert_eq!(new_tab.hidden_account_ids.len(), 4);
+        }
+    }
+
+    #[test]
+    fn lifecycle_policy_distinguishes_close_window_minimize_reopen_and_quit() {
+        let close = evaluate_window_lifecycle(WindowLifecycleEvent::CloseWindowRequested, true);
+        assert_eq!(close.next_window_state, WindowState::Hidden);
+        assert!(close.hide_all_webviews);
+        assert!(close.keep_sessions_running);
+        assert!(close.keep_activity_assertion);
+        assert!(!close.terminate_app);
+
+        let minimize = evaluate_window_lifecycle(WindowLifecycleEvent::MinimizeRequested, true);
+        assert_eq!(minimize.next_window_state, WindowState::Minimized);
+        assert!(minimize.hide_all_webviews);
+        assert!(minimize.keep_sessions_running);
+        assert!(minimize.keep_activity_assertion);
+        assert!(!minimize.terminate_app);
+
+        let reopen = evaluate_window_lifecycle(WindowLifecycleEvent::ReopenWindowRequested, true);
+        assert_eq!(reopen.next_window_state, WindowState::Visible);
+        assert!(!reopen.hide_all_webviews);
+        assert!(reopen.keep_sessions_running);
+        assert!(reopen.keep_activity_assertion);
+        assert!(!reopen.terminate_app);
+
+        let quit = evaluate_window_lifecycle(WindowLifecycleEvent::QuitRequested, true);
+        assert!(quit.hide_all_webviews);
+        assert!(!quit.keep_sessions_running);
+        assert!(!quit.keep_activity_assertion);
+        assert!(quit.terminate_app);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_have_zero_conflicts_and_cover_core_macos_bindings() {
+        let mut seen = HashSet::new();
+        for binding in APP_SHORTCUTS {
+            assert!(
+                seen.insert((binding.key.to_ascii_lowercase(), binding.modifiers)),
+                "conflito de atalho encontrado: {} ({:?})",
+                binding.key,
+                binding.modifiers
+            );
+            // Regra AppKit NSMenuItem: atalhos alfabéticos com Shift devem usar letra maiúscula
+            // para que performKeyEquivalent não confunda ⌘⇧W com ⌘W ou ⌘⇧Z com ⌘Z.
+            if binding.modifiers.shift && binding.key.len() == 1 {
+                let ch = binding.key.chars().next().unwrap();
+                if ch.is_ascii_alphabetic() {
+                    assert!(
+                        ch.is_ascii_uppercase(),
+                        "atalho AppKit com Shift deve usar keyEquivalent maiúsculo: {}",
+                        binding.key
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            find_shortcut_action("t", ShortcutModifiers::CMD),
+            Some(ShortcutAction::NewTab)
+        );
+        assert_eq!(
+            find_shortcut_action("g", ShortcutModifiers::CMD),
+            Some(ShortcutAction::ToggleViewMode)
+        );
+        assert_eq!(
+            find_shortcut_action("1", ShortcutModifiers::CMD),
+            Some(ShortcutAction::SelectAccountSlot(0))
+        );
+        assert_eq!(
+            find_shortcut_action("4", ShortcutModifiers::CMD),
+            Some(ShortcutAction::SelectAccountSlot(3))
+        );
+        assert_eq!(
+            find_shortcut_action("[", ShortcutModifiers::CMD),
+            Some(ShortcutAction::SelectPreviousAccount)
+        );
+        assert_eq!(
+            find_shortcut_action("]", ShortcutModifiers::CMD),
+            Some(ShortcutAction::SelectNextAccount)
+        );
+        assert_eq!(
+            find_shortcut_action("w", ShortcutModifiers::CMD),
+            Some(ShortcutAction::CloseWindowToMenuBar)
+        );
+        assert_eq!(
+            find_shortcut_action("w", ShortcutModifiers::CMD_SHIFT),
+            Some(ShortcutAction::CloseSelectedSession)
+        );
+        assert_eq!(
+            find_shortcut_action("m", ShortcutModifiers::CMD),
+            Some(ShortcutAction::MinimizeWindow)
+        );
+        assert_eq!(
+            find_shortcut_action("q", ShortcutModifiers::CMD),
+            Some(ShortcutAction::QuitApp)
+        );
+    }
+}
