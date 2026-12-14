@@ -97,7 +97,7 @@ impl HubStorage {
             .prepare(
                 "SELECT id, group_key, name, created_at
                  FROM game_groups
-                 ORDER BY created_at ASC, name COLLATE NOCASE ASC, id ASC",
+                 ORDER BY rowid ASC",
             )
             .map_err(map_db_err)?;
 
@@ -125,9 +125,11 @@ impl HubStorage {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, group_id, account_name, url, data_store_uuid, is_active, sort_order, created_at, updated_at
-                 FROM account_profiles
-                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+                "SELECT a.id, a.group_id, a.account_name, a.url, a.data_store_uuid,
+                        a.is_active, a.sort_order, a.created_at, a.updated_at
+                 FROM account_profiles a
+                 INNER JOIN game_groups g ON g.id = a.group_id
+                 ORDER BY g.rowid ASC, a.sort_order ASC, a.rowid ASC",
             )
             .map_err(map_db_err)?;
 

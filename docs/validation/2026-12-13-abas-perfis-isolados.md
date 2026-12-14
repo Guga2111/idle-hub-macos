@@ -44,7 +44,7 @@ cargo build --release
 | --- | --- | --- |
 | `cargo fmt --check` | Passou (exit 0) | Formatação limpa em todos os arquivos Rust |
 | `cargo clippy --all-targets -- -D warnings` | Passou (exit 0) | 0 warnings, 0 erros |
-| `cargo test` | Passou (exit 0) | `16 passed; 0 failed` (`url_policy`, `storage`, `hub`, `config`, `control`) |
+| `cargo test` | Passou (exit 0) | `17 passed; 0 failed` (`url_policy`, `storage`, `hub`, `config`, `control`) |
 | `cargo build` | Passou (exit 0) | Compilação `dev` limpa com `Info.plist` (`com.idlehub.macos`) embutido |
 | `cargo build --release` | Passou (exit 0) | Binário `app/target/release/idle-hub` validado na suíte ponta a ponta |
 

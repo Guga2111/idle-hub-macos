@@ -500,4 +500,43 @@ mod tests {
         assert_eq!(hub.selected_account_id(), None);
         assert_eq!(hub.active_session_count().unwrap(), 0);
     }
+
+    #[test]
+    fn preserves_deterministic_group_and_account_order_under_same_second_inserts() {
+        for iteration in 0..20 {
+            let (dir, db_path) = temp_db_path(&format!("det-order-{iteration}"));
+            let expected_uuids = {
+                let mut hub = HubManager::open(&db_path).unwrap();
+                let (_, z1) = hub
+                    .open_new_tab("https://zeta.example.com/", Some("Zeta"), Some("Z1"))
+                    .unwrap();
+                let (_, a1) = hub
+                    .open_new_tab("https://alpha.example.com/", Some("Alpha"), Some("A1"))
+                    .unwrap();
+                let (_, z2) = hub
+                    .open_new_tab("https://zeta.example.com/", Some("Zeta"), Some("Z2"))
+                    .unwrap();
+                vec![z1.data_store_uuid, z2.data_store_uuid, a1.data_store_uuid]
+            };
+
+            let reopened = HubManager::open(&db_path).unwrap();
+            let group_names: Vec<String> = reopened
+                .sidebar_groups()
+                .unwrap()
+                .into_iter()
+                .map(|g| g.group.name)
+                .collect();
+            assert_eq!(group_names, vec!["Zeta", "Alpha"]);
+
+            let restored_uuids: Vec<Uuid> = reopened
+                .active_accounts()
+                .unwrap()
+                .into_iter()
+                .map(|a| a.data_store_uuid)
+                .collect();
+            assert_eq!(restored_uuids, expected_uuids);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
