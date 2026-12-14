@@ -1,17 +1,18 @@
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::db;
-use crate::service::{AuthError, PublicUser};
+use crate::service::{AuthError, DeviceTokenAuth, PublicDevice, PublicUser};
 use crate::web::{
-    build_clear_session_cookie_header, build_session_cookie_header, extract_client_ip,
-    extract_cookie, extract_user_agent, verify_same_origin, AppState, OptionalPeer,
-    SESSION_COOKIE_NAME,
+    build_clear_session_cookie_header, build_session_cookie_header, extract_bearer_token,
+    extract_client_ip, extract_cookie, extract_user_agent, verify_same_origin, AppState,
+    OptionalPeer, SESSION_COOKIE_NAME,
 };
 
 #[derive(Serialize)]
@@ -65,6 +66,7 @@ struct RecoverResponse {
 struct MeResponse {
     user: PublicUser,
     active_sessions: i64,
+    active_devices: i64,
     has_active_recovery_code: bool,
     recovery_code_created_at: Option<DateTime<Utc>>,
 }
@@ -72,6 +74,75 @@ struct MeResponse {
 #[derive(Serialize)]
 struct LogoutResponse {
     logged_out: bool,
+}
+
+#[derive(Deserialize)]
+pub struct StartDeviceLinkPayload {
+    pub code_challenge: String,
+    #[serde(default = "default_pkce_method")]
+    pub code_challenge_method: String,
+    pub state: String,
+    pub redirect_uri: String,
+    pub device_name: Option<String>,
+}
+
+fn default_pkce_method() -> String {
+    "S256".to_string()
+}
+
+#[derive(Serialize)]
+struct StartDeviceLinkResponse {
+    request_id: Uuid,
+    state: String,
+    device_name: String,
+    authorization_url: String,
+    expires_at: DateTime<Utc>,
+    expires_in_seconds: u64,
+}
+
+#[derive(Deserialize)]
+pub struct ExchangeDeviceLinkPayload {
+    pub request_id: Uuid,
+    pub code: String,
+    pub state: String,
+    pub code_verifier: String,
+    pub device_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExchangeDeviceLinkResponse {
+    device: PublicDevice,
+    user: PublicUser,
+    device_token: String,
+}
+
+#[derive(Serialize)]
+struct DeviceMeActiveResponse {
+    status: &'static str,
+    device: PublicDevice,
+    user: PublicUser,
+}
+
+#[derive(Serialize)]
+struct DeviceAuthErrorResponse {
+    error: &'static str,
+    revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<DateTime<Utc>>,
+    message: &'static str,
+}
+
+#[derive(Serialize)]
+struct ListDevicesResponse {
+    devices: Vec<PublicDevice>,
+}
+
+#[derive(Serialize)]
+struct RevokeDeviceResponse {
+    revoked: bool,
+    device: PublicDevice,
 }
 
 #[derive(Serialize)]
@@ -253,6 +324,7 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 created_at: session.user_created_at,
             },
             active_sessions: overview.active_sessions,
+            active_devices: overview.active_devices,
             has_active_recovery_code: overview.recovery_code_created_at.is_some(),
             recovery_code_created_at: overview.recovery_code_created_at,
         }),
@@ -277,6 +349,205 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
         build_clear_session_cookie_header(state.cookie_secure),
     );
     response
+}
+
+pub async fn start_device_link(
+    State(state): State<AppState>,
+    peer: OptionalPeer,
+    headers: HeaderMap,
+    Json(payload): Json<StartDeviceLinkPayload>,
+) -> Response {
+    if let Err(status) = verify_same_origin(&headers, state.expected_origin.as_deref()) {
+        return forbidden_origin_response(status);
+    }
+
+    let ip = extract_client_ip(&headers, peer, state.trust_proxy);
+    match state
+        .auth
+        .start_device_link(
+            ip,
+            &payload.code_challenge,
+            &payload.code_challenge_method,
+            &payload.state,
+            &payload.redirect_uri,
+            payload.device_name.as_deref(),
+        )
+        .await
+    {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            Json(StartDeviceLinkResponse {
+                request_id: outcome.request_id,
+                state: outcome.state,
+                device_name: outcome.device_name,
+                authorization_url: outcome.authorization_url,
+                expires_at: outcome.expires_at,
+                expires_in_seconds: outcome.expires_in_seconds,
+            }),
+        )
+            .into_response(),
+        Err(err) => auth_error_to_json(err),
+    }
+}
+
+pub async fn exchange_device_link(
+    State(state): State<AppState>,
+    peer: OptionalPeer,
+    headers: HeaderMap,
+    Json(payload): Json<ExchangeDeviceLinkPayload>,
+) -> Response {
+    if let Err(status) = verify_same_origin(&headers, state.expected_origin.as_deref()) {
+        return forbidden_origin_response(status);
+    }
+
+    let ip = extract_client_ip(&headers, peer, state.trust_proxy);
+    match state
+        .auth
+        .exchange_device_link(
+            ip,
+            payload.request_id,
+            &payload.code,
+            &payload.state,
+            &payload.code_verifier,
+            payload.device_name.as_deref(),
+        )
+        .await
+    {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(ExchangeDeviceLinkResponse {
+                device: outcome.device,
+                user: outcome.user,
+                device_token: outcome.device_token,
+            }),
+        )
+            .into_response(),
+        Err(err) => auth_error_to_json(err),
+    }
+}
+
+pub async fn device_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(raw_token) = extract_bearer_token(&headers) else {
+        return invalid_device_token_response();
+    };
+
+    match state.auth.authenticate_device_token(raw_token).await {
+        Ok(DeviceTokenAuth::Active { device, user }) => (
+            StatusCode::OK,
+            Json(DeviceMeActiveResponse {
+                status: "active",
+                device,
+                user,
+            }),
+        )
+            .into_response(),
+        Ok(DeviceTokenAuth::Revoked {
+            device_id,
+            revoked_at,
+        }) => (
+            StatusCode::UNAUTHORIZED,
+            Json(DeviceAuthErrorResponse {
+                error: "device_revoked",
+                revoked: true,
+                device_id: Some(device_id),
+                revoked_at: Some(revoked_at),
+                message: "O vínculo deste Mac foi revogado na sua conta do Idle Hub. Vincule o dispositivo novamente para reativar.",
+            }),
+        )
+            .into_response(),
+        Ok(DeviceTokenAuth::Invalid) => invalid_device_token_response(),
+        Err(err) => auth_error_to_json(err),
+    }
+}
+
+pub async fn device_me_revoke(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(status) = verify_same_origin(&headers, state.expected_origin.as_deref()) {
+        return forbidden_origin_response(status);
+    }
+
+    let Some(raw_token) = extract_bearer_token(&headers) else {
+        return invalid_device_token_response();
+    };
+
+    match state.auth.revoke_self_device_token(raw_token).await {
+        Ok(Some(device)) => (
+            StatusCode::OK,
+            Json(RevokeDeviceResponse {
+                revoked: true,
+                device,
+            }),
+        )
+            .into_response(),
+        Ok(None) => invalid_device_token_response(),
+        Err(err) => auth_error_to_json(err),
+    }
+}
+
+pub async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(raw_token) = extract_cookie(&headers, SESSION_COOKIE_NAME) else {
+        return unauthorized_response();
+    };
+
+    let session = match state.auth.authenticate_session(&raw_token).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return unauthorized_response(),
+        Err(err) => return auth_error_to_json(err),
+    };
+
+    match state.auth.list_user_devices(session.user_id).await {
+        Ok(devices) => (StatusCode::OK, Json(ListDevicesResponse { devices })).into_response(),
+        Err(err) => auth_error_to_json(err),
+    }
+}
+
+pub async fn revoke_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<Uuid>,
+) -> Response {
+    if let Err(status) = verify_same_origin(&headers, state.expected_origin.as_deref()) {
+        return forbidden_origin_response(status);
+    }
+
+    let Some(raw_token) = extract_cookie(&headers, SESSION_COOKIE_NAME) else {
+        return unauthorized_response();
+    };
+
+    let session = match state.auth.authenticate_session(&raw_token).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return unauthorized_response(),
+        Err(err) => return auth_error_to_json(err),
+    };
+
+    match state
+        .auth
+        .revoke_user_device(session.user_id, device_id)
+        .await
+    {
+        Ok(device) => (
+            StatusCode::OK,
+            Json(RevokeDeviceResponse {
+                revoked: true,
+                device,
+            }),
+        )
+            .into_response(),
+        Err(err) => auth_error_to_json(err),
+    }
+}
+
+fn invalid_device_token_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(DeviceAuthErrorResponse {
+            error: "invalid_device_token",
+            revoked: false,
+            device_id: None,
+            revoked_at: None,
+            message: "Credencial de dispositivo ausente ou inválida.",
+        }),
+    )
+        .into_response()
 }
 
 fn unauthorized_response() -> Response {
@@ -307,7 +578,13 @@ fn auth_error_to_json(err: AuthError) -> Response {
     let status = match &err {
         AuthError::Validation(_) => StatusCode::BAD_REQUEST,
         AuthError::EmailAlreadyExists => StatusCode::CONFLICT,
-        AuthError::InvalidCredentials | AuthError::InvalidRecoveryCode => StatusCode::UNAUTHORIZED,
+        AuthError::InvalidCredentials
+        | AuthError::InvalidRecoveryCode
+        | AuthError::DeviceLinkNotFoundOrInvalid
+        | AuthError::DeviceLinkExpired
+        | AuthError::DeviceLinkAlreadyUsed
+        | AuthError::DeviceLinkDenied => StatusCode::UNAUTHORIZED,
+        AuthError::DeviceNotFound => StatusCode::NOT_FOUND,
         AuthError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         AuthError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };

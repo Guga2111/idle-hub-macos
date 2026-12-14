@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -10,10 +10,12 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::Barrier;
+use url::Url;
 use uuid::Uuid;
 
 use idle_hub_server::build_app;
 use idle_hub_server::config::{CryptoConfig, RateLimitConfig, ServerConfig};
+use idle_hub_server::crypto::compute_pkce_s256_challenge;
 use idle_hub_server::db;
 
 struct TestApp {
@@ -88,6 +90,8 @@ impl TestApp {
             cookie_secure,
             trust_proxy,
             session_ttl: Duration::from_secs(3600),
+            device_link_request_ttl: Duration::from_secs(300),
+            device_link_code_ttl: Duration::from_secs(120),
             max_db_connections: 25,
             crypto: CryptoConfig {
                 // Mantém Argon2id real com salt por registro; m_cost reduzido apenas para agilizar a suíte.
@@ -157,7 +161,7 @@ fn extract_input_value(html: &str, name: &str) -> String {
     let end = rest
         .find('"')
         .expect("fim do atributo value não encontrado");
-    rest[..end].to_string()
+    rest[..end].replace("&amp;", "&")
 }
 
 fn extract_recovery_code_from_html(html: &str) -> String {
@@ -656,6 +660,9 @@ async fn concurrent_recovery_attempts_allow_exactly_one_success() {
         recovery_max_per_email: 100,
         recovery_max_per_ip: 200,
         register_max_per_ip: 100,
+        device_link_start_max_per_ip: 100,
+        device_link_exchange_max_per_ip: 200,
+        device_link_exchange_max_per_request: 100,
     };
     let Some(app) = TestApp::start(high_limits, false, false).await else {
         return;
@@ -781,6 +788,9 @@ async fn rate_limiting_on_login_and_recovery_returns_429() {
         recovery_max_per_email: 2,
         recovery_max_per_ip: 4,
         register_max_per_ip: 10,
+        device_link_start_max_per_ip: 10,
+        device_link_exchange_max_per_ip: 10,
+        device_link_exchange_max_per_request: 10,
     };
     let Some(app) = TestApp::start(tight_limits, false, true).await else {
         return;
@@ -1049,6 +1059,9 @@ async fn expired_session_rejected_and_concurrent_duplicate_register_safe() {
         recovery_max_per_email: 50,
         recovery_max_per_ip: 50,
         register_max_per_ip: 50,
+        device_link_start_max_per_ip: 50,
+        device_link_exchange_max_per_ip: 50,
+        device_link_exchange_max_per_request: 50,
     };
     let Some(app) = TestApp::start(high_limits, false, false).await else {
         return;
@@ -1131,6 +1144,862 @@ async fn expired_session_rejected_and_concurrent_duplicate_register_safe() {
         .unwrap();
     assert_eq!(conta_after.status(), StatusCode::SEE_OTHER);
     assert_eq!(conta_after.headers().get("location").unwrap(), "/login");
+
+    app.teardown().await;
+}
+
+fn query_param(url_str: &str, key: &str) -> Option<String> {
+    let parsed = Url::parse(url_str).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+async fn start_and_approve_device_link(
+    app: &TestApp,
+    browser_client: &Client,
+    verifier: &str,
+    state: &str,
+    redirect_uri: &str,
+    device_name: &str,
+) -> (String, String) {
+    let challenge = compute_pkce_s256_challenge(verifier);
+    let start_resp = Client::new()
+        .post(format!("{}/api/v1/device-links/start", app.base_url))
+        .json(&json!({
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+            "redirect_uri": redirect_uri,
+            "device_name": device_name
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::CREATED);
+    let start_body: Value = start_resp.json().await.unwrap();
+    let request_id = start_body["request_id"].as_str().unwrap().to_string();
+    let auth_url = start_body["authorization_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let page = browser_client.get(&auth_url).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = page.text().await.unwrap();
+    let csrf = extract_input_value(&html, "csrf_token");
+
+    let approve = browser_client
+        .post(format!("{}/vincular", app.base_url))
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("request_id", request_id.as_str()),
+            ("state", state),
+            ("action", "approve"),
+            ("device_name", device_name),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), StatusCode::SEE_OTHER);
+    let location = approve
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(location.starts_with(redirect_uri));
+    assert_eq!(query_param(&location, "state").as_deref(), Some(state));
+    assert_eq!(
+        query_param(&location, "request_id").as_deref(),
+        Some(request_id.as_str())
+    );
+    let code = query_param(&location, "code").expect("código ausente no redirect de aprovação");
+    (request_id, code)
+}
+
+#[tokio::test]
+async fn device_link_full_browser_flow_register_approve_exchange_and_no_plaintext_in_db() {
+    let Some(app) = TestApp::start(RateLimitConfig::default(), false, false).await else {
+        return;
+    };
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = compute_pkce_s256_challenge(verifier);
+    let state = "state_attempt_alpha_0123456789ABCDEF";
+    let redirect_uri = "http://127.0.0.1:49210/callback";
+
+    // 1) App inicia tentativa de vínculo com PKCE S256 e callback loopback
+    let app_client = Client::new();
+    let start_resp = app_client
+        .post(format!("{}/api/v1/device-links/start", app.base_url))
+        .json(&json!({
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+            "redirect_uri": redirect_uri,
+            "device_name": "MacBook Pro de Teste"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::CREATED);
+    let start_body: Value = start_resp.json().await.unwrap();
+    let request_id = start_body["request_id"].as_str().unwrap().to_string();
+    let auth_url = start_body["authorization_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(auth_url.contains("/vincular?request_id="));
+
+    // 2) Navegador sem sessão abre authorization_url -> redireciona para /login?next=...
+    let browser = no_redirect_client();
+    let unauth_link = browser.get(&auth_url).send().await.unwrap();
+    assert_eq!(unauth_link.status(), StatusCode::SEE_OTHER);
+    let login_location = unauth_link
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(login_location.starts_with("/login?next="));
+
+    let login_page = browser
+        .get(format!("{}{login_location}", app.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_page.status(), StatusCode::OK);
+    let login_html = login_page.text().await.unwrap();
+    let next_path = extract_input_value(&login_html, "next");
+    assert!(next_path.starts_with("/vincular?request_id="));
+    assert!(login_html.contains("/cadastro?next="));
+
+    // 3) Usuário escolhe criar conta preservando `next`, vê código de recuperação e continua ao vínculo
+    let reg_get = browser
+        .get(format!(
+            "{}/cadastro?next={}",
+            app.base_url,
+            url::form_urlencoded::byte_serialize(next_path.as_bytes()).collect::<String>()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_get.status(), StatusCode::OK);
+    let reg_csrf = extract_input_value(&reg_get.text().await.unwrap(), "csrf_token");
+
+    let reg_post = browser
+        .post(format!("{}/cadastro", app.base_url))
+        .form(&[
+            ("csrf_token", reg_csrf.as_str()),
+            ("next", next_path.as_str()),
+            ("email", "vinculo.novo@example.com"),
+            ("password", "frase longa para vincular mac"),
+            ("password_confirm", "frase longa para vincular mac"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_post.status(), StatusCode::CREATED);
+    let reg_success_html = reg_post.text().await.unwrap();
+    let _recovery = extract_recovery_code_from_html(&reg_success_html);
+    assert!(reg_success_html.contains("continuar vínculo do Mac"));
+
+    // 4) Agora autenticado, /vincular exibe tela de aprovação com CSP permitindo loopback form-action
+    let approve_page = browser.get(&auth_url).send().await.unwrap();
+    assert_eq!(approve_page.status(), StatusCode::OK);
+    let link_csp = approve_page
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(link_csp.contains("http://127.0.0.1:*"));
+    assert!(!link_csp.contains("unsafe-inline"));
+    let approve_html = approve_page.text().await.unwrap();
+    assert!(approve_html.contains("MacBook Pro de Teste"));
+    assert!(approve_html.contains("vinculo.novo@example.com"));
+    let approve_csrf = extract_input_value(&approve_html, "csrf_token");
+
+    // 5) Aprovação redireciona 303 para callback loopback com código de uso único e state
+    let approve_post = browser
+        .post(format!("{}/vincular", app.base_url))
+        .form(&[
+            ("csrf_token", approve_csrf.as_str()),
+            ("request_id", request_id.as_str()),
+            ("state", state),
+            ("action", "approve"),
+            ("device_name", "MacBook Pro do Escritório"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_post.status(), StatusCode::SEE_OTHER);
+    let callback_location = approve_post
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(callback_location.starts_with(redirect_uri));
+    assert_eq!(
+        query_param(&callback_location, "state").as_deref(),
+        Some(state)
+    );
+    let raw_code = query_param(&callback_location, "code").unwrap();
+
+    // 6) App troca código + PKCE verifier pela credencial do Mac
+    let exchange = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": request_id,
+            "code": raw_code,
+            "state": state,
+            "code_verifier": verifier
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), StatusCode::OK);
+    let exchange_body: Value = exchange.json().await.unwrap();
+    let device_token = exchange_body["device_token"].as_str().unwrap().to_string();
+    assert!(device_token.starts_with("ihd_"));
+    assert_eq!(
+        exchange_body["device"]["device_name"],
+        "MacBook Pro do Escritório"
+    );
+    assert_eq!(exchange_body["device"]["status"], "active");
+    assert_eq!(exchange_body["user"]["email"], "vinculo.novo@example.com");
+
+    // 7) GET /api/v1/devices/me confirma vínculo ativo
+    let me = app_client
+        .get(format!("{}/api/v1/devices/me", app.base_url))
+        .header(AUTHORIZATION, format!("Bearer {device_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let me_body: Value = me.json().await.unwrap();
+    assert_eq!(me_body["status"], "active");
+    assert_eq!(me_body["user"]["email"], "vinculo.novo@example.com");
+
+    // 8) Auditoria SQL: 0 segredos em texto puro (code, verifier, device_token) no PostgreSQL
+    let plaintext_hits: i64 = sqlx::query_scalar(
+        r#"
+        SELECT (
+            (SELECT COUNT(*) FROM device_link_requests
+             WHERE auth_code_hash LIKE '%' || $1 || '%'
+                OR code_challenge LIKE '%' || $2 || '%')
+            + (SELECT COUNT(*) FROM linked_devices
+               WHERE token_hash LIKE '%' || $3 || '%')
+        )::BIGINT
+        "#,
+    )
+    .bind(&raw_code)
+    .bind(verifier)
+    .bind(&device_token)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(plaintext_hits, 0);
+
+    // 9) Página /conta exibe o Mac vinculado
+    let conta = browser
+        .get(format!("{}/conta", app.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conta.status(), StatusCode::OK);
+    let conta_html = conta.text().await.unwrap();
+    assert!(conta_html.contains("MacBook Pro do Escritório"));
+    assert!(conta_html.contains("Revogar vínculo"));
+
+    app.teardown().await;
+}
+
+#[tokio::test]
+async fn device_link_enforces_pkce_state_attempt_binding_single_use_and_denial() {
+    let Some(app) = TestApp::start(RateLimitConfig::default(), false, false).await else {
+        return;
+    };
+
+    let browser = no_redirect_client();
+    let reg = browser
+        .post(format!("{}/api/v1/auth/register", app.base_url))
+        .json(&json!({
+            "email": "seguranca.pkce@example.com",
+            "password": "senha segura de teste pkce"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let verifier_a = "verifier_attempt_A_0123456789abcdefghijklmnopqrstuvwxyz";
+    let state_a = "state_attempt_A_0123456789ABCDEF";
+    let (req_a, code_a) = start_and_approve_device_link(
+        &app,
+        &browser,
+        verifier_a,
+        state_a,
+        "http://127.0.0.1:49221/callback",
+        "Mac A",
+    )
+    .await;
+
+    // Cria tentativa B para validar que o código da tentativa A não serve na tentativa B
+    let verifier_b = "verifier_attempt_B_0123456789abcdefghijklmnopqrstuvwxyz";
+    let state_b = "state_attempt_B_0123456789ABCDEF";
+    let (req_b, _code_b) = start_and_approve_device_link(
+        &app,
+        &browser,
+        verifier_b,
+        state_b,
+        "http://127.0.0.1:49222/callback",
+        "Mac B",
+    )
+    .await;
+
+    let app_client = Client::new();
+
+    // Verifier PKCE incorreto -> 401
+    let bad_pkce = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": req_a,
+            "code": code_a,
+            "state": state_a,
+            "code_verifier": verifier_b
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pkce.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        bad_pkce.json::<Value>().await.unwrap()["error"],
+        "invalid_device_link"
+    );
+
+    // State incorreto -> 401
+    let bad_state = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": req_a,
+            "code": code_a,
+            "state": state_b,
+            "code_verifier": verifier_a
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_state.status(), StatusCode::UNAUTHORIZED);
+
+    // Código da tentativa A usado na tentativa B -> 401
+    let cross_attempt = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": req_b,
+            "code": code_a,
+            "state": state_b,
+            "code_verifier": verifier_b
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_attempt.status(), StatusCode::UNAUTHORIZED);
+
+    // Troca legítima da tentativa A funciona 1 única vez
+    let ok = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": req_a,
+            "code": code_a,
+            "state": state_a,
+            "code_verifier": verifier_a
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Reutilização do mesmo código A é rejeitada com 401 device_link_already_used
+    let replay = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": req_a,
+            "code": code_a,
+            "state": state_a,
+            "code_verifier": verifier_a
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["error"],
+        "device_link_already_used"
+    );
+
+    // Recusa explícita pelo usuário no navegador
+    let verifier_c = "verifier_attempt_C_0123456789abcdefghijklmnopqrstuvwxyz";
+    let state_c = "state_attempt_C_0123456789ABCDEF";
+    let start_c = app_client
+        .post(format!("{}/api/v1/device-links/start", app.base_url))
+        .json(&json!({
+            "code_challenge": compute_pkce_s256_challenge(verifier_c),
+            "code_challenge_method": "S256",
+            "state": state_c,
+            "redirect_uri": "http://127.0.0.1:49223/callback",
+            "device_name": "Mac Recusado"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let start_c_body: Value = start_c.json().await.unwrap();
+    let req_c = start_c_body["request_id"].as_str().unwrap();
+    let auth_c = start_c_body["authorization_url"].as_str().unwrap();
+
+    let page_c = browser.get(auth_c).send().await.unwrap();
+    let csrf_c = extract_input_value(&page_c.text().await.unwrap(), "csrf_token");
+    let deny = browser
+        .post(format!("{}/vincular", app.base_url))
+        .form(&[
+            ("csrf_token", csrf_c.as_str()),
+            ("request_id", req_c),
+            ("state", state_c),
+            ("action", "deny"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny.status(), StatusCode::SEE_OTHER);
+    let deny_loc = deny.headers().get("location").unwrap().to_str().unwrap();
+    assert_eq!(
+        query_param(deny_loc, "error").as_deref(),
+        Some("access_denied")
+    );
+
+    // Tentar aprovar novamente após recusa retorna 410 Gone
+    let reapprove = browser.get(auth_c).send().await.unwrap();
+    assert_eq!(reapprove.status(), StatusCode::GONE);
+
+    app.teardown().await;
+}
+
+#[tokio::test]
+async fn device_link_expiration_blocks_approval_and_exchange() {
+    let Some(app) = TestApp::start(RateLimitConfig::default(), false, false).await else {
+        return;
+    };
+
+    let browser = no_redirect_client();
+    let reg = browser
+        .post(format!("{}/api/v1/auth/register", app.base_url))
+        .json(&json!({
+            "email": "expiracao.link@example.com",
+            "password": "senha longa de expiracao valida"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let app_client = Client::new();
+
+    // 1) Solicitação expirada antes da aprovação -> GET /vincular retorna 410 Gone
+    let verifier1 = "verifier_expired_before_approval_0123456789abcdefghijk";
+    let state1 = "state_expired_1_0123456789ABCDEF";
+    let start1 = app_client
+        .post(format!("{}/api/v1/device-links/start", app.base_url))
+        .json(&json!({
+            "code_challenge": compute_pkce_s256_challenge(verifier1),
+            "code_challenge_method": "S256",
+            "state": state1,
+            "redirect_uri": "http://127.0.0.1:49231/callback",
+            "device_name": "Mac Expirado 1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let start1_body: Value = start1.json().await.unwrap();
+    let req1_id = Uuid::parse_str(start1_body["request_id"].as_str().unwrap()).unwrap();
+    let auth1_url = start1_body["authorization_url"].as_str().unwrap();
+
+    sqlx::query(
+        "UPDATE device_link_requests SET expires_at = NOW() - INTERVAL '10 seconds' WHERE id = $1",
+    )
+    .bind(req1_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let expired_page = browser.get(auth1_url).send().await.unwrap();
+    assert_eq!(expired_page.status(), StatusCode::GONE);
+    assert!(expired_page.text().await.unwrap().contains("expirou"));
+
+    // 2) Código expirado após aprovação -> POST /api/v1/device-links/exchange retorna 401 device_link_expired
+    let verifier2 = "verifier_expired_after_approval_0123456789abcdefghijk";
+    let state2 = "state_expired_2_0123456789ABCDEF";
+    let (req2, code2) = start_and_approve_device_link(
+        &app,
+        &browser,
+        verifier2,
+        state2,
+        "http://127.0.0.1:49232/callback",
+        "Mac Expirado 2",
+    )
+    .await;
+
+    let req2_uuid = Uuid::parse_str(&req2).unwrap();
+    sqlx::query(
+        "UPDATE device_link_requests SET code_expires_at = NOW() - INTERVAL '10 seconds' WHERE id = $1",
+    )
+    .bind(req2_uuid)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let exchange_expired = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .json(&json!({
+            "request_id": req2,
+            "code": code2,
+            "state": state2,
+            "code_verifier": verifier2
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange_expired.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        exchange_expired.json::<Value>().await.unwrap()["error"],
+        "device_link_expired"
+    );
+
+    let device_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM linked_devices")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(device_count, 0);
+
+    app.teardown().await;
+}
+
+#[tokio::test]
+async fn concurrent_device_link_exchange_allows_exactly_one_success() {
+    let high_limits = RateLimitConfig {
+        window: Duration::from_secs(60),
+        login_max_per_email: 100,
+        login_max_per_ip: 200,
+        recovery_max_per_email: 100,
+        recovery_max_per_ip: 200,
+        register_max_per_ip: 100,
+        device_link_start_max_per_ip: 100,
+        device_link_exchange_max_per_ip: 200,
+        device_link_exchange_max_per_request: 100,
+    };
+    let Some(app) = TestApp::start(high_limits, false, false).await else {
+        return;
+    };
+
+    let browser = no_redirect_client();
+    let reg = browser
+        .post(format!("{}/api/v1/auth/register", app.base_url))
+        .json(&json!({
+            "email": "corrida.vinculo@example.com",
+            "password": "senha longa corrida de vinculo"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let verifier = "verifier_concurrent_race_0123456789abcdefghijklmnopqr";
+    let state = "state_concurrent_race_0123456789";
+    let (request_id, code) = start_and_approve_device_link(
+        &app,
+        &browser,
+        verifier,
+        state,
+        "http://127.0.0.1:49240/callback",
+        "Mac Concorrente",
+    )
+    .await;
+
+    let parallelism = 16usize;
+    let barrier = Arc::new(Barrier::new(parallelism));
+    let mut handles = Vec::with_capacity(parallelism);
+
+    for _ in 0..parallelism {
+        let barrier = Arc::clone(&barrier);
+        let url = format!("{}/api/v1/device-links/exchange", app.base_url);
+        let req_id = request_id.clone();
+        let code_clone = code.clone();
+        handles.push(tokio::spawn(async move {
+            let worker = Client::new();
+            barrier.wait().await;
+            let resp = worker
+                .post(&url)
+                .json(&json!({
+                    "request_id": req_id,
+                    "code": code_clone,
+                    "state": state,
+                    "code_verifier": verifier
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap();
+            (status, body)
+        }));
+    }
+
+    let mut successes = Vec::new();
+    let mut rejected = 0usize;
+    for handle in handles {
+        let (status, body) = handle.await.unwrap();
+        match status {
+            StatusCode::OK => successes.push(body),
+            StatusCode::UNAUTHORIZED => {
+                assert_eq!(body["error"], "device_link_already_used");
+                rejected += 1;
+            }
+            other => panic!("status inesperado na corrida de vínculo: {other} ({body})"),
+        }
+    }
+
+    assert_eq!(
+        successes.len(),
+        1,
+        "exatamente uma troca concorrente deve ser aceita"
+    );
+    assert_eq!(rejected, parallelism - 1);
+
+    let devices_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM linked_devices")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(devices_count, 1);
+
+    let winning_token = successes[0]["device_token"].as_str().unwrap();
+    let me = Client::new()
+        .get(format!("{}/api/v1/devices/me", app.base_url))
+        .header(AUTHORIZATION, format!("Bearer {winning_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+
+    app.teardown().await;
+}
+
+#[tokio::test]
+async fn device_revocation_and_rate_limiting_work_explicitly() {
+    let tight_limits = RateLimitConfig {
+        window: Duration::from_secs(60),
+        login_max_per_email: 20,
+        login_max_per_ip: 20,
+        recovery_max_per_email: 20,
+        recovery_max_per_ip: 20,
+        register_max_per_ip: 20,
+        device_link_start_max_per_ip: 4,
+        device_link_exchange_max_per_ip: 5,
+        device_link_exchange_max_per_request: 2,
+    };
+    let Some(app) = TestApp::start(tight_limits, false, true).await else {
+        return;
+    };
+
+    let browser1 = no_redirect_client();
+    let reg1 = browser1
+        .post(format!("{}/api/v1/auth/register", app.base_url))
+        .header("x-forwarded-for", "198.51.100.1")
+        .json(&json!({
+            "email": "dono.mac@example.com",
+            "password": "senha segura dono do mac"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg1.status(), StatusCode::CREATED);
+
+    let browser2 = no_redirect_client();
+    let reg2 = browser2
+        .post(format!("{}/api/v1/auth/register", app.base_url))
+        .header("x-forwarded-for", "198.51.100.2")
+        .json(&json!({
+            "email": "outro.usuario@example.com",
+            "password": "senha segura outro usuario"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg2.status(), StatusCode::CREATED);
+
+    let verifier1 = "verifier_revocation_mac1_0123456789abcdefghijklmnop";
+    let state1 = "state_revocation_mac1_0123456789";
+    let (req1, code1) = start_and_approve_device_link(
+        &app,
+        &browser1,
+        verifier1,
+        state1,
+        "http://127.0.0.1:49251/callback",
+        "Mac Principal",
+    )
+    .await;
+
+    let app_client = Client::new();
+    let ex1 = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&json!({
+            "request_id": req1,
+            "code": code1,
+            "state": state1,
+            "code_verifier": verifier1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ex1.status(), StatusCode::OK);
+    let ex1_body: Value = ex1.json().await.unwrap();
+    let device1_id = ex1_body["device"]["id"].as_str().unwrap().to_string();
+    let device1_token = ex1_body["device_token"].as_str().unwrap().to_string();
+
+    // Outro usuário não consegue revogar o Mac do dono (404)
+    let cross_revoke = browser2
+        .post(format!(
+            "{}/api/v1/devices/{device1_id}/revoke",
+            app.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_revoke.status(), StatusCode::NOT_FOUND);
+
+    // Dono revoga pela página /conta com CSRF
+    let conta = browser1
+        .get(format!("{}/conta", app.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conta.status(), StatusCode::OK);
+    let conta_html = conta.text().await.unwrap();
+    assert!(conta_html.contains("Mac Principal"));
+    let csrf = extract_input_value(&conta_html, "csrf_token");
+
+    let revoke_html = browser1
+        .post(format!(
+            "{}/conta/dispositivos/{device1_id}/revogar",
+            app.base_url
+        ))
+        .form(&[("csrf_token", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_html.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        revoke_html.headers().get("location").unwrap(),
+        "/conta?device_revoked=1"
+    );
+
+    // API reconhece explicitamente vínculo revogado (401 + error=device_revoked + revoked=true)
+    let me_revoked = app_client
+        .get(format!("{}/api/v1/devices/me", app.base_url))
+        .header(AUTHORIZATION, format!("Bearer {device1_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_revoked.status(), StatusCode::UNAUTHORIZED);
+    let revoked_body: Value = me_revoked.json().await.unwrap();
+    assert_eq!(revoked_body["error"], "device_revoked");
+    assert_eq!(revoked_body["revoked"], true);
+    assert!(revoked_body["revoked_at"].as_str().is_some());
+
+    // Token desconhecido retorna invalid_device_token com revoked=false
+    let me_unknown = app_client
+        .get(format!("{}/api/v1/devices/me", app.base_url))
+        .header(
+            AUTHORIZATION,
+            "Bearer ihd_0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_unknown.status(), StatusCode::UNAUTHORIZED);
+    let unknown_body: Value = me_unknown.json().await.unwrap();
+    assert_eq!(unknown_body["error"], "invalid_device_token");
+    assert_eq!(unknown_body["revoked"], false);
+
+    // Rate limit em /api/v1/device-links/exchange (limite por request_id = 2)
+    let fake_req = Uuid::new_v4();
+    for idx in 1..=2 {
+        let resp = app_client
+            .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+            .header("x-forwarded-for", format!("203.0.113.{idx}"))
+            .json(&json!({
+                "request_id": fake_req,
+                "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "state_rl_test_0123456789ABCDEF",
+                "code_verifier": verifier1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let exchange_429 = app_client
+        .post(format!("{}/api/v1/device-links/exchange", app.base_url))
+        .header("x-forwarded-for", "203.0.113.99")
+        .json(&json!({
+            "request_id": fake_req,
+            "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "state_rl_test_0123456789ABCDEF",
+            "code_verifier": verifier1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(exchange_429.headers().contains_key("retry-after"));
+
+    // Rate limit em /api/v1/device-links/start (limite por IP = 4)
+    for _ in 0..4 {
+        let resp = app_client
+            .post(format!("{}/api/v1/device-links/start", app.base_url))
+            .header("x-forwarded-for", "203.0.113.200")
+            .json(&json!({
+                "code_challenge": compute_pkce_s256_challenge(verifier1),
+                "code_challenge_method": "S256",
+                "state": "state_rl_start_0123456789ABCDEF",
+                "redirect_uri": "http://127.0.0.1:49255/callback",
+                "device_name": "Mac RL"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let start_429 = app_client
+        .post(format!("{}/api/v1/device-links/start", app.base_url))
+        .header("x-forwarded-for", "203.0.113.200")
+        .json(&json!({
+            "code_challenge": compute_pkce_s256_challenge(verifier1),
+            "code_challenge_method": "S256",
+            "state": "state_rl_start_0123456789ABCDEF",
+            "redirect_uri": "http://127.0.0.1:49255/callback",
+            "device_name": "Mac RL"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(start_429.headers().contains_key("retry-after"));
 
     app.teardown().await;
 }

@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 use crate::config::RateLimitConfig;
 use crate::crypto::hash_identifier_for_bucket;
 
@@ -20,6 +22,9 @@ enum BucketKey {
     RecoveryIp(IpAddr),
     RecoveryEmail(String),
     RegisterIp(IpAddr),
+    DeviceLinkStartIp(IpAddr),
+    DeviceLinkExchangeIp(IpAddr),
+    DeviceLinkExchangeRequest(Uuid),
 }
 
 #[derive(Debug)]
@@ -170,6 +175,72 @@ impl RateLimiter {
         record_bucket(&mut guard, email_key, now);
         Ok(())
     }
+
+    /// Limita criação de novas tentativas de vínculo de dispositivo por IP.
+    pub fn check_and_record_device_link_start(&self, ip: IpAddr) -> Result<(), RateLimitExceeded> {
+        self.check_and_record_device_link_start_at(ip, Instant::now())
+    }
+
+    pub fn check_and_record_device_link_start_at(
+        &self,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Result<(), RateLimitExceeded> {
+        let key = BucketKey::DeviceLinkStartIp(ip);
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        prune_if_needed(&mut guard, self.config.window, now);
+        check_bucket(
+            &mut guard,
+            &key,
+            self.config.device_link_start_max_per_ip,
+            self.config.window,
+            now,
+        )?;
+        record_bucket(&mut guard, key, now);
+        Ok(())
+    }
+
+    /// Limita troca do código de vínculo de dispositivo por IP e por `request_id`.
+    pub fn check_and_record_device_link_exchange(
+        &self,
+        ip: IpAddr,
+        request_id: Uuid,
+    ) -> Result<(), RateLimitExceeded> {
+        self.check_and_record_device_link_exchange_at(ip, request_id, Instant::now())
+    }
+
+    pub fn check_and_record_device_link_exchange_at(
+        &self,
+        ip: IpAddr,
+        request_id: Uuid,
+        now: Instant,
+    ) -> Result<(), RateLimitExceeded> {
+        let ip_key = BucketKey::DeviceLinkExchangeIp(ip);
+        let req_key = BucketKey::DeviceLinkExchangeRequest(request_id);
+
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        prune_if_needed(&mut guard, self.config.window, now);
+
+        let ip_check = check_bucket(
+            &mut guard,
+            &ip_key,
+            self.config.device_link_exchange_max_per_ip,
+            self.config.window,
+            now,
+        );
+        let req_check = check_bucket(
+            &mut guard,
+            &req_key,
+            self.config.device_link_exchange_max_per_request,
+            self.config.window,
+            now,
+        );
+        combine_checks(ip_check, req_check)?;
+
+        record_bucket(&mut guard, ip_key, now);
+        record_bucket(&mut guard, req_key, now);
+        Ok(())
+    }
 }
 
 fn combine_checks(
@@ -262,6 +333,9 @@ mod tests {
             recovery_max_per_email: 2,
             recovery_max_per_ip: 4,
             register_max_per_ip: 2,
+            device_link_start_max_per_ip: 2,
+            device_link_exchange_max_per_ip: 4,
+            device_link_exchange_max_per_request: 2,
         })
     }
 
@@ -339,6 +413,35 @@ mod tests {
                 "bob@example.com",
                 now
             )
+            .is_err());
+    }
+
+    #[test]
+    fn limits_device_link_start_and_exchange() {
+        let limiter = test_limiter();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
+        let req_id = Uuid::new_v4();
+        let now = Instant::now();
+
+        assert!(limiter
+            .check_and_record_device_link_start_at(ip1, now)
+            .is_ok());
+        assert!(limiter
+            .check_and_record_device_link_start_at(ip1, now)
+            .is_ok());
+        assert!(limiter
+            .check_and_record_device_link_start_at(ip1, now)
+            .is_err());
+
+        assert!(limiter
+            .check_and_record_device_link_exchange_at(ip1, req_id, now)
+            .is_ok());
+        assert!(limiter
+            .check_and_record_device_link_exchange_at(ip2, req_id, now)
+            .is_ok());
+        assert!(limiter
+            .check_and_record_device_link_exchange_at(ip2, req_id, now)
             .is_err());
     }
 }

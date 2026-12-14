@@ -15,6 +15,11 @@ pub const RECOVERY_CODE_RAW_LEN: usize = 24; // 24 * 5 bits = 120 bits de entrop
 const RECOVERY_CODE_GROUP_LEN: usize = 4;
 const RECOVERY_DOMAIN_PREFIX: &str = "idle-hub:recovery:v1:";
 const SESSION_DOMAIN_PREFIX: &str = "idle-hub:session:v1:";
+const DEVICE_AUTH_CODE_DOMAIN_PREFIX: &str = "idle-hub:device-code:v1:";
+const DEVICE_TOKEN_DOMAIN_PREFIX: &str = "idle-hub:device-token:v1:";
+pub const DEVICE_TOKEN_PREFIX: &str = "ihd_";
+const BASE64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 #[derive(Debug, Clone)]
 pub struct CryptoError(String);
@@ -194,6 +199,78 @@ pub fn hash_session_token(raw_token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Gera código de autorização de vínculo de uso único (256 bits em base64url sem padding).
+pub fn generate_device_auth_code() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    base64url_encode_no_pad(&bytes)
+}
+
+/// Gera hash SHA-256 com separação de domínio para códigos de autorização de dispositivo.
+pub fn hash_device_auth_code(raw_code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DEVICE_AUTH_CODE_DOMAIN_PREFIX.as_bytes());
+    hasher.update(raw_code.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Gera credencial opaca de dispositivo macOS (256 bits com prefixo `ihd_`).
+pub fn generate_device_token() -> String {
+    format!("{DEVICE_TOKEN_PREFIX}{}", generate_opaque_token())
+}
+
+/// Verifica se o formato do token de dispositivo corresponde ao emitido pelo servidor.
+pub fn is_valid_device_token_format(raw_token: &str) -> bool {
+    let Some(hex_part) = raw_token.strip_prefix(DEVICE_TOKEN_PREFIX) else {
+        return false;
+    };
+    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Gera hash SHA-256 com separação de domínio para tokens de dispositivo vinculados.
+pub fn hash_device_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DEVICE_TOKEN_DOMAIN_PREFIX.as_bytes());
+    hasher.update(raw_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Calcula `BASE64URL-ENCODE(SHA256(ASCII(code_verifier)))` sem padding conforme RFC 7636 §4.6.
+pub fn compute_pkce_s256_challenge(code_verifier: &str) -> String {
+    let digest = Sha256::digest(code_verifier.as_bytes());
+    base64url_encode_no_pad(&digest)
+}
+
+pub fn base64url_encode_no_pad(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut idx = 0;
+    while idx < input.len() {
+        let b0 = input[idx];
+        let b1 = if idx + 1 < input.len() {
+            input[idx + 1]
+        } else {
+            0
+        };
+        let b2 = if idx + 2 < input.len() {
+            input[idx + 2]
+        } else {
+            0
+        };
+
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(BASE64URL_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64URL_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if idx + 1 < input.len() {
+            out.push(BASE64URL_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        }
+        if idx + 2 < input.len() {
+            out.push(BASE64URL_ALPHABET[(triple & 0x3F) as usize] as char);
+        }
+        idx += 3;
+    }
+    out
+}
+
 /// Gera chave anônima SHA-256 para indexação em memória (ex.: rate limiter por e-mail).
 pub fn hash_identifier_for_bucket(scope: &str, value: &str) -> String {
     let mut hasher = Sha256::new();
@@ -290,5 +367,31 @@ mod tests {
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc123", "abc1234"));
+    }
+
+    #[test]
+    fn pkce_s256_matches_rfc7636_appendix_b_vector() {
+        // Vetor oficial da RFC 7636 Appendix B.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(compute_pkce_s256_challenge(verifier), expected_challenge);
+    }
+
+    #[test]
+    fn device_auth_code_and_token_hashes_are_domain_separated() {
+        let code = generate_device_auth_code();
+        assert_eq!(code.len(), 43);
+        let code_hash = hash_device_auth_code(&code);
+        assert_eq!(code_hash.len(), 64);
+        assert_ne!(code_hash, code);
+        assert_ne!(code_hash, hash_session_token(&code));
+
+        let token = generate_device_token();
+        assert!(is_valid_device_token_format(&token));
+        assert!(!is_valid_device_token_format("invalid_token"));
+        let token_hash = hash_device_token(&token);
+        assert_eq!(token_hash.len(), 64);
+        assert_ne!(token_hash, token);
+        assert_ne!(token_hash, hash_session_token(&token));
     }
 }

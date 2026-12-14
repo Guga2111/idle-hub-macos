@@ -7,12 +7,17 @@ use argon2::Params;
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3000";
 pub const DEFAULT_PUBLIC_BASE_URL: &str = "http://127.0.0.1:3000";
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 60 * 60 * 24 * 7; // 7 dias
+pub const DEFAULT_DEVICE_LINK_REQUEST_TTL_SECS: u64 = 60 * 5; // 5 minutos
+pub const DEFAULT_DEVICE_LINK_CODE_TTL_SECS: u64 = 60 * 2; // 2 minutos
 pub const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 60 * 15; // 15 minutos
 pub const DEFAULT_LOGIN_MAX_PER_EMAIL: u32 = 5;
 pub const DEFAULT_LOGIN_MAX_PER_IP: u32 = 15;
 pub const DEFAULT_RECOVERY_MAX_PER_EMAIL: u32 = 5;
 pub const DEFAULT_RECOVERY_MAX_PER_IP: u32 = 10;
 pub const DEFAULT_REGISTER_MAX_PER_IP: u32 = 10;
+pub const DEFAULT_DEVICE_LINK_START_MAX_PER_IP: u32 = 20;
+pub const DEFAULT_DEVICE_LINK_EXCHANGE_MAX_PER_IP: u32 = 30;
+pub const DEFAULT_DEVICE_LINK_EXCHANGE_MAX_PER_REQUEST: u32 = 10;
 pub const DEFAULT_MAX_DB_CONNECTIONS: u32 = 20;
 
 // Parâmetros mínimos recomendados pela OWASP para Argon2id.
@@ -57,6 +62,9 @@ pub struct RateLimitConfig {
     pub recovery_max_per_email: u32,
     pub recovery_max_per_ip: u32,
     pub register_max_per_ip: u32,
+    pub device_link_start_max_per_ip: u32,
+    pub device_link_exchange_max_per_ip: u32,
+    pub device_link_exchange_max_per_request: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -68,6 +76,9 @@ impl Default for RateLimitConfig {
             recovery_max_per_email: DEFAULT_RECOVERY_MAX_PER_EMAIL,
             recovery_max_per_ip: DEFAULT_RECOVERY_MAX_PER_IP,
             register_max_per_ip: DEFAULT_REGISTER_MAX_PER_IP,
+            device_link_start_max_per_ip: DEFAULT_DEVICE_LINK_START_MAX_PER_IP,
+            device_link_exchange_max_per_ip: DEFAULT_DEVICE_LINK_EXCHANGE_MAX_PER_IP,
+            device_link_exchange_max_per_request: DEFAULT_DEVICE_LINK_EXCHANGE_MAX_PER_REQUEST,
         }
     }
 }
@@ -80,6 +91,8 @@ pub struct ServerConfig {
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub session_ttl: Duration,
+    pub device_link_request_ttl: Duration,
+    pub device_link_code_ttl: Duration,
     pub max_db_connections: u32,
     pub crypto: CryptoConfig,
     pub rate_limits: RateLimitConfig,
@@ -131,6 +144,18 @@ impl ServerConfig {
             DEFAULT_SESSION_TTL_SECS,
             60,
         )?;
+        let device_link_request_ttl_secs = parse_u64_or(
+            &lookup,
+            "IDLE_HUB_DEVICE_LINK_TTL_SECS",
+            DEFAULT_DEVICE_LINK_REQUEST_TTL_SECS,
+            1,
+        )?;
+        let device_link_code_ttl_secs = parse_u64_or(
+            &lookup,
+            "IDLE_HUB_DEVICE_LINK_CODE_TTL_SECS",
+            DEFAULT_DEVICE_LINK_CODE_TTL_SECS,
+            1,
+        )?;
         let max_db_connections = parse_u32_or(
             &lookup,
             "IDLE_HUB_MAX_DB_CONNECTIONS",
@@ -174,6 +199,24 @@ impl ServerConfig {
             DEFAULT_REGISTER_MAX_PER_IP,
             1,
         )?;
+        let device_link_start_max_per_ip = parse_u32_or(
+            &lookup,
+            "IDLE_HUB_DEVICE_LINK_START_MAX_PER_IP",
+            DEFAULT_DEVICE_LINK_START_MAX_PER_IP,
+            1,
+        )?;
+        let device_link_exchange_max_per_ip = parse_u32_or(
+            &lookup,
+            "IDLE_HUB_DEVICE_LINK_EXCHANGE_MAX_PER_IP",
+            DEFAULT_DEVICE_LINK_EXCHANGE_MAX_PER_IP,
+            1,
+        )?;
+        let device_link_exchange_max_per_request = parse_u32_or(
+            &lookup,
+            "IDLE_HUB_DEVICE_LINK_EXCHANGE_MAX_PER_REQUEST",
+            DEFAULT_DEVICE_LINK_EXCHANGE_MAX_PER_REQUEST,
+            1,
+        )?;
 
         let crypto = CryptoConfig {
             argon2_m_cost_kib: parse_u32_or(
@@ -204,6 +247,8 @@ impl ServerConfig {
             cookie_secure,
             trust_proxy,
             session_ttl: Duration::from_secs(session_ttl_secs),
+            device_link_request_ttl: Duration::from_secs(device_link_request_ttl_secs),
+            device_link_code_ttl: Duration::from_secs(device_link_code_ttl_secs),
             max_db_connections,
             crypto,
             rate_limits: RateLimitConfig {
@@ -213,6 +258,9 @@ impl ServerConfig {
                 recovery_max_per_email,
                 recovery_max_per_ip,
                 register_max_per_ip,
+                device_link_start_max_per_ip,
+                device_link_exchange_max_per_ip,
+                device_link_exchange_max_per_request,
             },
         })
     }

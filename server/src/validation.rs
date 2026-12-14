@@ -1,4 +1,7 @@
 use std::fmt;
+use std::net::IpAddr;
+
+use url::Url;
 
 /// Comprimento mínimo alinhado às diretrizes NIST SP 800-63B (mínimo >= 8; adotamos 12
 /// caracteres para contas protegidas apenas por senha e código de recuperação, sem regras
@@ -11,6 +14,12 @@ pub const MAX_PASSWORD_CHARS: usize = 128;
 pub const MAX_EMAIL_CHARS: usize = 254;
 const MAX_EMAIL_LOCAL_CHARS: usize = 64;
 const MAX_DOMAIN_LABEL_CHARS: usize = 63;
+pub const MAX_DEVICE_NAME_CHARS: usize = 80;
+pub const MIN_PKCE_VERIFIER_CHARS: usize = 43;
+pub const MAX_PKCE_VERIFIER_CHARS: usize = 128;
+pub const PKCE_S256_CHALLENGE_CHARS: usize = 43;
+pub const MIN_LINK_STATE_CHARS: usize = 16;
+pub const MAX_LINK_STATE_CHARS: usize = 128;
 
 /// Lista compacta de senhas comuns, sequenciais ou óbvias de contexto para cumprir a
 /// recomendação do NIST SP 800-63B de rejeitar segredos previsíveis/comprometidos.
@@ -53,6 +62,7 @@ pub enum ValidationError {
     InvalidPassword(&'static str),
     PasswordConfirmationMismatch,
     InvalidRecoveryCode(&'static str),
+    InvalidDeviceLink(&'static str),
 }
 
 impl ValidationError {
@@ -62,6 +72,7 @@ impl ValidationError {
             Self::InvalidPassword(_) => "invalid_password",
             Self::PasswordConfirmationMismatch => "password_mismatch",
             Self::InvalidRecoveryCode(_) => "invalid_recovery_code_format",
+            Self::InvalidDeviceLink(_) => "invalid_device_link_request",
         }
     }
 
@@ -71,6 +82,7 @@ impl ValidationError {
             Self::InvalidPassword(msg) => msg,
             Self::PasswordConfirmationMismatch => "A confirmação de senha não confere.",
             Self::InvalidRecoveryCode(msg) => msg,
+            Self::InvalidDeviceLink(msg) => msg,
         }
     }
 }
@@ -252,6 +264,175 @@ pub fn validate_password_confirmation(
     Ok(())
 }
 
+pub fn validate_pkce_method(raw: &str) -> Result<(), ValidationError> {
+    if raw != "S256" {
+        return Err(ValidationError::InvalidDeviceLink(
+            "Método PKCE não suportado; utilize S256.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_pkce_challenge(raw: &str) -> Result<String, ValidationError> {
+    if raw.len() != PKCE_S256_CHALLENGE_CHARS
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ValidationError::InvalidDeviceLink(
+            "Desafio PKCE (code_challenge) inválido.",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn validate_pkce_verifier(raw: &str) -> Result<String, ValidationError> {
+    if !(MIN_PKCE_VERIFIER_CHARS..=MAX_PKCE_VERIFIER_CHARS).contains(&raw.len())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(ValidationError::InvalidDeviceLink(
+            "Verificador PKCE (code_verifier) inválido.",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn validate_link_state(raw: &str) -> Result<String, ValidationError> {
+    if !(MIN_LINK_STATE_CHARS..=MAX_LINK_STATE_CHARS).contains(&raw.len())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ValidationError::InvalidDeviceLink(
+            "Parâmetro state da tentativa de vínculo inválido.",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn validate_device_auth_code(raw: &str) -> Result<String, ValidationError> {
+    if !(32..=128).contains(&raw.len())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ValidationError::InvalidDeviceLink(
+            "Código de autorização de dispositivo inválido.",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+/// Valida o `redirect_uri` loopback conforme RFC 8252 §7.3 (Native Apps):
+/// aceita exclusivamente `http://127.0.0.1:<porta>/callback` ou `http://[::1]:<porta>/callback`
+/// com porta não privilegiada (`>= 1024`), sem credenciais, query ou fragmento.
+pub fn validate_loopback_redirect_uri(raw: &str) -> Result<String, ValidationError> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(ValidationError::InvalidDeviceLink(
+            "URL de retorno loopback inválida.",
+        ));
+    }
+    let parsed = Url::parse(raw.trim())
+        .map_err(|_| ValidationError::InvalidDeviceLink("URL de retorno loopback malformada."))?;
+
+    if parsed.scheme() != "http" {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A URL de retorno do app deve usar http:// em endereço loopback local.",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A URL de retorno não pode conter credenciais.",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A URL de retorno não pode conter parâmetros query ou fragmento.",
+        ));
+    }
+
+    let host_str = parsed.host_str().unwrap_or("");
+    let ip_str = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A URL de retorno deve apontar exclusivamente para 127.0.0.1 ou [::1].",
+        ));
+    };
+    if !ip.is_loopback() {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A URL de retorno deve apontar exclusivamente para endereço loopback local.",
+        ));
+    }
+
+    let Some(port) = parsed.port() else {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A URL de retorno loopback precisa informar uma porta explícita.",
+        ));
+    };
+    if port < 1024 {
+        return Err(ValidationError::InvalidDeviceLink(
+            "A porta de retorno loopback deve ser >= 1024.",
+        ));
+    }
+
+    if parsed.path() != "/callback" {
+        return Err(ValidationError::InvalidDeviceLink(
+            "O caminho da URL de retorno loopback deve ser /callback.",
+        ));
+    }
+
+    let canonical = match ip {
+        IpAddr::V4(v4) => format!("http://{v4}:{port}/callback"),
+        IpAddr::V6(v6) => format!("http://[{v6}]:{port}/callback"),
+    };
+    Ok(canonical)
+}
+
+pub fn sanitize_device_name(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_DEVICE_NAME_CHARS)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Mac".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Valida um parâmetro `next` para redirecionamento pós-login/cadastro, permitindo
+/// exclusivamente o caminho interno `/vincular?...` sem risco de Open Redirect.
+pub fn validate_safe_next_path(raw: Option<&str>) -> Option<String> {
+    let candidate = raw?.trim();
+    if candidate.is_empty() || candidate.len() > 512 {
+        return None;
+    }
+    if !candidate.starts_with("/vincular?") {
+        return None;
+    }
+    if candidate.starts_with("//") || candidate.contains('\\') || candidate.contains("..") {
+        return None;
+    }
+    if !candidate.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'%' | b'.')
+    }) {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +500,55 @@ mod tests {
         assert!(validate_password_nist("usuario.longo", "usuario.longo@example.com").is_err());
         // Caractere de controle
         assert!(validate_password_nist("minha senha\nvalida", "alice@example.com").is_err());
+    }
+
+    #[test]
+    fn validates_loopback_redirect_uri_strictly() {
+        assert_eq!(
+            validate_loopback_redirect_uri("http://127.0.0.1:49152/callback").unwrap(),
+            "http://127.0.0.1:49152/callback"
+        );
+        assert_eq!(
+            validate_loopback_redirect_uri("http://[::1]:55123/callback").unwrap(),
+            "http://[::1]:55123/callback"
+        );
+
+        for bad in [
+            "https://127.0.0.1:49152/callback",
+            "http://evil.example:49152/callback",
+            "http://localhost:49152/callback",
+            "http://127.0.0.1:80/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:49152/outro",
+            "http://127.0.0.1:49152/callback?foo=bar",
+            "http://127.0.0.1:49152/callback#frag",
+            "http://user:pass@127.0.0.1:49152/callback",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_loopback_redirect_uri(bad).is_err(),
+                "esperava rejeição para '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_safe_next_path_preventing_open_redirect() {
+        let valid = "/vincular?request_id=550e8400-e29b-41d4-a716-446655440000&state=abc_123-XYZ";
+        assert_eq!(validate_safe_next_path(Some(valid)).as_deref(), Some(valid));
+
+        for bad in [
+            "https://evil.example",
+            "//evil.example/vincular?a=1",
+            "/vincular\\@evil.example",
+            "/conta",
+            "/vincular?x=1\r\nSet-Cookie: a=b",
+            "/vincular?x=../../etc",
+        ] {
+            assert!(
+                validate_safe_next_path(Some(bad)).is_none(),
+                "esperava bloqueio para next='{bad}'"
+            );
+        }
     }
 }

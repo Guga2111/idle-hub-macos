@@ -12,7 +12,7 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use cookie::{Cookie, SameSite};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -26,6 +26,7 @@ pub const CSRF_COOKIE_NAME: &str = "idle_hub_csrf";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024; // 16 KiB
 
 const CSP_HEADER_VALUE: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+pub const CSP_DEVICE_LINK_HEADER_VALUE: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self' http://127.0.0.1:* http://[::1]:*; frame-ancestors 'none'; base-uri 'none'";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -51,12 +52,30 @@ pub fn build_router(state: AppState) -> Router {
             get(pages::recover_page).post(pages::recover_submit),
         )
         .route("/conta", get(pages::account_page))
+        .route(
+            "/conta/dispositivos/{id}/revogar",
+            post(pages::revoke_device_submit),
+        )
+        .route(
+            "/vincular",
+            get(pages::device_link_page).post(pages::device_link_submit),
+        )
         .route("/logout", post(pages::logout_submit))
         .route("/api/v1/auth/register", post(api::register))
         .route("/api/v1/auth/login", post(api::login))
         .route("/api/v1/auth/recover", post(api::recover))
         .route("/api/v1/auth/me", get(api::me))
         .route("/api/v1/auth/logout", post(api::logout))
+        .route("/api/v1/device-links/start", post(api::start_device_link))
+        .route(
+            "/api/v1/device-links/exchange",
+            post(api::exchange_device_link),
+        )
+        .route("/api/v1/devices/me", get(api::device_me))
+        .route("/api/v1/devices/me/revoke", post(api::device_me_revoke))
+        .route("/api/v1/devices", get(api::list_devices))
+        .route("/api/v1/devices/{id}/revoke", post(api::revoke_device))
+        .route("/api/v1/devices/{id}", delete(api::revoke_device))
         .layer(middleware::from_fn(apply_security_headers))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
@@ -76,10 +95,10 @@ async fn apply_security_headers(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CSP_HEADER_VALUE),
-    );
+    let csp_name = HeaderName::from_static("content-security-policy");
+    if !headers.contains_key(&csp_name) {
+        headers.insert(csp_name, HeaderValue::from_static(CSP_HEADER_VALUE));
+    }
     if !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(
             header::CACHE_CONTROL,
@@ -136,6 +155,36 @@ pub fn extract_user_agent(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
+}
+
+pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+pub fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {

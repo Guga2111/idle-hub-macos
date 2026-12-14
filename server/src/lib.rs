@@ -23,7 +23,15 @@ pub fn build_app(pool: PgPool, config: &ServerConfig) -> Result<Router, String> 
             .map_err(|err| format!("falha ao inicializar serviço criptográfico: {err}"))?,
     );
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limits.clone()));
-    let auth = AuthService::new(pool, crypto, rate_limiter, config.session_ttl);
+    let auth = AuthService::new(
+        pool,
+        crypto,
+        rate_limiter,
+        config.session_ttl,
+        config.device_link_request_ttl,
+        config.device_link_code_ttl,
+        config.public_base_url.clone(),
+    );
 
     let state = AppState {
         auth,
