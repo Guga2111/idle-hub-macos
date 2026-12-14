@@ -1,0 +1,128 @@
+# Validação #262 — Foco, grade, execução na barra de menus e navegação por teclado
+
+**Data:** 13/12/2026  
+**Tarefa Oriens:** #262 (Projeto 5 — Idle Hub para macOS, Objetivo 32)  
+**SHA base:** `55e93f8` (`main`)  
+**Documentos de referência:**  
+- [Desenho da primeira versão](../plans/2026-12-13-idle-hub-macos-design.md)  
+- [Validação #260 — Isolamento, execução em segundo plano e orçamento do WebKit](./2026-12-13-webkit-isolamento-segundo-plano.md)  
+- [Validação #261 — Abas, agrupamento por jogo e perfis isolados persistentes](./2026-12-13-abas-perfis-isolados.md)
+
+---
+
+## 1. Resumo da entrega
+
+O aplicativo nativo em `app/` (**Rust + AppKit + WebKit + SQLite**, binário `idle-hub`, `CFBundleIdentifier = com.idlehub.macos`) foi evoluído para entregar visão em foco e visão em grade sem recarregar sessões, execução persistente na barra de menus com ciclo de janela completo e navegação por teclado padrão de macOS:
+
+- **`app/src/model.rs` e `app/src/storage.rs`:** introduzem `ViewMode` (`Focus` padrão / `Grid`), persistido na tabela existente `app_state` (`key = 'view_mode'`) do SQLite sem adicionar tabelas extras nem armazenar dados de jogos fora do WebKit.
+- **`app/src/layout.rs`:** módulo puro de domínio (fonte da verdade compartilhada entre AppKit e testes unitários) contendo:
+  - Seleção determinística das contas da grade (`select_grid_account_ids`, máximo de 4 quadros simultâneos respeitando o orçamento de recursos da #260: exibe todas as contas ativas quando há ≤ 4 sessões totais, e escopa para o grupo de jogo da conta selecionada quando há > 4 sessões ativas).
+  - Geometria responsiva dos quadros (`compute_grid_tile_rects`) para 1, 2 (lado a lado ou empilhado em janelas estreitas), 3 (2 superiores + 1 inferior largura total) e 4 (2×2), garantindo ausência de sobreposição e separação exata entre barra de título do quadro (`28 px`) e área da `WKWebView`.
+  - Política única de visibilidade (`compute_webview_visibility`): aplica `setHidden(true)` em **todas** as `WKWebView`s nos estados `Hidden` (sem janela), `Minimized` (minimizado) e com painel `Nova aba` aberto; no estado `Visible`, exibe exatamente 1 `WKWebView` em `Focus` e até 4 `WKWebView`s em `Grid`.
+  - Política de ciclo de vida de janela (`evaluate_window_lifecycle`) e catálogo canônico de atalhos macOS (`APP_SHORTCUTS`) com verificação de zero conflitos e regra AppKit de maiúsculas para atalhos com `Shift`.
+- **`app/src/hub.rs`:** gerencia `view_mode` persistido, alternância `toggle_view_mode`, resolução da grade (`grid_account_ids`), seleção rápida por slot (`select_account_by_slot` para `⌘1`–`⌘4`) e navegação cíclica (`select_adjacent_account` para `⌘[` e `⌘]`).
+- **`app/src/macos_app.rs`:**
+  - **Foco ↔ Grade sem recarregamento:** todas as `WKWebView`s permanecem permanentemente montadas no mesmo `game_container` com seus respectivos `WKWebsiteDataStore`s; alternar entre Foco e Grade apenas reposiciona quadros (`setFrame`) e visibilidade (`setHidden`), preservando exatamente as mesmas instâncias `WKWebView`, processos `WebContent` e estado em RAM JS. Na grade, cada quadro exibe barra superior compacta com nome do jogo/conta, dica `⌘1`–`⌘4`, seleção rápida e botão **Focar**; na sidebar, há seletor direto **Foco / Grade**.
+  - **Barra de menus (`NSStatusItem`) e ciclo de janela:** menu nativo dinâmico exibindo contagem de sessões ativas, modo atual e estado da janela, ações para reabrir/ocultar janela, alternar **Visão em foco** / **Visão em grade** (com checkmark nativo), abrir **Nova aba de jogo**, lista rápida de sessões ativas e **Sair do Idle Hub** (`⌘Q`).
+  - **Estados Visível / Minimizado / Sem janela / Sair:** fechar janela (`⌘W` ou botão vermelho via `windowShouldClose:`) oculta com `orderOut` + `setHidden(true)` em todas as `WKWebView`s mantendo o app na barra de menus e a asserção `NSProcessInfo` ativa; minimizar (`⌘M` ou botão amarelo via `windowWillMiniaturize:` / `windowDidMiniaturize:`) também aplica `setHidden(true)` mantendo as sessões ativas; reabrir pela barra de menus ou Dock (`applicationShouldHandleReopen:`) restaura o modo atual sem reiniciar sessões; **Sair** ou `⌘Q` encerra explicitamente todas as `WKWebView`s (`stopLoading`, `setHidden(true)`, `removeFromSuperview`), mantém os `WKWebsiteDataStore`s vivos até `NSApplicationWillTerminateNotification` para flush limpo de cookies em disco, libera a asserção `NSProcessInfo`, remove o `NSStatusItem` e finaliza com código `0`.
+  - **Navegação por teclado:** atalhos no `NSMenu` principal (`⌘T`, `⌘G`, `⌘⌥1`, `⌘⌥2`, `⌘1`–`⌘4`, `⌘[`, `⌘]`, `⌘W`, `⌘⇧W`, `⌘M`, `⌘Q`, além de `⌘Z`/`⌘⇧Z`/`⌘X`/`⌘C`/`⌘V`/`⌘A` e `Esc`/`Return` no painel `+`), anel `keyView` completo no formulário **Nova aba** e na sidebar, e restauração automática do `firstResponder` para a `WKWebView` selecionada ou campo URL.
+- **`app/scripts/validate_focus_grid_menubar.py`:** suíte ponta a ponta reproduzível executando o binário real `idle-hub` e comprovando todos os 3 critérios de aceite da #262.
+
+---
+
+## 2. Verificações de formatação, lint, testes unitários e build
+
+Executadas a partir de `app/` no worktree da tarefa (`Guga2111/feat-262-menubar-foco`):
+
+```sh
+export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+cd app
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build
+cargo build --release
+```
+
+| Verificação | Resultado | Detalhes |
+| --- | --- | --- |
+| `cargo fmt --check` | Passou (exit 0) | Formatação limpa em todos os arquivos Rust |
+| `cargo clippy --all-targets -- -D warnings` | Passou (exit 0) | 0 warnings, 0 erros |
+| `cargo test` | Passou (exit 0) | `27 passed; 0 failed` (`config`, `control`, `hub`, `layout`, `storage`, `url_policy`) |
+| `cargo build` | Passou (exit 0) | Compilação `dev` limpa com `Info.plist` (`com.idlehub.macos`) embutido |
+| `cargo build --release` | Passou (exit 0) | Binário `app/target/release/idle-hub` validado nas suítes E2E #262 e regressão #261 |
+
+### Cobertura dos novos testes automatizados (`cargo test`)
+
+- **Alternância Foco/Grade e persistência (`storage::tests`, `hub::tests`):** `ViewMode` padrão `Focus`, persistência de `Grid`/`Focus` em `app_state` ao reabrir o SQLite, preservação de todas as sessões e `data_store_uuid`s, e preservação da preferência de modo mesmo após encerrar todas as sessões.
+- **Seleção e geometria da grade (`layout::tests`):** exibição de todas as contas quando total ≤ 4 sem reordenar ao trocar foco, escopo automático por grupo quando total > 4 (ex.: 4+4), ausência de sobreposição para 1–4 quadros em janelas largas e estreitas, e respeito ao cabeçalho de `28 px`.
+- **Política de visibilidade `WKWebView` (`layout::tests`):** validação explícita de `setHidden` nos estados `Visible` (Foco e Grade), `Minimized` (Foco e Grade), `Hidden` (Foco e Grade) e painel `Nova aba` aberto.
+- **Ciclo de vida da janela e desligamento limpo (`layout::tests`):** distinção formal entre fechar janela (`⌘W`), minimizar (`⌘M`), reabrir (barra de menus/Dock) e sair (`Sair`/`⌘Q` encerrando sessões e liberando `NSProcessInfo`).
+- **Atalhos de teclado e navegação (`layout::tests`, `hub::tests`, `control::tests`):** zero conflitos de `(key, modifiers)` no menu principal, regra AppKit de maiúsculas em atalhos com `Shift` (`⌘⇧W` vs `⌘W`, `⌘⇧Z` vs `⌘Z`), seleção por slots `⌘1`–`⌘4` e navegação cíclica `⌘[`/`⌘]`.
+
+---
+
+## 3. Validação em execução real do app (suíte reproduzível #262)
+
+**Comando executado:**
+
+```sh
+python3 app/scripts/validate_focus_grid_menubar.py \
+  --bin app/target/release/idle-hub \
+  --out /tmp/validation_262_final.json
+```
+
+**Ambiente:** Apple Silicon (`arm64`), macOS 26.6, binário `app/target/release/idle-hub` com `CFBundleIdentifier = com.idlehub.macos`, `--scheduling-policy none`, `--state-dir` temporário limpo e dois jogos HTTPS reais (**Evolve Idle** em `https://pmotschmann.github.io/Evolve/` e **Trimps** em `https://trimps.github.io/`).
+
+### 3.1 Comprovação dos 3 critérios de aceite (Oriens #262)
+
+#### Critério 1 — Alternância entre foco e grade preservando perfis e sessões sem recarregar
+
+- Na abertura, o modo padrão confirmou `view_mode = "focus"`, `NSStatusItem` instalado e 4 contas de **Evolve Idle** abertas em perfis isolados (`4` processos `com.apple.WebKit.WebContent` distintos: PIDs `23629`, `23630`, `23631` e `23632`, `webview_instance_id` `1` a `4`), com apenas 1 `WKWebView` visível e 3 com `setHidden(true)`.
+- Em cada conta foram gravados cookie próprio (`idle_hub_262`), `localStorage` próprio, marcador volátil somente em RAM JS (`window.__ih262_mem_nonce`, que seria apagado por qualquer reload) e sondas contínuas em **Web Worker** e `setInterval` (2 Hz).
+- Ao acionar **`⌘G`** (via `NSEvent` real em `NSMenu.performKeyEquivalent:`):
+  - O app alternou para `view_mode = "grid"` (`main_view_mode = "grid"`), com os 4 quadros em grade 2×2 sem sobreposição, `webview_frame` contido abaixo da barra de título de `28 px` e todas as 4 `WKWebView`s com `setHidden(false)` e `document.visibilityState === "visible"`.
+  - **Zero recarregamento comprovado:** todas as 4 contas mantiveram exatamente o mesmo `webview_instance_id` (`1..4`), exatamente os mesmos `web_content_pid`s (`23629..23632`), o mesmo `window.__ih262_mem_nonce` em RAM e zero mistura entre cookies ou `localStorage`.
+- A seleção rápida na grade (`select_grid_tile` mantendo grade e movendo foco/destaque para a `WKWebView` escolhida) e o botão **Focar** (`focus_grid_tile` retornando ao modo foco com 1 visível e 3 ocultas) funcionaram sem reiniciar nenhuma sessão.
+- Com 6 sessões ativas em 2 jogos (4 de **Evolve Idle** + 2 de **Trimps**), a grade escopou automaticamente para o grupo da conta selecionada (2 quadros lado a lado para Trimps com as 4 do Evolve em `setHidden(true)`, e 4 quadros 2×2 para Evolve ao selecionar `Evolve 1`).
+- Na Run 2 (após reinício completo do binário), `view_mode = "grid"` foi restaurado diretamente do SQLite (`app_state['view_mode'] = 'grid'`) junto com os 4 perfis isolados intactos.
+
+#### Critério 2 — Fechar janela na barra de menus, reabrir mantendo sessões e encerrar via Sair / `⌘Q`
+
+- Ao fechar a janela via **`⌘W`** (e também pelo botão fechar via `NSWindow.performClose:` → `windowShouldClose:`):
+  - `window_state = "hidden"`, `window_visible = false`, `status_item_installed = true`, menu da barra de menus atualizado com `"Reabrir janela"`, `active_webviews_count = 4`, `activity_assertion_active = true` e `visible_webview_account_ids = []` (`setHidden(true)` em 4/4 `WKWebView`s).
+  - Durante **4,0 s** sem janela (barra de menus), **100% das 4 contas continuaram progredindo em segundo plano** com `document.visibilityState === "hidden"` e `window.__ih262_mem_nonce` preservado:
+
+| Conta (Evolve Idle) | `setHidden` (sem janela) | `document.visibilityState` | Avanço Web Worker (4,0 s) | Avanço `setInterval` (4,0 s) | `WKWebView` / PID preservados |
+| --- | --- | --- | ---: | ---: | --- |
+| `Evolve 1` | `true` | `hidden` | `+8` ticks | `+5` ticks | Sim (`#1` / PID `23629`) |
+| `Evolve 2` | `true` | `hidden` | `+8` ticks | `+4` ticks | Sim (`#2` / PID `23630`) |
+| `Evolve 3` | `true` | `hidden` | `+8` ticks | `+4` ticks | Sim (`#3` / PID `23631`) |
+| `Evolve 4` | `true` | `hidden` | `+8` ticks | `+4` ticks | Sim (`#4` / PID `23632`) |
+
+- Alternar o modo de visualização pelo menu da barra de menus com a janela oculta manteve `visible_webview_account_ids = []`; reabrir pela barra de menus (`Reabrir janela`) e pelo Dock (`applicationShouldHandleReopen:`) restaurou a janela exatamente no modo configurado (`Foco` ou `Grade`) mantendo `webview_instance_id`, `web_content_pid` e `window.__ih262_mem_nonce` intactos.
+- **Sair pela barra de menus** (Run 1, via `NSMenu.performActionForItemAtIndex:` no `NSStatusItem`) e **`⌘Q`** (Run 2, via `NSEvent` real em `NSMenu.performKeyEquivalent:`) encerraram explicitamente todas as **6/6 sessões ativas**, liberaram a asserção `NSProcessInfo` (`activity_assertion_active = false`), removeram o `NSStatusItem`, finalizaram o processo `idle-hub` com **exit code `0`** e deixaram **0 processos `com.apple.WebKit.WebContent` órfãos** no sistema operacional.
+
+#### Critério 3 — Navegação por teclado e estados visível, minimizado e sem janela
+
+- **Atalhos AppKit reais verificados em execução:** `⌘T` (abre painel Nova aba com `first_responder = "url_field"` e todas as WebViews em `setHidden(true)`), `Esc` (cancela Nova aba e devolve foco à `WKWebView` selecionada), `⌘1`–`⌘4` (seleção direta com `first_responder = "webview:<id>"`), `⌘[` / `⌘]` (navegação cíclica com wrap-around), `⌘G` (alternância Foco ↔ Grade), `⌘M` (minimizar), `⌘W` (ocultar na barra de menus — sem colidir com `⌘⇧W` de encerrar sessão) e `⌘Q` (sair).
+- **Anel `keyView` funcional:** verificado no painel **Nova aba** (`new_tab_key_view_chain = ["url_field", "game_name_field", "account_name_field", "cancel_button", "submit_button"]`) e percorrido em tempo real via `NSWindow.selectKeyViewFollowingView:` / `selectKeyViewPrecedingView:` (`url_field → game_name_field → account_name_field → url_field` e `Shift-Tab` reverso, respeitando a política nativa do macOS para botões quando Full Keyboard Access está desligado).
+- **Estado Minimizado (`⌘M`):** `window_state = "minimized"`, `visible_webview_account_ids = []` (`setHidden(true)` em 4/4 `WKWebView`s), `activity_assertion_active = true`, com **4/4 contas progredindo durante 3,5 s minimizado** (`+7` ticks de Web Worker e `+4` a `+5` ticks de `setInterval`, todas com `visibilityState === "hidden"`), restaurando integralmente a visão em Grade ao desminimizar.
+
+### 3.2 Regressão da suíte #261
+
+Executada também a suíte anterior de abas, limites e isolamento de perfis sobre o mesmo binário `app/target/release/idle-hub`:
+
+```sh
+python3 app/scripts/validate_tabs_profiles.py \
+  --bin app/target/release/idle-hub \
+  --out /tmp/validation_261_regression.json
+```
+
+Resultado: **Passou (exit 0)** — 100% das validações da #261 (rejeição HTTPS, 4/4 por jogo com bloqueio da 5ª sessão, independência entre jogos, SQLite limpo, 4 diretórios `WKWebsiteDataStore` em disco e restauração de cookies/`localStorage`/IndexedDB/saves após reinício) permanecem verdes sem regressão.
+
+### 3.3 Correções técnicas relevantes identificadas na validação real
+
+1. **Atalhos AppKit com `Shift` (`⌘⇧W` vs `⌘W`):** no `NSMenuItem` do AppKit, declarar `keyEquivalent = "w"` minúsculo com `Command | Shift` fazia `NSMenu.performKeyEquivalent:` casar `⌘W` na ação *Encerrar sessão atual* antes de alcançar *Fechar janela*. Ajustado para `"W"` e `"Z"` maiúsculos (regra oficial do AppKit) e protegido por teste unitário em `layout.rs`.
+2. **Flush de cookies do `WKWebsiteDataStore` ao encerrar (`Sair` / `⌘Q`):** destruir os `WKWebView`s sem manter referência aos `WKWebsiteDataStore`s antes de `NSApplicationWillTerminateNotification` podia encerrar o processo antes de o `WebKit.Networking` concluir o `fsync` de todos os arquivos `Cookies.binarycookies`. Reter os `WKWebsiteDataStore`s até `NSApplicationWillTerminateNotification` (enquanto as `WKWebView`s são imediatamente paradas e removidas) garantiu 100% de persistência de cookies nos testes #261 e #262 com 0 processos `WebContent` órfãos.
