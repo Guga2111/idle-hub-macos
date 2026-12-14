@@ -1,0 +1,174 @@
+name: Deploy Server (VPS)
+
+# Acionamento exclusivamente manual (sem deploy automático em push).
+on:
+  workflow_dispatch:
+
+# Impede dois deploys simultâneos; execuções concorrentes aguardam em vez de cancelar no meio.
+concurrency:
+  group: deploy-idle-hub-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verificar branch main, lint e testes do servidor
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.12-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+        env:
+          POSTGRES_DB: idlehub_ci
+          POSTGRES_USER: idlehub
+          POSTGRES_PASSWORD: idlehub_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U idlehub -d idlehub_ci -h 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=12
+    steps:
+      - name: Garantir execução apenas a partir da branch main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Deploy manual permitido apenas a partir da branch main (ref atual: ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar toolchain Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Restaurar cache do Cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            server/target
+          key: server-cargo-${{ runner.os }}-1.100.1-${{ hashFiles('server/Cargo.lock') }}
+          restore-keys: |
+            server-cargo-${{ runner.os }}-1.100.1-
+
+      - name: Verificar formatação (cargo fmt)
+        working-directory: server
+        run: cargo fmt --check
+
+      - name: Verificar lint (cargo clippy)
+        working-directory: server
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Executar testes unitários e de integração PostgreSQL
+        working-directory: server
+        env:
+          TEST_DATABASE_URL: postgres://idlehub:idlehub_ci_password@127.0.0.1:5432/idlehub_ci
+          CI_REQUIRE_POSTGRES: "1"
+        run: cargo test --locked
+
+      - name: Validar sintaxe do script de deploy e do Docker Compose
+        run: |
+          bash -n scripts/deploy.sh
+          docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config -q
+
+      - name: Salvar cache do Cargo
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            server/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  deploy:
+    name: Publicar na VPS (${{ github.sha }})
+    if: github.ref == 'refs/heads/main'
+    needs: [verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: ${{ vars.IDLE_HUB_PUBLIC_BASE_URL }}
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+      REMOTE_DIR: ${{ vars.IDLE_HUB_REMOTE_DIR || 'projects/idle-hub' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Construir imagem Docker marcada com o SHA da main
+        env:
+          DOCKER_PLATFORM: ${{ vars.IDLE_HUB_DOCKER_PLATFORM || '' }}
+        run: ./scripts/deploy.sh build
+
+      - name: Configurar SSH com verificação estrita de host (known_hosts)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          for name in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            [ -n "${!name}" ] || { echo "::error::Secret ${name} não configurado"; exit 1; }
+          done
+          [[ "$VPS_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( VPS_PORT <= 65535 )) \
+            || { echo "::error::VPS_PORT inválido: ${VPS_PORT}"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host vps
+            HostName ${VPS_HOST}
+            Port ${VPS_PORT}
+            User ${VPS_USER}
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+            BatchMode yes
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Publicar stack Docker Compose na VPS e validar /healthz local
+        env:
+          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          IDLE_HUB_PUBLIC_BASE_URL: ${{ vars.IDLE_HUB_PUBLIC_BASE_URL }}
+          IDLE_HUB_HOST_PORT: ${{ vars.IDLE_HUB_HOST_PORT || '3000' }}
+          IDLE_HUB_COOKIE_SECURE: ${{ vars.IDLE_HUB_COOKIE_SECURE || 'true' }}
+          IDLE_HUB_TRUST_PROXY: ${{ vars.IDLE_HUB_TRUST_PROXY || 'true' }}
+          RUST_LOG: ${{ vars.RUST_LOG || 'idle_hub_server=info,tower_http=info' }}
+          ROLLBACK_COMPATIBLE_PAIR: ${{ vars.ROLLBACK_COMPATIBLE_PAIR || '' }}
+        run: ./scripts/deploy.sh publish
+
+      - name: Validar /healthz e git_sha por HTTPS público
+        env:
+          IDLE_HUB_PUBLIC_BASE_URL: ${{ vars.IDLE_HUB_PUBLIC_BASE_URL }}
+        run: ./scripts/deploy.sh verify-https
+
+      - name: Remover credenciais SSH temporárias do runner
+        if: always()
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts ~/.ssh/config

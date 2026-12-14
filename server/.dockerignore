@@ -1,0 +1,16 @@
+# Artefatos locais de compilação e testes
+target/
+tests/
+scripts/
+
+# Segredos e variáveis locais
+.env
+.env.*
+!.env.example
+
+# Temporários e sistema
+.DS_Store
+*.sock
+*.tmp
+__pycache__/
+*.pyc

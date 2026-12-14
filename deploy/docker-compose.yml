@@ -1,0 +1,105 @@
+name: idle-hub
+
+services:
+  idle-hub-postgres:
+    # Imagem oficial fixada por digest (tag legível + índice multi-arquitetura).
+    image: postgres:17.12-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    container_name: idle-hub-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Configure POSTGRES_DB no arquivo .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Configure POSTGRES_USER no arquivo .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD no arquivo .env}
+    volumes:
+      - idle_hub_postgres_data:/var/lib/postgresql/data
+    networks:
+      - idle-hub-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  idle-hub-server:
+    image: idle-hub-server:${IDLE_HUB_IMAGE_TAG:-latest}
+    container_name: idle-hub-server
+    restart: unless-stopped
+    depends_on:
+      idle-hub-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?Configure POSTGRES_USER no arquivo .env}:${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD no arquivo .env}@idle-hub-postgres:5432/${POSTGRES_DB:?Configure POSTGRES_DB no arquivo .env}
+      IDLE_HUB_BIND_ADDR: 0.0.0.0:3000
+      IDLE_HUB_PUBLIC_BASE_URL: ${IDLE_HUB_PUBLIC_BASE_URL:?Configure IDLE_HUB_PUBLIC_BASE_URL no arquivo .env}
+      IDLE_HUB_COOKIE_SECURE: ${IDLE_HUB_COOKIE_SECURE:-true}
+      IDLE_HUB_TRUST_PROXY: ${IDLE_HUB_TRUST_PROXY:-true}
+      IDLE_HUB_SESSION_TTL_SECS: ${IDLE_HUB_SESSION_TTL_SECS:-604800}
+      IDLE_HUB_DEVICE_LINK_TTL_SECS: ${IDLE_HUB_DEVICE_LINK_TTL_SECS:-300}
+      IDLE_HUB_DEVICE_LINK_CODE_TTL_SECS: ${IDLE_HUB_DEVICE_LINK_CODE_TTL_SECS:-120}
+      IDLE_HUB_RATE_LIMIT_WINDOW_SECS: ${IDLE_HUB_RATE_LIMIT_WINDOW_SECS:-900}
+      IDLE_HUB_LOGIN_MAX_PER_EMAIL: ${IDLE_HUB_LOGIN_MAX_PER_EMAIL:-5}
+      IDLE_HUB_LOGIN_MAX_PER_IP: ${IDLE_HUB_LOGIN_MAX_PER_IP:-15}
+      IDLE_HUB_RECOVERY_MAX_PER_EMAIL: ${IDLE_HUB_RECOVERY_MAX_PER_EMAIL:-5}
+      IDLE_HUB_RECOVERY_MAX_PER_IP: ${IDLE_HUB_RECOVERY_MAX_PER_IP:-10}
+      IDLE_HUB_REGISTER_MAX_PER_IP: ${IDLE_HUB_REGISTER_MAX_PER_IP:-10}
+      IDLE_HUB_DEVICE_LINK_START_MAX_PER_IP: ${IDLE_HUB_DEVICE_LINK_START_MAX_PER_IP:-20}
+      IDLE_HUB_DEVICE_LINK_EXCHANGE_MAX_PER_IP: ${IDLE_HUB_DEVICE_LINK_EXCHANGE_MAX_PER_IP:-30}
+      IDLE_HUB_DEVICE_LINK_EXCHANGE_MAX_PER_REQUEST: ${IDLE_HUB_DEVICE_LINK_EXCHANGE_MAX_PER_REQUEST:-10}
+      IDLE_HUB_MAX_DB_CONNECTIONS: ${IDLE_HUB_MAX_DB_CONNECTIONS:-20}
+      RUST_LOG: ${RUST_LOG:-idle_hub_server=info,tower_http=info}
+    ports:
+      # Exposto exclusivamente na interface loopback da VPS para o proxy HTTPS reverso.
+      - "127.0.0.1:${IDLE_HUB_HOST_PORT:-3000}:3000"
+    networks:
+      - idle-hub-internal
+      - idle-hub-edge
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/idle-hub-server", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 6
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # Rede estritamente privada para o PostgreSQL (sem acesso externo nem porta publicada).
+  idle-hub-internal:
+    name: idle_hub_internal
+    driver: bridge
+    internal: true
+  # Rede de borda usada apenas pelo servidor Axum para publicar a porta loopback local.
+  idle-hub-edge:
+    name: idle_hub_edge
+    driver: bridge
+
+volumes:
+  # Volume nomeado dedicado ao Idle Hub, preservando dados de outros projetos na VPS.
+  idle_hub_postgres_data:
+    name: idle_hub_postgres_data

@@ -1,0 +1,28 @@
+# Controle de versão, automações e documentação
+.git
+.gitignore
+.github
+docs/
+deploy/
+scripts/
+
+# App nativo macOS (não faz parte do container do servidor)
+app/
+
+# Artefatos de compilação Rust
+target/
+server/target/
+
+# Segredos e variáveis locais
+.env
+.env.*
+**/.env
+**/.env.*
+!server/.env.example
+
+# Temporários e sistema
+.DS_Store
+*.sock
+*.tmp
+__pycache__/
+*.pyc

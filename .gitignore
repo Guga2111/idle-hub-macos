@@ -5,7 +5,14 @@ target/
 
 # Local environment secrets
 .env
+.env.*
+!.env.example
 server/.env
+server/.env.*
+!server/.env.example
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
 
 # macOS & temporary test files
 .DS_Store
