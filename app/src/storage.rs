@@ -7,13 +7,14 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::model::{
-    sanitize_optional_label, AccountProfile, GameGroup, HubError, ViewMode,
-    MAX_CONCURRENT_SESSIONS_PER_GAME,
+    sanitize_optional_label, AccountProfile, GameGroup, HubError, NewSessionEvent, SessionEvent,
+    SessionEventKind, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::url_policy::ValidatedGameUrl;
 
 const SELECTED_ACCOUNT_KEY: &str = "selected_account_id";
 const VIEW_MODE_KEY: &str = "view_mode";
+const MAX_STORED_SESSION_EVENTS: i64 = 1_000;
 
 pub struct HubStorage {
     conn: Connection,
@@ -76,6 +77,26 @@ impl HubStorage {
                     key TEXT PRIMARY KEY NOT NULL,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS session_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id TEXT NOT NULL REFERENCES account_profiles(id) ON DELETE CASCADE,
+                    game_name TEXT NOT NULL,
+                    account_name TEXT NOT NULL,
+                    data_store_uuid TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    attempt_number INTEGER,
+                    max_attempts INTEGER,
+                    backoff_ms INTEGER,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_session_events_created_at
+                    ON session_events(created_at DESC, id DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_session_events_account_id
+                    ON session_events(account_id, created_at DESC, id DESC);
                 ",
             )
             .map_err(|err| HubError::Storage(format!("falha ao inicializar esquema: {err}")))?;
@@ -84,9 +105,9 @@ impl HubStorage {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .map_err(|err| HubError::Storage(format!("falha ao consultar versão: {err}")))?;
-        if user_version == 0 {
+        if user_version < 2 {
             self.conn
-                .execute_batch("PRAGMA user_version = 1;")
+                .execute_batch("PRAGMA user_version = 2;")
                 .map_err(|err| HubError::Storage(format!("falha ao gravar user_version: {err}")))?;
         }
 
@@ -414,6 +435,126 @@ impl HubStorage {
         Ok(())
     }
 
+    pub fn record_session_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, HubError> {
+        let created_at = if event.created_at > 0 {
+            event.created_at
+        } else {
+            unix_now()
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO session_events (
+                    account_id, game_name, account_name, data_store_uuid,
+                    event_kind, detail, attempt_number, max_attempts, backoff_ms, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    event.account_id.to_string(),
+                    &event.game_name,
+                    &event.account_name,
+                    event.data_store_uuid.to_string(),
+                    event.event_kind.as_str(),
+                    &event.detail,
+                    event.attempt_number.map(i64::from),
+                    event.max_attempts.map(i64::from),
+                    event.backoff_ms.map(|v| v as i64),
+                    created_at,
+                ],
+            )
+            .map_err(map_db_err)?;
+
+        let id = self.conn.last_insert_rowid();
+
+        // Mantém o histórico local enxuto preservando os eventos mais recentes.
+        self.conn
+            .execute(
+                "DELETE FROM session_events
+                 WHERE id NOT IN (
+                     SELECT id FROM session_events ORDER BY id DESC LIMIT ?1
+                 )",
+                [MAX_STORED_SESSION_EVENTS],
+            )
+            .map_err(map_db_err)?;
+
+        Ok(SessionEvent {
+            id,
+            account_id: event.account_id,
+            game_name: event.game_name.clone(),
+            account_name: event.account_name.clone(),
+            data_store_uuid: event.data_store_uuid,
+            event_kind: event.event_kind,
+            detail: event.detail.clone(),
+            attempt_number: event.attempt_number,
+            max_attempts: event.max_attempts,
+            backoff_ms: event.backoff_ms,
+            created_at,
+        })
+    }
+
+    pub fn list_session_events(
+        &self,
+        account_id: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<SessionEvent>, HubError> {
+        let clamped_limit = limit.clamp(1, MAX_STORED_SESSION_EVENTS as usize) as i64;
+        let mut out = Vec::new();
+        if let Some(acc_id) = account_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, account_id, game_name, account_name, data_store_uuid,
+                            event_kind, detail, attempt_number, max_attempts, backoff_ms, created_at
+                     FROM session_events
+                     WHERE account_id = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![acc_id.to_string(), clamped_limit], read_event_tuple)
+                .map_err(map_db_err)?;
+            for row in rows {
+                out.push(tuple_to_event(row.map_err(map_db_err)?)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, account_id, game_name, account_name, data_store_uuid,
+                            event_kind, detail, attempt_number, max_attempts, backoff_ms, created_at
+                     FROM session_events
+                     ORDER BY id DESC
+                     LIMIT ?1",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([clamped_limit], read_event_tuple)
+                .map_err(map_db_err)?;
+            for row in rows {
+                out.push(tuple_to_event(row.map_err(map_db_err)?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn count_session_events(&self, account_id: Option<Uuid>) -> Result<usize, HubError> {
+        let count: i64 = match account_id {
+            Some(acc_id) => self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_events WHERE account_id = ?1",
+                    [acc_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(map_db_err)?,
+            None => self
+                .conn
+                .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
+                .map_err(map_db_err)?,
+        };
+        Ok(count.max(0) as usize)
+    }
+
     pub fn table_names(&self) -> Result<Vec<String>, HubError> {
         let mut stmt = self
             .conn
@@ -433,6 +574,64 @@ impl HubStorage {
 }
 
 type AccountTuple = (String, String, String, String, String, i64, i64, i64, i64);
+type EventTuple = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    i64,
+);
+
+fn read_event_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn tuple_to_event(tuple: EventTuple) -> Result<SessionEvent, HubError> {
+    let (
+        id,
+        account_id,
+        game_name,
+        account_name,
+        data_store_uuid,
+        event_kind,
+        detail,
+        attempt_number,
+        max_attempts,
+        backoff_ms,
+        created_at,
+    ) = tuple;
+    Ok(SessionEvent {
+        id,
+        account_id: parse_uuid(&account_id)?,
+        game_name,
+        account_name,
+        data_store_uuid: parse_uuid(&data_store_uuid)?,
+        event_kind: SessionEventKind::parse(&event_kind).map_err(HubError::Storage)?,
+        detail,
+        attempt_number: attempt_number.and_then(|v| u32::try_from(v).ok()),
+        max_attempts: max_attempts.and_then(|v| u32::try_from(v).ok()),
+        backoff_ms: backoff_ms.and_then(|v| u64::try_from(v).ok()),
+        created_at,
+    })
+}
 
 fn read_account_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountTuple> {
     Ok((
@@ -640,7 +839,15 @@ mod tests {
     fn initializes_only_hub_metadata_tables_in_sqlite() {
         let storage = HubStorage::open_in_memory().unwrap();
         let tables = storage.table_names().unwrap();
-        assert_eq!(tables, vec!["account_profiles", "app_state", "game_groups"]);
+        assert_eq!(
+            tables,
+            vec![
+                "account_profiles",
+                "app_state",
+                "game_groups",
+                "session_events"
+            ]
+        );
     }
 
     #[test]
@@ -707,13 +914,122 @@ mod tests {
             assert_eq!(reopened.get_view_mode().unwrap(), ViewMode::Grid);
             assert_eq!(
                 reopened.table_names().unwrap(),
-                vec!["account_profiles", "app_state", "game_groups"]
+                vec![
+                    "account_profiles",
+                    "app_state",
+                    "game_groups",
+                    "session_events"
+                ]
             );
             reopened.set_view_mode(ViewMode::Focus).unwrap();
         }
 
         let reopened_again = HubStorage::open(&db_path).unwrap();
         assert_eq!(reopened_again.get_view_mode().unwrap(), ViewMode::Focus);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_and_filters_session_events_across_reopen_and_cascades_on_delete() {
+        let dir =
+            std::env::temp_dir().join(format!("idle-hub-db-events-{}", Uuid::new_v4().simple()));
+        let db_path = dir.join("idle-hub.sqlite3");
+
+        let (acc1, acc2) = {
+            let mut storage = HubStorage::open(&db_path).unwrap();
+            let url = validate_game_url("https://pmotschmann.github.io/Evolve/").unwrap();
+            let (group, acc1) = storage
+                .create_account_session(&url, Some("Evolve Idle"), Some("Conta 1"))
+                .unwrap();
+            let (_, acc2) = storage
+                .create_account_session(&url, Some("Evolve Idle"), Some("Conta 2"))
+                .unwrap();
+
+            storage
+                .record_session_event(&NewSessionEvent {
+                    account_id: acc1.id,
+                    game_name: group.name.clone(),
+                    account_name: acc1.account_name.clone(),
+                    data_store_uuid: acc1.data_store_uuid,
+                    event_kind: SessionEventKind::Disconnected,
+                    detail: "Falha controlada".into(),
+                    attempt_number: None,
+                    max_attempts: Some(3),
+                    backoff_ms: None,
+                    created_at: 1_700_000_001,
+                })
+                .unwrap();
+
+            storage
+                .record_session_event(&NewSessionEvent {
+                    account_id: acc1.id,
+                    game_name: group.name.clone(),
+                    account_name: acc1.account_name.clone(),
+                    data_store_uuid: acc1.data_store_uuid,
+                    event_kind: SessionEventKind::ReconnectAttempt,
+                    detail: "Tentativa 1/3".into(),
+                    attempt_number: Some(1),
+                    max_attempts: Some(3),
+                    backoff_ms: Some(2_000),
+                    created_at: 1_700_000_003,
+                })
+                .unwrap();
+
+            storage
+                .record_session_event(&NewSessionEvent {
+                    account_id: acc1.id,
+                    game_name: group.name.clone(),
+                    account_name: acc1.account_name.clone(),
+                    data_store_uuid: acc1.data_store_uuid,
+                    event_kind: SessionEventKind::Recovered,
+                    detail: "Recuperada na tentativa 1/3".into(),
+                    attempt_number: Some(1),
+                    max_attempts: Some(3),
+                    backoff_ms: None,
+                    created_at: 1_700_000_004,
+                })
+                .unwrap();
+
+            storage
+                .record_session_event(&NewSessionEvent {
+                    account_id: acc2.id,
+                    game_name: group.name.clone(),
+                    account_name: acc2.account_name.clone(),
+                    data_store_uuid: acc2.data_store_uuid,
+                    event_kind: SessionEventKind::LoginRequired,
+                    detail: "HTTP 401 — login necessário".into(),
+                    attempt_number: None,
+                    max_attempts: None,
+                    backoff_ms: None,
+                    created_at: 1_700_000_010,
+                })
+                .unwrap();
+
+            (acc1, acc2)
+        };
+
+        let mut reopened = HubStorage::open(&db_path).unwrap();
+        let all_events = reopened.list_session_events(None, 50).unwrap();
+        assert_eq!(all_events.len(), 4);
+        // Mais recente primeiro
+        assert_eq!(all_events[0].event_kind, SessionEventKind::LoginRequired);
+        assert_eq!(all_events[0].account_id, acc2.id);
+        assert_eq!(all_events[1].event_kind, SessionEventKind::Recovered);
+        assert_eq!(all_events[2].event_kind, SessionEventKind::ReconnectAttempt);
+        assert_eq!(all_events[2].backoff_ms, Some(2_000));
+        assert_eq!(all_events[3].event_kind, SessionEventKind::Disconnected);
+
+        let acc1_events = reopened.list_session_events(Some(acc1.id), 50).unwrap();
+        assert_eq!(acc1_events.len(), 3);
+        assert!(acc1_events
+            .iter()
+            .all(|ev| ev.account_id == acc1.id && ev.data_store_uuid == acc1.data_store_uuid));
+
+        // Remover perfil apaga eventos vinculados em cascata
+        reopened.delete_account(acc1.id).unwrap();
+        assert_eq!(reopened.count_session_events(Some(acc1.id)).unwrap(), 0);
+        assert_eq!(reopened.count_session_events(None).unwrap(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

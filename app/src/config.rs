@@ -2,6 +2,9 @@ use std::env;
 use std::path::PathBuf;
 
 pub const DEFAULT_DB_FILENAME: &str = "idle-hub.sqlite3";
+pub const DEFAULT_RECONNECT_BACKOFF_MS: &[u64] = &[2_000, 5_000, 15_000];
+const MAX_BACKOFF_STEPS: usize = 10;
+const MAX_BACKOFF_STEP_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulingPolicy {
@@ -68,6 +71,8 @@ pub struct AppConfig {
     pub initial_window_state: WindowState,
     pub control_socket: Option<PathBuf>,
     pub auto_exit_secs: Option<u64>,
+    pub reconnect_backoff_ms: Vec<u64>,
+    pub trust_loopback_tls_for_testing: bool,
     pub show_help: bool,
 }
 
@@ -83,6 +88,8 @@ impl Default for AppConfig {
             initial_window_state: WindowState::Visible,
             control_socket: None,
             auto_exit_secs: None,
+            reconnect_backoff_ms: DEFAULT_RECONNECT_BACKOFF_MS.to_vec(),
+            trust_loopback_tls_for_testing: false,
             show_help: false,
         }
     }
@@ -137,6 +144,13 @@ impl AppConfig {
                         .map_err(|_| format!("valor inválido para --auto-exit-secs: '{raw}'"))?;
                     config.auto_exit_secs = Some(secs);
                 }
+                "--reconnect-backoff-ms" => {
+                    let raw = next_value(&mut iter, "--reconnect-backoff-ms")?;
+                    config.reconnect_backoff_ms = parse_backoff_ms(&raw)?;
+                }
+                "--trust-loopback-tls-for-testing" => {
+                    config.trust_loopback_tls_for_testing = true;
+                }
                 other => {
                     return Err(format!(
                         "argumento desconhecido '{other}' (use --help para ver as opções)"
@@ -152,15 +166,44 @@ impl AppConfig {
         "Uso: idle-hub [OPÇÕES]
 
 Opções:
-  --state-dir <dir>               Diretório de dados locais (padrão: ~/Library/Application Support/IdleHub)
-  --db-path <arquivo>             Caminho explícito do banco SQLite local
-  --scheduling-policy <política>  WKInactiveSchedulingPolicy: none | throttle | suspend (padrão: none)
-  --allow-app-nap                 Não cria asserção NSProcessInfo contra App Nap
-  --window-state <estado>         Estado inicial: visible | minimized | hidden (padrão: visible)
-  --control-socket <caminho>      Socket Unix local para automação e validação
-  --auto-exit-secs <seg>          Encerra o processo após N segundos
-  -h, --help                      Mostra esta ajuda"
+  --state-dir <dir>                  Diretório de dados locais (padrão: ~/Library/Application Support/IdleHub)
+  --db-path <arquivo>                Caminho explícito do banco SQLite local
+  --scheduling-policy <política>     WKInactiveSchedulingPolicy: none | throttle | suspend (padrão: none)
+  --allow-app-nap                    Não cria asserção NSProcessInfo contra App Nap
+  --window-state <estado>            Estado inicial: visible | minimized | hidden (padrão: visible)
+  --control-socket <caminho>         Socket Unix local para automação e validação
+  --auto-exit-secs <seg>             Encerra o processo após N segundos
+  --reconnect-backoff-ms <csv>       Atrasos de reconexão em ms separados por vírgula (padrão: 2000,5000,15000)
+  --trust-loopback-tls-for-testing   Aceita certificado TLS local apenas em 127.0.0.1/localhost para testes E2E
+  -h, --help                         Mostra esta ajuda"
     }
+}
+
+pub fn parse_backoff_ms(raw: &str) -> Result<Vec<u64>, String> {
+    let mut values = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "valor inválido para --reconnect-backoff-ms: '{raw}' (use inteiros positivos separados por vírgula)"
+            ));
+        }
+        let ms: u64 = trimmed.parse().map_err(|_| {
+            format!("valor inválido '{trimmed}' em --reconnect-backoff-ms (esperado inteiro em ms)")
+        })?;
+        if ms == 0 || ms > MAX_BACKOFF_STEP_MS {
+            return Err(format!(
+                "atraso fora do intervalo permitido (1..={MAX_BACKOFF_STEP_MS} ms): {ms}"
+            ));
+        }
+        values.push(ms);
+    }
+    if values.is_empty() || values.len() > MAX_BACKOFF_STEPS {
+        return Err(format!(
+            "--reconnect-backoff-ms exige entre 1 e {MAX_BACKOFF_STEPS} tentativas"
+        ));
+    }
+    Ok(values)
 }
 
 fn next_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
@@ -194,6 +237,34 @@ mod tests {
         assert_eq!(cfg.initial_window_state, WindowState::Visible);
         assert_eq!(cfg.db_path, cfg.state_dir.join(DEFAULT_DB_FILENAME));
         assert!(cfg.control_socket.is_none());
+        assert_eq!(cfg.reconnect_backoff_ms, vec![2_000, 5_000, 15_000]);
+        assert!(!cfg.trust_loopback_tls_for_testing);
+    }
+
+    #[test]
+    fn parses_custom_reconnect_backoff_and_test_tls_flag() {
+        let cfg = AppConfig::from_args([
+            "idle-hub".into(),
+            "--reconnect-backoff-ms".into(),
+            "250, 600, 1200".into(),
+            "--trust-loopback-tls-for-testing".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg.reconnect_backoff_ms, vec![250, 600, 1200]);
+        assert!(cfg.trust_loopback_tls_for_testing);
+
+        assert!(AppConfig::from_args([
+            "idle-hub".into(),
+            "--reconnect-backoff-ms".into(),
+            "0,500".into(),
+        ])
+        .is_err());
+        assert!(AppConfig::from_args([
+            "idle-hub".into(),
+            "--reconnect-backoff-ms".into(),
+            "abc".into(),
+        ])
+        .is_err());
     }
 
     #[test]

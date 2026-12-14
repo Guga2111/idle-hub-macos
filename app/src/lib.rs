@@ -5,5 +5,7 @@ pub mod layout;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
 pub mod model;
+pub mod notifications;
+pub mod recovery;
 pub mod storage;
 pub mod url_policy;

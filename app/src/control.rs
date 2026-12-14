@@ -21,6 +21,19 @@ pub enum ControlCommand {
         group_id: Option<String>,
     },
     CancelNewTab,
+    OpenHistoryPanel,
+    CloseHistoryPanel,
+    RetrySession {
+        account_id: String,
+    },
+    TriggerWake,
+    TerminateWebContent {
+        account_id: String,
+    },
+    GetHistory {
+        account_id: Option<String>,
+        limit: Option<usize>,
+    },
     SubmitNewTab {
         url: String,
         game_name: Option<String>,
@@ -304,6 +317,34 @@ mod tests {
         assert!(matches!(
             advance_kv,
             ControlCommand::AdvanceKeyView { backward: true }
+        ));
+
+        let open_hist: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"open_history_panel"}"#).unwrap();
+        assert!(matches!(open_hist, ControlCommand::OpenHistoryPanel));
+
+        let close_hist: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"close_history_panel"}"#).unwrap();
+        assert!(matches!(close_hist, ControlCommand::CloseHistoryPanel));
+
+        let wake: ControlCommand = serde_json::from_str(r#"{"cmd":"trigger_wake"}"#).unwrap();
+        assert!(matches!(wake, ControlCommand::TriggerWake));
+
+        let retry: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"retry_session","account_id":"abc"}"#).unwrap();
+        assert!(matches!(
+            retry,
+            ControlCommand::RetrySession { ref account_id } if account_id == "abc"
+        ));
+
+        let hist_query: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"get_history","limit":25}"#).unwrap();
+        assert!(matches!(
+            hist_query,
+            ControlCommand::GetHistory {
+                account_id: None,
+                limit: Some(25)
+            }
         ));
     }
 }

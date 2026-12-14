@@ -17,7 +17,9 @@ objc2 = "0.6"
 objc2-core-foundation = "0.3"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSBundle",
     "NSData",
+    "NSDate",
     "NSDictionary",
     "NSError",
     "NSGeometry",
@@ -26,9 +28,17 @@ objc2-foundation = { version = "0.3", features = [
     "NSProcessInfo",
     "NSRunLoop",
     "NSString",
+    "NSTimer",
     "NSURL",
+    "NSURLAuthenticationChallenge",
+    "NSURLCredential",
+    "NSURLProtectionSpace",
     "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
     "NSUUID",
+    "NSUserNotification",
+    "block2",
     "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", features = [
@@ -57,6 +67,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSTextField",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
     "objc2-core-foundation",
     "objc2-quartz-core",
 ] }
@@ -65,8 +76,11 @@ objc2-quartz-core = { version = "0.3", features = [
     "objc2-core-foundation",
 ] }
 objc2-web-kit = { version = "0.3", features = [
+    "WKContentWorld",
+    "WKFrameInfo",
     "WKNavigation",
     "WKNavigationDelegate",
+    "WKNavigationResponse",
     "WKPreferences",
     "WKWebView",
     "WKWebViewConfiguration",

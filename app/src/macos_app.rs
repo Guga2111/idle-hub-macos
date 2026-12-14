@@ -1,9 +1,10 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -15,15 +16,19 @@ use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
     NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem,
     NSScrollView, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
-    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSActivityOptions, NSError, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSURLRequest, NSURL,
-    NSUUID,
+    ns_string, MainThreadMarker, NSActivityOptions, NSError, NSHTTPURLResponse, NSInteger,
+    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSTimer, NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest,
+    NSURLSessionAuthChallengeDisposition, NSURL, NSUUID,
 };
 use objc2_web_kit::{
-    WKInactiveSchedulingPolicy, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKContentWorld, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationDelegate,
+    WKNavigationResponse, WKNavigationResponsePolicy, WKWebView, WKWebViewConfiguration,
+    WKWebsiteDataStore,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -35,16 +40,25 @@ use crate::layout::{
     compute_grid_tile_rects, compute_webview_visibility, select_grid_account_ids, RectF,
     MAX_GRID_TILES,
 };
-use crate::model::{AccountProfile, GameGroupView, ViewMode};
+use crate::model::{
+    AccountProfile, AttentionKind, GameGroupView, SessionEventKind, SessionHealthState, ViewMode,
+};
+use crate::notifications::{MacOsNotificationCenter, NotificationSink};
+use crate::recovery::{
+    classify_wk_navigation_error, detect_login_required, format_backoff_duration,
+    is_recoverable_http_status, FailureKind, LoginRequiredReason, NavigationErrorClass,
+    PageAuthSnapshot, RecoveryAction, RecoveryConfig, RecoveryManager, WakeProbeResult,
+};
 
 const SIDEBAR_WIDTH: f64 = 276.0;
-const SIDEBAR_HEADER_HEIGHT: f64 = 96.0;
+const SIDEBAR_HEADER_HEIGHT: f64 = 128.0;
 const NEW_TAB_CARD_WIDTH: f64 = 540.0;
 const NEW_TAB_CARD_HEIGHT: f64 = 420.0;
 const GRID_PADDING: f64 = 8.0;
 const GRID_GAP: f64 = 8.0;
 const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
 const GRID_TILE_BORDER_INSET: f64 = 1.0;
+const SIGKILL_NUM: i32 = 9;
 
 #[link(name = "System", kind = "dylib")]
 extern "C" {
@@ -54,6 +68,7 @@ extern "C" {
         context: *mut c_void,
         work: extern "C" fn(*mut c_void),
     );
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 thread_local! {
@@ -107,6 +122,22 @@ struct ActiveWebView {
     webview: Retained<WKWebView>,
 }
 
+struct ScheduledRetryTimer {
+    _token: u64,
+    timer: Retained<NSTimer>,
+}
+
+struct HistoryControls {
+    overlay: Retained<NSView>,
+    header_bar: Retained<NSView>,
+    summary_label: Retained<NSTextField>,
+    reevaluate_button: Retained<NSButton>,
+    close_button: Retained<NSButton>,
+    notification_banner: Retained<NSBox>,
+    notification_label: Retained<NSTextField>,
+    scroll_view: Retained<NSScrollView>,
+}
+
 struct GridTileControls {
     container: Retained<NSBox>,
     header_bar: Retained<NSView>,
@@ -132,12 +163,14 @@ struct SidebarControls {
     add_button: Retained<NSButton>,
     focus_mode_button: Retained<NSButton>,
     grid_mode_button: Retained<NSButton>,
+    history_button: Retained<NSButton>,
     scroll_view: Retained<NSScrollView>,
 }
 
 struct MenuControls {
     focus_view_item: Retained<NSMenuItem>,
     grid_view_item: Retained<NSMenuItem>,
+    history_item: Retained<NSMenuItem>,
     account_slot_items: Vec<Retained<NSMenuItem>>,
 }
 
@@ -150,6 +183,9 @@ struct RuntimeContext {
 
 struct AppDelegateIvars {
     context: RefCell<Option<RuntimeContext>>,
+    recovery: RefCell<RecoveryManager>,
+    notifier: RefCell<Option<MacOsNotificationCenter>>,
+    retry_timers: RefCell<HashMap<Uuid, ScheduledRetryTimer>>,
     window: OnceCell<Retained<NSWindow>>,
     sidebar_controls: OnceCell<SidebarControls>,
     main_area: OnceCell<Retained<NSView>>,
@@ -157,6 +193,7 @@ struct AppDelegateIvars {
     grid_backdrop: OnceCell<Retained<NSBox>>,
     grid_tiles: OnceCell<Vec<GridTileControls>>,
     new_tab_controls: OnceCell<NewTabControls>,
+    history_controls: OnceCell<HistoryControls>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
     status_menu_actions: RefCell<Vec<(String, isize)>>,
@@ -166,13 +203,16 @@ struct AppDelegateIvars {
     next_webview_instance_id: Cell<u64>,
     sidebar_account_ids: RefCell<Vec<Uuid>>,
     sidebar_group_ids: RefCell<Vec<Uuid>>,
+    history_action_account_ids: RefCell<Vec<Uuid>>,
     grid_slot_account_ids: RefCell<Vec<Uuid>>,
     showing_new_tab: Cell<bool>,
+    showing_history: Cell<bool>,
     view_mode: Cell<ViewMode>,
     window_state: Cell<WindowState>,
     new_tab_error: RefCell<Option<String>>,
     sidebar_notice: RefCell<Option<String>>,
     activity_token: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    workspace_wake_observer_installed: Cell<bool>,
     defer_quit_terminate: Cell<bool>,
     is_terminating: Cell<bool>,
     last_shutdown_closed_webviews: Cell<usize>,
@@ -249,6 +289,161 @@ define_class!(
         fn window_did_resize(&self, _notification: &NSNotification) {
             self.relayout_views();
             self.rebuild_sidebar();
+            if self.ivars().showing_history.get() {
+                self.rebuild_history_panel();
+            }
+        }
+    }
+
+    unsafe impl WKNavigationDelegate for AppDelegate {
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn web_view_did_start_provisional_navigation(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+        ) {
+            if let Some(account_id) = self.account_id_for_webview(web_view) {
+                self.ivars()
+                    .recovery
+                    .borrow_mut()
+                    .set_last_http_status(account_id, None);
+            }
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn web_view_decide_policy_for_navigation_response(
+            &self,
+            web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let is_main = unsafe { navigation_response.isForMainFrame() };
+            if is_main {
+                if let Some(account_id) = self.account_id_for_webview(web_view) {
+                    let response = unsafe { navigation_response.response() };
+                    let is_http: bool =
+                        unsafe { msg_send![&*response, isKindOfClass: NSHTTPURLResponse::class()] };
+                    if is_http {
+                        let status_code: NSInteger = unsafe { msg_send![&*response, statusCode] };
+                        if let Ok(code_u16) = u16::try_from(status_code) {
+                            self.ivars()
+                                .recovery
+                                .borrow_mut()
+                                .set_last_http_status(account_id, Some(code_u16));
+                        }
+                    }
+                }
+            }
+            decision_handler.call((WKNavigationResponsePolicy::Allow,));
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn web_view_did_finish_navigation(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+        ) {
+            if self.ivars().is_terminating.get() {
+                return;
+            }
+            if let Some(account_id) = self.account_id_for_webview(web_view) {
+                self.handle_webview_did_finish(account_id, web_view);
+            }
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn web_view_did_fail_provisional_navigation(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            if self.ivars().is_terminating.get() {
+                return;
+            }
+            if let Some(account_id) = self.account_id_for_webview(web_view) {
+                self.handle_webview_navigation_error(
+                    account_id,
+                    FailureKind::ProvisionalNavigation,
+                    error,
+                );
+            }
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn web_view_did_fail_navigation(
+            &self,
+            web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            if self.ivars().is_terminating.get() {
+                return;
+            }
+            if let Some(account_id) = self.account_id_for_webview(web_view) {
+                self.handle_webview_navigation_error(account_id, FailureKind::Navigation, error);
+            }
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn web_view_web_content_process_did_terminate(&self, web_view: &WKWebView) {
+            if self.ivars().is_terminating.get() {
+                return;
+            }
+            if let Some(account_id) = self.account_id_for_webview(web_view) {
+                let actions = self.ivars().recovery.borrow_mut().on_recoverable_failure(
+                    account_id,
+                    FailureKind::WebContentProcessTerminated,
+                    "com.apple.WebKit.WebContent encerrado",
+                    unix_now(),
+                );
+                self.execute_recovery_actions(actions);
+            }
+        }
+
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn web_view_did_receive_authentication_challenge(
+            &self,
+            _web_view: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            completion_handler: &block2::DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            let allow_loopback_tls = self
+                .ivars()
+                .context
+                .borrow()
+                .as_ref()
+                .is_some_and(|ctx| ctx.config.trust_loopback_tls_for_testing);
+
+            if allow_loopback_tls {
+                let space = challenge.protectionSpace();
+                let host = space.host().to_string();
+                let method = space.authenticationMethod().to_string();
+                let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+                if is_loopback && method == "NSURLAuthenticationMethodServerTrust" {
+                    let trust: *mut c_void = unsafe { msg_send![&*space, serverTrust] };
+                    if !trust.is_null() {
+                        let cred: Option<Retained<NSURLCredential>> = unsafe {
+                            msg_send![NSURLCredential::class(), credentialForTrust: trust]
+                        };
+                        if let Some(cred) = cred {
+                            let raw_cred = Retained::as_ptr(&cred) as *mut NSURLCredential;
+                            completion_handler.call((
+                                NSURLSessionAuthChallengeDisposition::UseCredential,
+                                raw_cred,
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            completion_handler.call((
+                NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                std::ptr::null_mut(),
+            ));
         }
     }
 
@@ -415,7 +610,7 @@ define_class!(
 
         #[unsafe(method(closeSelectedSession:))]
         fn action_close_selected_session(&self, _sender: Option<&AnyObject>) {
-            if !self.ivars().showing_new_tab.get() {
+            if !self.ivars().showing_new_tab.get() && !self.ivars().showing_history.get() {
                 if let Some(account_id) = self.current_selected_account_id() {
                     let _ = self.close_account_session(account_id);
                 }
@@ -446,6 +641,73 @@ define_class!(
             self.rebuild_sidebar();
         }
 
+        #[unsafe(method(toggleHistoryPanel:))]
+        fn action_toggle_history_panel(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
+            self.toggle_history_panel();
+        }
+
+        #[unsafe(method(openHistoryPanel:))]
+        fn action_open_history_panel(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
+            self.open_history_panel();
+        }
+
+        #[unsafe(method(closeHistoryPanel:))]
+        fn action_close_history_panel(&self, _sender: Option<&AnyObject>) {
+            self.close_history_panel();
+        }
+
+        #[unsafe(method(reevaluateSessionsNow:))]
+        fn action_reevaluate_sessions_now(&self, _sender: Option<&AnyObject>) {
+            self.handle_system_wake();
+        }
+
+        #[unsafe(method(openAccountFromHistory:))]
+        fn action_open_account_from_history(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    if let Some(account_id) = self
+                        .ivars()
+                        .history_action_account_ids
+                        .borrow()
+                        .get(tag as usize)
+                        .copied()
+                    {
+                        let _ = self.select_or_activate_account(account_id);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(retryAccountFromHistory:))]
+        fn action_retry_account_from_history(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    if let Some(account_id) = self
+                        .ivars()
+                        .history_action_account_ids
+                        .borrow()
+                        .get(tag as usize)
+                        .copied()
+                    {
+                        let _ = self.trigger_manual_retry(account_id);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(workspaceDidWake:))]
+        fn action_workspace_did_wake(&self, _notification: &NSNotification) {
+            self.handle_system_wake();
+        }
+
         #[unsafe(method(quitApp:))]
         fn action_quit_app(&self, _sender: Option<&AnyObject>) {
             let defer = self.ivars().defer_quit_terminate.get();
@@ -459,9 +721,13 @@ impl AppDelegate {
         let initial_window_state = context.config.initial_window_state;
         let initial_view_mode = context.hub.view_mode();
         let initial_showing_new_tab = context.hub.selected_account_id().is_none();
+        let recovery_config = RecoveryConfig::new(context.config.reconnect_backoff_ms.clone());
 
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
             context: RefCell::new(Some(context)),
+            recovery: RefCell::new(RecoveryManager::new(recovery_config)),
+            notifier: RefCell::new(None),
+            retry_timers: RefCell::new(HashMap::new()),
             window: OnceCell::new(),
             sidebar_controls: OnceCell::new(),
             main_area: OnceCell::new(),
@@ -469,6 +735,7 @@ impl AppDelegate {
             grid_backdrop: OnceCell::new(),
             grid_tiles: OnceCell::new(),
             new_tab_controls: OnceCell::new(),
+            history_controls: OnceCell::new(),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
             status_menu_actions: RefCell::new(Vec::new()),
@@ -478,13 +745,16 @@ impl AppDelegate {
             next_webview_instance_id: Cell::new(1),
             sidebar_account_ids: RefCell::new(Vec::new()),
             sidebar_group_ids: RefCell::new(Vec::new()),
+            history_action_account_ids: RefCell::new(Vec::new()),
             grid_slot_account_ids: RefCell::new(Vec::new()),
             showing_new_tab: Cell::new(initial_showing_new_tab),
+            showing_history: Cell::new(false),
             view_mode: Cell::new(initial_view_mode),
             window_state: Cell::new(initial_window_state),
             new_tab_error: RefCell::new(None),
             sidebar_notice: RefCell::new(None),
             activity_token: RefCell::new(None),
+            workspace_wake_observer_installed: Cell::new(false),
             defer_quit_terminate: Cell::new(false),
             is_terminating: Cell::new(false),
             last_shutdown_closed_webviews: Cell::new(0),
@@ -494,25 +764,47 @@ impl AppDelegate {
 
     fn setup_runtime(&self) {
         let mtm = MainThreadMarker::from(self);
-        let (config, restored_active_accounts, restored_view_mode) = {
+        let (config, restored_active_accounts, restored_view_mode, group_names) = {
             let guard = self.ivars().context.borrow();
             let ctx = guard.as_ref().expect("RuntimeContext indisponível");
+            let groups = ctx.hub.sidebar_groups().unwrap_or_default();
+            let group_names: HashMap<Uuid, String> = groups
+                .iter()
+                .map(|g| (g.group.id, g.group.name.clone()))
+                .collect();
             let active = ctx.hub.active_accounts().unwrap_or_default();
-            (ctx.config.clone(), active, ctx.hub.view_mode())
+            (ctx.config.clone(), active, ctx.hub.view_mode(), group_names)
         };
 
         self.ivars().view_mode.set(restored_view_mode);
+        *self.ivars().notifier.borrow_mut() = Some(MacOsNotificationCenter::new(mtm));
+
+        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        unsafe {
+            ws_center.addObserver_selector_name_object(
+                self,
+                sel!(workspaceDidWake:),
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+        }
+        self.ivars().workspace_wake_observer_installed.set(true);
 
         self.setup_main_menu(mtm);
         self.setup_status_item(mtm);
         self.setup_window(mtm);
 
         for account in &restored_active_accounts {
-            self.create_webview_for_account(mtm, account, config.scheduling_policy);
+            let game_name = group_names
+                .get(&account.group_id)
+                .map(String::as_str)
+                .unwrap_or("Jogo");
+            self.create_webview_for_account(mtm, account, game_name, config.scheduling_policy);
         }
 
         let has_selected = self.current_selected_account_id().is_some();
         self.ivars().showing_new_tab.set(!has_selected);
+        self.ivars().showing_history.set(false);
 
         self.sync_activity_assertion();
         self.sync_view_mode_controls();
@@ -650,6 +942,17 @@ impl AppDelegate {
             Some(self),
         );
         view_menu.addItem(&grid_view_item);
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let history_item = self.make_menu_item(
+            mtm,
+            "Histórico de sessões",
+            sel!(toggleHistoryPanel:),
+            "y",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        view_menu.addItem(&history_item);
 
         view_menu_item.setSubmenu(Some(&view_menu));
         main_menu.addItem(&view_menu_item);
@@ -722,6 +1025,7 @@ impl AppDelegate {
         let _ = self.ivars().menu_controls.set(MenuControls {
             focus_view_item,
             grid_view_item,
+            history_item,
             account_slot_items,
         });
     }
@@ -782,11 +1086,19 @@ impl AppDelegate {
         };
 
         let active_count: usize = groups.iter().map(|g| g.active_count).sum();
+        let (attention_count, reconnecting_count) = {
+            let rec = self.ivars().recovery.borrow();
+            (rec.attention_count(), rec.reconnecting_count())
+        };
         let view_mode = self.ivars().view_mode.get();
         let window_state = self.ivars().window_state.get();
 
         if let Some(button) = status_item.button(mtm) {
-            let title = if active_count > 0 {
+            let title = if attention_count > 0 {
+                format!("IdleHub ({active_count} · !{attention_count})")
+            } else if reconnecting_count > 0 {
+                format!("IdleHub ({active_count} · ↻{reconnecting_count})")
+            } else if active_count > 0 {
                 format!("IdleHub ({active_count})")
             } else {
                 "IdleHub".to_string()
@@ -801,8 +1113,13 @@ impl AppDelegate {
                 ViewMode::Focus => "Foco",
                 ViewMode::Grid => "Grade",
             };
-            let tip =
+            let mut tip =
                 format!("Idle Hub — {active_count} sessões ativas · {mode_desc} · {state_desc}");
+            if attention_count > 0 {
+                tip.push_str(&format!(" · {attention_count} precisa(m) de atenção"));
+            } else if reconnecting_count > 0 {
+                tip.push_str(&format!(" · {reconnecting_count} reconectando"));
+            }
             button.setToolTip(Some(&NSString::from_str(&tip)));
         }
 
@@ -935,6 +1252,25 @@ impl AppDelegate {
         actions.push(("new_tab".to_string(), next_idx));
         next_idx += 1;
 
+        let history_title = if attention_count > 0 {
+            format!("Histórico de sessões (⚠ {attention_count})")
+        } else if reconnecting_count > 0 {
+            format!("Histórico de sessões (↻ {reconnecting_count})")
+        } else {
+            "Histórico de sessões".to_string()
+        };
+        let history_menu_item = self.make_menu_item(
+            mtm,
+            &history_title,
+            sel!(openHistoryPanel:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        menu.addItem(&history_menu_item);
+        actions.push(("open_history".to_string(), next_idx));
+        next_idx += 1;
+
         // Lista rápida das sessões ativas
         let active_entries: Vec<(&str, &AccountProfile)> = groups
             .iter()
@@ -950,10 +1286,29 @@ impl AppDelegate {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             next_idx += 1;
 
+            let recovery = self.ivars().recovery.borrow();
             for (group_name, acc) in active_entries {
                 let tag = menu_account_ids.len() as isize;
                 menu_account_ids.push(acc.id);
-                let title = format!("● {group_name} · {}", acc.account_name);
+                let health = recovery.health_snapshot(acc.id);
+                let prefix = health_prefix(&health.state, true);
+                let suffix = match &health.state {
+                    SessionHealthState::Reconnecting {
+                        attempt,
+                        max_attempts,
+                        ..
+                    } => format!(" · reconectando {attempt}/{max_attempts}"),
+                    SessionHealthState::AttentionRequired {
+                        kind: AttentionKind::LoginRequired,
+                        ..
+                    } => " · login necessário".to_string(),
+                    SessionHealthState::AttentionRequired {
+                        kind: AttentionKind::ReconnectExhausted,
+                        ..
+                    } => " · atenção necessária".to_string(),
+                    _ => String::new(),
+                };
+                let title = format!("{prefix} {group_name} · {}{suffix}", acc.account_name);
                 let item = self.make_menu_item(
                     mtm,
                     &title,
@@ -1042,7 +1397,7 @@ impl AppDelegate {
         let title_label = make_label(
             mtm,
             "Idle Hub",
-            NSRect::new(NSPoint::new(16.0, 66.0), NSSize::new(180.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 98.0), NSSize::new(180.0, 22.0)),
             &NSFont::boldSystemFontOfSize(15.0),
             &NSColor::labelColor(),
         );
@@ -1051,7 +1406,7 @@ impl AppDelegate {
         let subtitle_label = make_label(
             mtm,
             "0 sessões ativas",
-            NSRect::new(NSPoint::new(16.0, 48.0), NSSize::new(190.0, 16.0)),
+            NSRect::new(NSPoint::new(16.0, 80.0), NSSize::new(190.0, 16.0)),
             &NSFont::systemFontOfSize(11.0),
             &NSColor::secondaryLabelColor(),
         );
@@ -1061,7 +1416,7 @@ impl AppDelegate {
             mtm,
             "+",
             NSRect::new(
-                NSPoint::new(SIDEBAR_WIDTH - 46.0, 54.0),
+                NSPoint::new(SIDEBAR_WIDTH - 46.0, 86.0),
                 NSSize::new(32.0, 28.0),
             ),
             sel!(openNewTab:),
@@ -1075,7 +1430,7 @@ impl AppDelegate {
         let toggle_track = make_custom_box(
             mtm,
             NSRect::new(
-                NSPoint::new(14.0, 11.0),
+                NSPoint::new(14.0, 44.0),
                 NSSize::new(SIDEBAR_WIDTH - 28.0, 28.0),
             ),
             &NSColor::controlBackgroundColor(),
@@ -1106,6 +1461,23 @@ impl AppDelegate {
         toggle_track.addSubview(&grid_mode_button);
 
         header.addSubview(&toggle_track);
+
+        // Botão discreto para abrir o painel de Histórico e estado das sessões (⌘Y)
+        let history_button = self.make_button(
+            mtm,
+            "Histórico de sessões",
+            NSRect::new(
+                NSPoint::new(14.0, 10.0),
+                NSSize::new(SIDEBAR_WIDTH - 28.0, 26.0),
+            ),
+            sel!(toggleHistoryPanel:),
+            -1,
+        );
+        history_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        history_button.setToolTip(Some(ns_string!(
+            "Ver estado das sessões e histórico local (⌘Y)"
+        )));
+        header.addSubview(&history_button);
 
         let header_sep = NSBox::initWithFrame(
             NSBox::alloc(mtm),
@@ -1193,11 +1565,17 @@ impl AppDelegate {
         let new_tab_controls = self.build_new_tab_panel(mtm, main_area.bounds());
         main_area.addSubview(&new_tab_controls.overlay);
 
+        // Painel nativo de Histórico e Estado das Sessões (⌘Y — não polui a área do jogo)
+        let history_controls = self.build_history_panel(mtm, main_area.bounds());
+        history_controls.overlay.setHidden(true);
+        main_area.addSubview(&history_controls.overlay);
+
         // Cadeia inicial de keyView para navegação por teclado
         unsafe {
             add_button.setNextKeyView(Some(&focus_mode_button));
             focus_mode_button.setNextKeyView(Some(&grid_mode_button));
-            grid_mode_button.setNextKeyView(Some(&add_button));
+            grid_mode_button.setNextKeyView(Some(&history_button));
+            history_button.setNextKeyView(Some(&add_button));
         }
         window.setInitialFirstResponder(Some(&new_tab_controls.url_field));
 
@@ -1206,6 +1584,7 @@ impl AppDelegate {
             add_button,
             focus_mode_button,
             grid_mode_button,
+            history_button,
             scroll_view,
         });
         let _ = self.ivars().main_area.set(main_area);
@@ -1213,6 +1592,7 @@ impl AppDelegate {
         let _ = self.ivars().grid_backdrop.set(grid_backdrop);
         let _ = self.ivars().grid_tiles.set(grid_tiles);
         let _ = self.ivars().new_tab_controls.set(new_tab_controls);
+        let _ = self.ivars().history_controls.set(history_controls);
         let _ = self.ivars().window.set(window);
     }
 
@@ -1447,6 +1827,139 @@ impl AppDelegate {
         }
     }
 
+    fn build_history_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> HistoryControls {
+        let overlay = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        overlay.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        overlay.setWantsLayer(true);
+
+        let w = bounds.size.width.max(400.0);
+        let h = bounds.size.height.max(300.0);
+        let header_h = 68.0;
+        let notif_h = 46.0;
+
+        let header_bar = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, h - header_h), NSSize::new(w, header_h)),
+        );
+        header_bar.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+
+        let title_label = make_label(
+            mtm,
+            "Histórico e estado das sessões",
+            NSRect::new(
+                NSPoint::new(22.0, 34.0),
+                NSSize::new((w - 290.0).max(200.0), 24.0),
+            ),
+            &NSFont::boldSystemFontOfSize(18.0),
+            &NSColor::labelColor(),
+        );
+        header_bar.addSubview(&title_label);
+
+        let summary_label = make_label(
+            mtm,
+            "0 ativas · 0 reconectando · 0 atenção necessária",
+            NSRect::new(
+                NSPoint::new(22.0, 12.0),
+                NSSize::new((w - 290.0).max(200.0), 18.0),
+            ),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        header_bar.addSubview(&summary_label);
+
+        let reevaluate_button = self.make_button(
+            mtm,
+            "Reavaliar sessões",
+            NSRect::new(NSPoint::new(w - 266.0, 20.0), NSSize::new(134.0, 28.0)),
+            sel!(reevaluateSessionsNow:),
+            -1,
+        );
+        reevaluate_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        reevaluate_button.setToolTip(Some(ns_string!(
+            "Verificar saúde e conectividade de todas as sessões ativas"
+        )));
+        header_bar.addSubview(&reevaluate_button);
+
+        let close_button = self.make_button(
+            mtm,
+            "Voltar ao jogo",
+            NSRect::new(NSPoint::new(w - 124.0, 20.0), NSSize::new(106.0, 28.0)),
+            sel!(closeHistoryPanel:),
+            -1,
+        );
+        close_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        close_button.setKeyEquivalent(ns_string!("\u{1b}"));
+        header_bar.addSubview(&close_button);
+
+        let sep = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, 1.0)),
+        );
+        sep.setBoxType(NSBoxType::Separator);
+        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header_bar.addSubview(&sep);
+        overlay.addSubview(&header_bar);
+
+        let notification_banner = make_custom_box(
+            mtm,
+            NSRect::new(
+                NSPoint::new(18.0, h - header_h - notif_h - 10.0),
+                NSSize::new((w - 36.0).max(200.0), notif_h),
+            ),
+            &NSColor::controlBackgroundColor(),
+            8.0,
+        );
+        notification_banner.setBorderWidth(1.0);
+        notification_banner.setBorderColor(&NSColor::separatorColor());
+        notification_banner.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+
+        let notification_label = make_wrapping_label(
+            mtm,
+            "Notificações do macOS: inicializando...",
+            NSRect::new(
+                NSPoint::new(12.0, 6.0),
+                NSSize::new((w - 60.0).max(160.0), notif_h - 12.0),
+            ),
+            &NSFont::systemFontOfSize(11.5),
+            &NSColor::secondaryLabelColor(),
+        );
+        notification_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        notification_banner.addSubview(&notification_label);
+        overlay.addSubview(&notification_banner);
+
+        let scroll_h = (h - header_h - notif_h - 22.0).max(120.0);
+        let scroll_view = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, scroll_h)),
+        );
+        scroll_view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        scroll_view.setBorderType(NSBorderType::NoBorder);
+        scroll_view.setHasVerticalScroller(true);
+        scroll_view.setDrawsBackground(false);
+        overlay.addSubview(&scroll_view);
+
+        HistoryControls {
+            overlay,
+            header_bar,
+            summary_label,
+            reevaluate_button,
+            close_button,
+            notification_banner,
+            notification_label,
+            scroll_view,
+        }
+    }
+
     fn make_button(
         &self,
         mtm: MainThreadMarker,
@@ -1471,8 +1984,14 @@ impl AppDelegate {
         &self,
         mtm: MainThreadMarker,
         account: &AccountProfile,
+        game_name: &str,
         policy: SchedulingPolicy,
     ) {
+        self.ivars()
+            .recovery
+            .borrow_mut()
+            .register_active_session(account, game_name);
+
         if self.ivars().webviews.borrow().contains_key(&account.id) {
             return;
         }
@@ -1496,19 +2015,17 @@ impl AppDelegate {
                 &wk_config,
             )
         };
+        unsafe {
+            webview.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
+        }
         webview.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         webview.setHidden(true);
         container.addSubview(&webview);
 
-        let ns_url_str = NSString::from_str(&account.url);
-        if let Some(ns_url) = NSURL::URLWithString(&ns_url_str) {
-            let request = NSURLRequest::requestWithURL(&ns_url);
-            let _ = unsafe { webview.loadRequest(&request) };
-        }
-
         let instance_id = self.ivars().next_webview_instance_id.get();
         self.ivars().next_webview_instance_id.set(instance_id + 1);
 
+        let webview_for_load = webview.clone();
         self.ivars().webviews.borrow_mut().insert(
             account.id,
             ActiveWebView {
@@ -1520,11 +2037,19 @@ impl AppDelegate {
                 webview,
             },
         );
+
+        let ns_url_str = NSString::from_str(&account.url);
+        if let Some(ns_url) = NSURL::URLWithString(&ns_url_str) {
+            let request = NSURLRequest::requestWithURL(&ns_url);
+            let _ = unsafe { webview_for_load.loadRequest(&request) };
+        }
     }
 
     fn destroy_webview(&self, account_id: Uuid) {
+        self.cancel_retry_timer(account_id);
         if let Some(active) = self.ivars().webviews.borrow_mut().remove(&account_id) {
             unsafe {
+                active.webview.setNavigationDelegate(None);
                 active.webview.stopLoading();
             }
             active.webview.setHidden(true);
@@ -1535,6 +2060,20 @@ impl AppDelegate {
     fn teardown_all_sessions(&self) -> usize {
         if self.ivars().is_terminating.replace(true) {
             return self.ivars().last_shutdown_closed_webviews.get();
+        }
+
+        self.cancel_all_retry_timers();
+        let _ = self.ivars().recovery.borrow_mut().on_app_shutdown();
+
+        if self
+            .ivars()
+            .workspace_wake_observer_installed
+            .replace(false)
+        {
+            let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+            unsafe {
+                ws_center.removeObserver(self);
+            }
         }
 
         let drained: Vec<ActiveWebView> = self
@@ -1551,6 +2090,7 @@ impl AppDelegate {
             // para que o WebKit.Networking conclua o flush de cookies em disco antes do exit(0).
             stores.push(active.data_store);
             unsafe {
+                active.webview.setNavigationDelegate(None);
                 active.webview.stopLoading();
             }
             active.webview.setHidden(true);
@@ -1567,6 +2107,723 @@ impl AppDelegate {
 
         self.ivars().last_shutdown_closed_webviews.set(closed_count);
         closed_count
+    }
+
+    fn account_id_for_webview(&self, web_view: &WKWebView) -> Option<Uuid> {
+        let target_ptr: *const WKWebView = web_view;
+        self.ivars()
+            .webviews
+            .borrow()
+            .iter()
+            .find(|(_, entry)| std::ptr::eq(&*entry.webview as *const WKWebView, target_ptr))
+            .map(|(id, _)| *id)
+    }
+
+    fn handle_webview_navigation_error(
+        &self,
+        account_id: Uuid,
+        failure_kind: FailureKind,
+        error: &NSError,
+    ) {
+        let domain = error.domain().to_string();
+        let code = error.code() as i64;
+        let desc = error.localizedDescription().to_string();
+        match classify_wk_navigation_error(&domain, code, &desc) {
+            NavigationErrorClass::Ignored => {}
+            NavigationErrorClass::Recoverable(summary) => {
+                let actions = self.ivars().recovery.borrow_mut().on_recoverable_failure(
+                    account_id,
+                    failure_kind,
+                    summary,
+                    unix_now(),
+                );
+                self.execute_recovery_actions(actions);
+            }
+        }
+    }
+
+    fn handle_webview_did_finish(&self, account_id: Uuid, web_view: &WKWebView) {
+        let http_status = self.ivars().recovery.borrow().last_http_status(account_id);
+        let current_url = unsafe {
+            web_view
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+        }
+        .unwrap_or_default();
+
+        if http_status == Some(401) {
+            let actions = self.ivars().recovery.borrow_mut().on_login_required(
+                account_id,
+                LoginRequiredReason::HttpUnauthorized,
+                unix_now(),
+            );
+            self.execute_recovery_actions(actions);
+            return;
+        }
+
+        if let Some(code) = http_status {
+            if is_recoverable_http_status(code) {
+                let actions = self.ivars().recovery.borrow_mut().on_recoverable_failure(
+                    account_id,
+                    FailureKind::HttpServerError(code),
+                    format!("HTTP {code}"),
+                    unix_now(),
+                );
+                self.execute_recovery_actions(actions);
+                return;
+            }
+        }
+
+        self.inspect_page_auth_after_navigation(account_id, web_view, current_url, http_status);
+    }
+
+    fn inspect_page_auth_after_navigation(
+        &self,
+        account_id: Uuid,
+        web_view: &WKWebView,
+        fallback_url: String,
+        http_status: Option<u16>,
+    ) {
+        let mtm = MainThreadMarker::from(self);
+        let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
+        let ns_script = NSString::from_str(AUTH_INSPECT_JS);
+
+        let handler = RcBlock::new(move |result: *mut AnyObject, _error: *mut NSError| {
+            let mut snapshot = parse_js_auth_snapshot(result).unwrap_or_else(|| PageAuthSnapshot {
+                current_url: fallback_url.clone(),
+                http_status,
+                ..Default::default()
+            });
+            if snapshot.current_url.is_empty() {
+                snapshot.current_url = fallback_url.clone();
+            }
+            snapshot.http_status = http_status;
+
+            ACTIVE_DELEGATE.with(|slot| {
+                if let Some(delegate) = slot.borrow().as_ref() {
+                    if delegate.ivars().is_terminating.get() {
+                        return;
+                    }
+                    let actions = delegate
+                        .ivars()
+                        .recovery
+                        .borrow_mut()
+                        .on_navigation_finished(account_id, &snapshot, unix_now());
+                    delegate.execute_recovery_actions(actions);
+                }
+            });
+        });
+
+        unsafe {
+            web_view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                &ns_script,
+                None,
+                &world,
+                Some(&handler),
+            );
+        }
+    }
+
+    fn execute_recovery_actions(&self, actions: Vec<RecoveryAction>) {
+        if actions.is_empty() {
+            return;
+        }
+
+        let mut ui_dirty = false;
+        for action in actions {
+            match action {
+                RecoveryAction::ScheduleRetry {
+                    account_id,
+                    token,
+                    delay_ms,
+                    ..
+                } => {
+                    self.schedule_retry_timer(account_id, token, delay_ms);
+                    ui_dirty = true;
+                }
+                RecoveryAction::CancelTimer { account_id } => {
+                    self.cancel_retry_timer(account_id);
+                    ui_dirty = true;
+                }
+                RecoveryAction::ReloadSession { account_id, .. } => {
+                    self.reload_webview_in_place(account_id);
+                    ui_dirty = true;
+                }
+                RecoveryAction::ProbeSessionHealth { account_id } => {
+                    self.probe_session_health_on_wake(account_id);
+                }
+                RecoveryAction::RecordEvent(event) => {
+                    if let Some(ctx) = self.ivars().context.borrow().as_ref() {
+                        let _ = ctx.hub.record_session_event(&event);
+                    }
+                    ui_dirty = true;
+                }
+                RecoveryAction::EmitNotification(request) => {
+                    if let Some(notifier) = self.ivars().notifier.borrow_mut().as_mut() {
+                        let _ = notifier.dispatch(&request);
+                    }
+                    ui_dirty = true;
+                }
+            }
+        }
+
+        if ui_dirty && !self.ivars().is_terminating.get() {
+            self.refresh_ui_after_recovery_change();
+        }
+    }
+
+    fn refresh_ui_after_recovery_change(&self) {
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        if self.ivars().showing_history.get() {
+            self.rebuild_history_panel();
+        }
+    }
+
+    fn schedule_retry_timer(&self, account_id: Uuid, token: u64, delay_ms: u64) {
+        self.cancel_retry_timer(account_id);
+        let delay_secs = (delay_ms as f64) / 1000.0;
+        let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            ACTIVE_DELEGATE.with(|slot| {
+                if let Some(delegate) = slot.borrow().as_ref() {
+                    delegate.handle_retry_timer_fired(account_id, token);
+                }
+            });
+        });
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(delay_secs, false, &block)
+        };
+        self.ivars().retry_timers.borrow_mut().insert(
+            account_id,
+            ScheduledRetryTimer {
+                _token: token,
+                timer,
+            },
+        );
+    }
+
+    fn cancel_retry_timer(&self, account_id: Uuid) {
+        if let Some(entry) = self.ivars().retry_timers.borrow_mut().remove(&account_id) {
+            entry.timer.invalidate();
+        }
+    }
+
+    fn cancel_all_retry_timers(&self) {
+        let timers: Vec<ScheduledRetryTimer> = self
+            .ivars()
+            .retry_timers
+            .borrow_mut()
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in timers {
+            entry.timer.invalidate();
+        }
+    }
+
+    fn handle_retry_timer_fired(&self, account_id: Uuid, token: u64) {
+        if self.ivars().is_terminating.get() {
+            return;
+        }
+        let _ = self.ivars().retry_timers.borrow_mut().remove(&account_id);
+        let actions =
+            self.ivars()
+                .recovery
+                .borrow_mut()
+                .on_retry_timer_fired(account_id, token, unix_now());
+        self.execute_recovery_actions(actions);
+    }
+
+    fn reload_webview_in_place(&self, account_id: Uuid) {
+        let target = self
+            .ivars()
+            .webviews
+            .borrow()
+            .get(&account_id)
+            .map(|entry| (entry.webview.clone(), entry.url.clone()));
+        let Some((webview, original_url)) = target else {
+            return;
+        };
+
+        self.ivars()
+            .recovery
+            .borrow_mut()
+            .set_last_http_status(account_id, None);
+
+        let current_url = unsafe {
+            webview
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+        };
+
+        let should_reload_current = current_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"));
+
+        if should_reload_current {
+            let nav = unsafe { webview.reload() };
+            if nav.is_some() {
+                return;
+            }
+        }
+
+        let ns_url_str = NSString::from_str(&original_url);
+        if let Some(ns_url) = NSURL::URLWithString(&ns_url_str) {
+            let request = NSURLRequest::requestWithURL(&ns_url);
+            let _ = unsafe { webview.loadRequest(&request) };
+        }
+    }
+
+    fn probe_session_health_on_wake(&self, account_id: Uuid) {
+        let mtm = MainThreadMarker::from(self);
+        let target = self
+            .ivars()
+            .webviews
+            .borrow()
+            .get(&account_id)
+            .map(|entry| (entry.webview.clone(), entry.url.clone()));
+        let Some((webview, original_url)) = target else {
+            return;
+        };
+
+        let current_url = unsafe {
+            webview
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+        };
+        if !current_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"))
+        {
+            let actions = self.ivars().recovery.borrow_mut().on_wake_probe_result(
+                account_id,
+                WakeProbeResult::Failed("Página não estava carregada ao acordar".to_string()),
+                unix_now(),
+            );
+            self.execute_recovery_actions(actions);
+            return;
+        }
+
+        let had_healthy_load = self.ivars().recovery.borrow().had_healthy_load(account_id);
+        let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
+        let ns_body = NSString::from_str(WAKE_HEALTH_PROBE_JS);
+
+        let handler = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+            let probe_result = if !error.is_null() {
+                let err_ref = unsafe { &*error };
+                WakeProbeResult::Failed(format!(
+                    "WebView indisponível ao acordar: {}",
+                    err_ref.localizedDescription()
+                ))
+            } else {
+                evaluate_wake_probe_js_result(result, &original_url, had_healthy_load)
+            };
+
+            ACTIVE_DELEGATE.with(|slot| {
+                if let Some(delegate) = slot.borrow().as_ref() {
+                    if delegate.ivars().is_terminating.get() {
+                        return;
+                    }
+                    let actions = delegate.ivars().recovery.borrow_mut().on_wake_probe_result(
+                        account_id,
+                        probe_result,
+                        unix_now(),
+                    );
+                    delegate.execute_recovery_actions(actions);
+                }
+            });
+        });
+
+        unsafe {
+            webview.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                &ns_body,
+                None,
+                None,
+                &world,
+                Some(&handler),
+            );
+        }
+    }
+
+    fn handle_system_wake(&self) {
+        if self.ivars().is_terminating.get() {
+            return;
+        }
+        let actions = self
+            .ivars()
+            .recovery
+            .borrow_mut()
+            .on_system_wake(unix_now());
+        self.execute_recovery_actions(actions);
+        self.refresh_ui_after_recovery_change();
+    }
+
+    fn trigger_manual_retry(&self, account_id: Uuid) -> Result<(), String> {
+        if !self.ivars().webviews.borrow().contains_key(&account_id) {
+            return Err("conta não possui sessão ativa para reconectar".to_string());
+        }
+        let actions = self
+            .ivars()
+            .recovery
+            .borrow_mut()
+            .on_manual_retry(account_id, unix_now());
+        self.execute_recovery_actions(actions);
+        Ok(())
+    }
+
+    fn open_history_panel(&self) {
+        self.ivars().showing_new_tab.set(false);
+        self.ivars().showing_history.set(true);
+        self.set_new_tab_error(None);
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.rebuild_history_panel();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        self.focus_active_surface();
+    }
+
+    fn close_history_panel(&self) {
+        if !self.ivars().showing_history.get() {
+            return;
+        }
+        self.ivars().showing_history.set(false);
+        let has_selected = self.current_selected_account_id().is_some()
+            && !self.ivars().webviews.borrow().is_empty();
+        if !has_selected {
+            self.ivars().showing_new_tab.set(true);
+        }
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        self.focus_active_surface();
+    }
+
+    fn toggle_history_panel(&self) {
+        if self.ivars().showing_history.get() {
+            self.close_history_panel();
+        } else {
+            self.open_history_panel();
+        }
+    }
+
+    fn rebuild_history_panel(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let Some(controls) = self.ivars().history_controls.get() else {
+            return;
+        };
+
+        let (groups, events) = {
+            let guard = self.ivars().context.borrow();
+            match guard.as_ref() {
+                Some(ctx) => (
+                    ctx.hub.sidebar_groups().unwrap_or_default(),
+                    ctx.hub.list_session_events(None, 120).unwrap_or_default(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            }
+        };
+
+        let (active_count, reconnecting_count, attention_count, wake_count) = {
+            let active = groups.iter().map(|g| g.active_count).sum::<usize>();
+            let rec = self.ivars().recovery.borrow();
+            (
+                active,
+                rec.reconnecting_count(),
+                rec.attention_count(),
+                rec.wake_reevaluations_count(),
+            )
+        };
+
+        let summary = format!(
+            "{active_count} ativa(s) · {reconnecting_count} reconectando · {attention_count} atenção necessária · {wake_count} retomada(s) após suspensão"
+        );
+        controls
+            .summary_label
+            .setStringValue(&NSString::from_str(&summary));
+
+        let notif_text = if let Some(notifier) = self.ivars().notifier.borrow().as_ref() {
+            let st = notifier.status();
+            let mut line = format!(
+                "Notificações macOS: {} · Permissão: {} · Enviadas: {}",
+                st.backend.display_label(),
+                st.permission_state.display_label(),
+                st.dispatched_count
+            );
+            if let Some(reason) = st.fallback_reason {
+                line.push_str(&format!("\n{reason}"));
+            }
+            line
+        } else {
+            "Notificações macOS: indisponíveis".to_string()
+        };
+        controls
+            .notification_label
+            .setStringValue(&NSString::from_str(&notif_text));
+
+        let scroll_bounds = controls.scroll_view.bounds();
+        let doc_w = scroll_bounds.size.width.max(520.0);
+        let doc_view = FlippedView::new_with_frame(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, 200.0)),
+        );
+
+        let pad_x = 18.0;
+        let inner_w = (doc_w - pad_x * 2.0).max(320.0);
+        let mut y = 12.0;
+        let mut action_account_ids: Vec<Uuid> = Vec::new();
+
+        let section_font = unsafe { NSFont::systemFontOfSize_weight(13.5, NSFontWeightSemibold) };
+        let item_title_font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
+        let badge_font = unsafe { NSFont::systemFontOfSize_weight(11.0, NSFontWeightSemibold) };
+        let mono_font =
+            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightMedium) };
+
+        // Seção 1: Estado atual das sessões
+        let status_heading = make_label(
+            mtm,
+            "Estado atual das sessões",
+            NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
+            &section_font,
+            &NSColor::labelColor(),
+        );
+        doc_view.addSubview(&status_heading);
+        y += 26.0;
+
+        let all_accounts: Vec<(&str, &AccountProfile)> = groups
+            .iter()
+            .flat_map(|g| {
+                g.accounts
+                    .iter()
+                    .map(move |acc| (g.group.name.as_str(), acc))
+            })
+            .collect();
+
+        if all_accounts.is_empty() {
+            let empty_lbl = make_label(
+                mtm,
+                "Nenhuma conta configurada ainda.",
+                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
+                &NSFont::systemFontOfSize(12.0),
+                &NSColor::secondaryLabelColor(),
+            );
+            doc_view.addSubview(&empty_lbl);
+            y += 30.0;
+        } else {
+            let recovery = self.ivars().recovery.borrow();
+            for (game_name, acc) in all_accounts {
+                let tag = action_account_ids.len() as isize;
+                action_account_ids.push(acc.id);
+
+                let health = recovery.health_snapshot(acc.id);
+                let row_h = 54.0;
+                let (fill_color, border_color, badge_color) = match &health.state {
+                    SessionHealthState::AttentionRequired { .. } => (
+                        NSColor::systemRedColor().colorWithAlphaComponent(0.08),
+                        NSColor::systemRedColor().colorWithAlphaComponent(0.45),
+                        NSColor::systemRedColor(),
+                    ),
+                    SessionHealthState::Reconnecting { .. } => (
+                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.09),
+                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.45),
+                        NSColor::systemOrangeColor(),
+                    ),
+                    SessionHealthState::Active => (
+                        NSColor::controlBackgroundColor(),
+                        NSColor::separatorColor(),
+                        NSColor::systemGreenColor(),
+                    ),
+                    _ => (
+                        NSColor::controlBackgroundColor().colorWithAlphaComponent(0.6),
+                        NSColor::separatorColor(),
+                        NSColor::secondaryLabelColor(),
+                    ),
+                };
+
+                let card = make_custom_box(
+                    mtm,
+                    NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, row_h)),
+                    &fill_color,
+                    8.0,
+                );
+                card.setBorderWidth(1.0);
+                card.setBorderColor(&border_color);
+
+                let prefix = health_prefix(&health.state, acc.is_active);
+                let heading_text = format!("{prefix} {game_name} · {}", acc.account_name);
+                let title_w = (inner_w - 220.0).max(160.0);
+                let title_lbl = make_label(
+                    mtm,
+                    &heading_text,
+                    NSRect::new(NSPoint::new(12.0, 8.0), NSSize::new(title_w, 18.0)),
+                    &item_title_font,
+                    &NSColor::labelColor(),
+                );
+                title_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                card.addSubview(&title_lbl);
+
+                let detail_line = match &health.state {
+                    SessionHealthState::Reconnecting {
+                        delay_ms, reason, ..
+                    } => format!(
+                        "{} · próxima em {} · {}",
+                        health.display_label,
+                        format_backoff_duration(*delay_ms),
+                        reason
+                    ),
+                    SessionHealthState::AttentionRequired { reason, .. } => {
+                        format!("{} · {}", health.display_label, reason)
+                    }
+                    _ => {
+                        let short_uuid = &acc.data_store_uuid.simple().to_string()[..8];
+                        format!("{} · perfil {short_uuid}", health.display_label)
+                    }
+                };
+                let detail_lbl = make_label(
+                    mtm,
+                    &detail_line,
+                    NSRect::new(NSPoint::new(12.0, 29.0), NSSize::new(title_w, 17.0)),
+                    &NSFont::systemFontOfSize(11.0),
+                    &badge_color,
+                );
+                detail_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                card.addSubview(&detail_lbl);
+
+                if acc.is_active {
+                    let retry_btn = self.make_button(
+                        mtm,
+                        "Reconectar",
+                        NSRect::new(NSPoint::new(inner_w - 186.0, 13.0), NSSize::new(92.0, 26.0)),
+                        sel!(retryAccountFromHistory:),
+                        tag,
+                    );
+                    retry_btn.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                    card.addSubview(&retry_btn);
+                }
+
+                let open_btn = self.make_button(
+                    mtm,
+                    if acc.is_active { "Abrir" } else { "Reabrir" },
+                    NSRect::new(NSPoint::new(inner_w - 86.0, 13.0), NSSize::new(74.0, 26.0)),
+                    sel!(openAccountFromHistory:),
+                    tag,
+                );
+                open_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+                card.addSubview(&open_btn);
+
+                doc_view.addSubview(&card);
+                y += row_h + 6.0;
+            }
+        }
+
+        y += 14.0;
+
+        // Seção 2: Histórico local de eventos em SQLite
+        let events_heading = make_label(
+            mtm,
+            &format!("Histórico local ({} evento(s) recente(s))", events.len()),
+            NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
+            &section_font,
+            &NSColor::labelColor(),
+        );
+        doc_view.addSubview(&events_heading);
+        y += 26.0;
+
+        if events.is_empty() {
+            let empty_ev = make_label(
+                mtm,
+                "Nenhum evento de queda, reconexão, login ou retomada registrado ainda.",
+                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
+                &NSFont::systemFontOfSize(12.0),
+                &NSColor::secondaryLabelColor(),
+            );
+            doc_view.addSubview(&empty_ev);
+            y += 28.0;
+        } else {
+            for ev in &events {
+                let row_h = 44.0;
+                let row = make_custom_box(
+                    mtm,
+                    NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, row_h)),
+                    &NSColor::controlBackgroundColor().colorWithAlphaComponent(0.75),
+                    6.0,
+                );
+                row.setBorderWidth(1.0);
+                row.setBorderColor(&NSColor::separatorColor());
+
+                let ts = format_unix_time_utc_short(ev.created_at);
+                let ts_lbl = make_label(
+                    mtm,
+                    &ts,
+                    NSRect::new(NSPoint::new(10.0, 13.0), NSSize::new(62.0, 16.0)),
+                    &mono_font,
+                    &NSColor::secondaryLabelColor(),
+                );
+                row.addSubview(&ts_lbl);
+
+                let badge_color = match ev.event_kind {
+                    SessionEventKind::Disconnected | SessionEventKind::ReconnectExhausted => {
+                        NSColor::systemRedColor()
+                    }
+                    SessionEventKind::LoginRequired | SessionEventKind::ReconnectAttempt => {
+                        NSColor::systemOrangeColor()
+                    }
+                    SessionEventKind::Recovered => NSColor::systemGreenColor(),
+                    SessionEventKind::ReconnectCancelled => NSColor::secondaryLabelColor(),
+                    SessionEventKind::WakeReevaluation => NSColor::controlAccentColor(),
+                };
+                let badge_lbl = make_label(
+                    mtm,
+                    ev.event_kind.display_badge(),
+                    NSRect::new(NSPoint::new(76.0, 13.0), NSSize::new(82.0, 16.0)),
+                    &badge_font,
+                    &badge_color,
+                );
+                row.addSubview(&badge_lbl);
+
+                let text_w = (inner_w - 172.0).max(160.0);
+                let account_line = format!("{} · {}", ev.game_name, ev.account_name);
+                let acc_lbl = make_label(
+                    mtm,
+                    &account_line,
+                    NSRect::new(NSPoint::new(162.0, 6.0), NSSize::new(text_w, 16.0)),
+                    &item_title_font,
+                    &NSColor::labelColor(),
+                );
+                acc_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                row.addSubview(&acc_lbl);
+
+                let det_lbl = make_label(
+                    mtm,
+                    &ev.detail,
+                    NSRect::new(NSPoint::new(162.0, 23.0), NSSize::new(text_w, 16.0)),
+                    &NSFont::systemFontOfSize(11.0),
+                    &NSColor::secondaryLabelColor(),
+                );
+                det_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                row.addSubview(&det_lbl);
+
+                doc_view.addSubview(&row);
+                y += row_h + 5.0;
+            }
+        }
+
+        let final_h = (y + 12.0).max(scroll_bounds.size.height);
+        doc_view.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(doc_w, final_h),
+        ));
+        controls.scroll_view.setDocumentView(Some(&doc_view));
+        *self.ivars().history_action_account_ids.borrow_mut() = action_account_ids;
     }
 
     fn quit_app_cleanly(&self, defer_terminate: bool) -> usize {
@@ -1601,6 +2858,7 @@ impl AppDelegate {
         if leave_new_tab_if_sessions_exist && !self.ivars().webviews.borrow().is_empty() {
             self.set_new_tab_error(None);
             self.ivars().showing_new_tab.set(false);
+            self.ivars().showing_history.set(false);
         }
 
         self.sync_view_mode_controls();
@@ -1634,24 +2892,28 @@ impl AppDelegate {
 
     fn select_account_by_slot(&self, slot_index: usize) -> Result<Option<AccountProfile>, String> {
         let mtm = MainThreadMarker::from(self);
-        let (selected, policy) = {
+        let (selected, game_name, policy) = {
             let mut guard = self.ivars().context.borrow_mut();
             let Some(ctx) = guard.as_mut() else {
                 return Ok(None);
             };
-            (
-                ctx.hub
-                    .select_account_by_slot(slot_index)
-                    .map_err(|err| err.to_string())?,
-                ctx.config.scheduling_policy,
-            )
+            let selected = ctx
+                .hub
+                .select_account_by_slot(slot_index)
+                .map_err(|err| err.to_string())?;
+            let game_name = selected
+                .as_ref()
+                .and_then(|acc| ctx.hub.group_name_for_account(acc.id).ok())
+                .unwrap_or_else(|| "Jogo".to_string());
+            (selected, game_name, ctx.config.scheduling_policy)
         };
 
         if let Some(account) = selected {
             *self.ivars().sidebar_notice.borrow_mut() = None;
             self.set_new_tab_error(None);
-            self.create_webview_for_account(mtm, &account, policy);
+            self.create_webview_for_account(mtm, &account, &game_name, policy);
             self.ivars().showing_new_tab.set(false);
+            self.ivars().showing_history.set(false);
             self.sync_activity_assertion();
             self.sync_view_mode_controls();
             self.rebuild_sidebar();
@@ -1667,24 +2929,28 @@ impl AppDelegate {
 
     fn select_adjacent_account(&self, forward: bool) -> Result<Option<AccountProfile>, String> {
         let mtm = MainThreadMarker::from(self);
-        let (selected, policy) = {
+        let (selected, game_name, policy) = {
             let mut guard = self.ivars().context.borrow_mut();
             let Some(ctx) = guard.as_mut() else {
                 return Ok(None);
             };
-            (
-                ctx.hub
-                    .select_adjacent_account(forward)
-                    .map_err(|err| err.to_string())?,
-                ctx.config.scheduling_policy,
-            )
+            let selected = ctx
+                .hub
+                .select_adjacent_account(forward)
+                .map_err(|err| err.to_string())?;
+            let game_name = selected
+                .as_ref()
+                .and_then(|acc| ctx.hub.group_name_for_account(acc.id).ok())
+                .unwrap_or_else(|| "Jogo".to_string());
+            (selected, game_name, ctx.config.scheduling_policy)
         };
 
         if let Some(account) = selected {
             *self.ivars().sidebar_notice.borrow_mut() = None;
             self.set_new_tab_error(None);
-            self.create_webview_for_account(mtm, &account, policy);
+            self.create_webview_for_account(mtm, &account, &game_name, policy);
             self.ivars().showing_new_tab.set(false);
+            self.ivars().showing_history.set(false);
             self.sync_activity_assertion();
             self.sync_view_mode_controls();
             self.rebuild_sidebar();
@@ -1724,7 +2990,9 @@ impl AppDelegate {
 
         self.set_new_tab_error(None);
         *self.ivars().sidebar_notice.borrow_mut() = None;
+        self.ivars().showing_history.set(false);
         self.ivars().showing_new_tab.set(true);
+        self.sync_view_mode_controls();
         self.relayout_views();
         self.rebuild_sidebar();
         self.rebuild_status_menu();
@@ -1785,8 +3053,9 @@ impl AppDelegate {
             Ok((group, account)) => {
                 self.set_new_tab_error(None);
                 *self.ivars().sidebar_notice.borrow_mut() = None;
-                self.create_webview_for_account(mtm, &account, policy);
+                self.create_webview_for_account(mtm, &account, &group.name, policy);
                 self.ivars().showing_new_tab.set(false);
+                self.ivars().showing_history.set(false);
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
@@ -1806,21 +3075,24 @@ impl AppDelegate {
 
     fn select_or_activate_account(&self, account_id: Uuid) -> Result<AccountProfile, String> {
         let mtm = MainThreadMarker::from(self);
-        let (outcome, policy) = {
+        let (outcome, game_name, policy) = {
             let mut guard = self.ivars().context.borrow_mut();
             let ctx = guard.as_mut().expect("RuntimeContext indisponível");
-            (
-                ctx.hub.select_account(account_id),
-                ctx.config.scheduling_policy,
-            )
+            let outcome = ctx.hub.select_account(account_id);
+            let game_name = ctx
+                .hub
+                .group_name_for_account(account_id)
+                .unwrap_or_else(|_| "Jogo".to_string());
+            (outcome, game_name, ctx.config.scheduling_policy)
         };
 
         match outcome {
             Ok(SelectOutcome::Focused(account)) | Ok(SelectOutcome::Activated(account)) => {
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 self.set_new_tab_error(None);
-                self.create_webview_for_account(mtm, &account, policy);
+                self.create_webview_for_account(mtm, &account, &game_name, policy);
                 self.ivars().showing_new_tab.set(false);
+                self.ivars().showing_history.set(false);
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
@@ -1840,6 +3112,13 @@ impl AppDelegate {
     }
 
     fn close_account_session(&self, account_id: Uuid) -> Result<AccountProfile, String> {
+        let cancel_actions = self
+            .ivars()
+            .recovery
+            .borrow_mut()
+            .on_session_closed(account_id, unix_now());
+        self.execute_recovery_actions(cancel_actions);
+
         let outcome = {
             let mut guard = self.ivars().context.borrow_mut();
             let ctx = guard.as_mut().expect("RuntimeContext indisponível");
@@ -1855,12 +3134,17 @@ impl AppDelegate {
                         self.ivars().showing_new_tab.set(false);
                     }
                     None => {
-                        self.open_new_tab_panel(None);
+                        if !self.ivars().showing_history.get() {
+                            self.open_new_tab_panel(None);
+                        }
                     }
                 }
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
+                if self.ivars().showing_history.get() {
+                    self.rebuild_history_panel();
+                }
                 self.relayout_views();
                 self.rebuild_status_menu();
                 self.update_window_title();
@@ -1873,6 +3157,13 @@ impl AppDelegate {
 
     fn delete_account_profile(&self, account_id: Uuid) -> Result<AccountProfile, String> {
         let mtm = MainThreadMarker::from(self);
+        let cancel_actions = self
+            .ivars()
+            .recovery
+            .borrow_mut()
+            .on_session_deleted(account_id);
+        self.execute_recovery_actions(cancel_actions);
+
         let outcome = {
             let mut guard = self.ivars().context.borrow_mut();
             let ctx = guard.as_mut().expect("RuntimeContext indisponível");
@@ -1899,12 +3190,17 @@ impl AppDelegate {
                         self.ivars().showing_new_tab.set(false);
                     }
                     None => {
-                        self.open_new_tab_panel(None);
+                        if !self.ivars().showing_history.get() {
+                            self.open_new_tab_panel(None);
+                        }
                     }
                 }
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
+                if self.ivars().showing_history.get() {
+                    self.rebuild_history_panel();
+                }
                 self.relayout_views();
                 self.rebuild_status_menu();
                 self.update_window_title();
@@ -1945,6 +3241,10 @@ impl AppDelegate {
             if let Some(controls) = self.ivars().new_tab_controls.get() {
                 let _ = window.makeFirstResponder(Some(&controls.url_field));
             }
+        } else if self.ivars().showing_history.get() {
+            if let Some(controls) = self.ivars().history_controls.get() {
+                let _ = window.makeFirstResponder(Some(&controls.close_button));
+            }
         } else if let Some(selected_id) = self.current_selected_account_id() {
             if let Some(entry) = self.ivars().webviews.borrow().get(&selected_id) {
                 if !entry.webview.isHidden() {
@@ -1956,6 +3256,12 @@ impl AppDelegate {
 
     fn sync_view_mode_controls(&self) {
         let mode = self.ivars().view_mode.get();
+        let showing_history = self.ivars().showing_history.get();
+        let (attention_count, reconnecting_count) = {
+            let rec = self.ivars().recovery.borrow();
+            (rec.attention_count(), rec.reconnecting_count())
+        };
+
         if let Some(sidebar) = self.ivars().sidebar_controls.get() {
             let active_font =
                 unsafe { NSFont::systemFontOfSize_weight(12.0, NSFontWeightSemibold) };
@@ -1979,6 +3285,38 @@ impl AppDelegate {
                     .grid_mode_button
                     .setContentTintColor(Some(&NSColor::controlAccentColor()));
             }
+
+            let history_title = if attention_count > 0 {
+                format!("Histórico · ⚠ {attention_count} atenção")
+            } else if reconnecting_count > 0 {
+                format!("Histórico · ↻ {reconnecting_count} reconectando")
+            } else {
+                "Histórico de sessões".to_string()
+            };
+            sidebar
+                .history_button
+                .setTitle(&NSString::from_str(&history_title));
+            if showing_history {
+                sidebar.history_button.setFont(Some(&active_font));
+                sidebar
+                    .history_button
+                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
+            } else if attention_count > 0 {
+                sidebar.history_button.setFont(Some(&active_font));
+                sidebar
+                    .history_button
+                    .setContentTintColor(Some(&NSColor::systemRedColor()));
+            } else if reconnecting_count > 0 {
+                sidebar.history_button.setFont(Some(&active_font));
+                sidebar
+                    .history_button
+                    .setContentTintColor(Some(&NSColor::systemOrangeColor()));
+            } else {
+                sidebar.history_button.setFont(Some(&inactive_font));
+                sidebar
+                    .history_button
+                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
         }
 
         if let Some(menus) = self.ivars().menu_controls.get() {
@@ -1988,6 +3326,11 @@ impl AppDelegate {
                 NSControlStateValueOff
             });
             menus.grid_view_item.setState(if mode == ViewMode::Grid {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            menus.history_item.setState(if showing_history {
                 NSControlStateValueOn
             } else {
                 NSControlStateValueOff
@@ -2032,6 +3375,8 @@ impl AppDelegate {
     fn current_main_view_mode_str(&self) -> &'static str {
         if self.ivars().showing_new_tab.get() {
             "new_tab"
+        } else if self.ivars().showing_history.get() {
+            "history"
         } else {
             match self.ivars().view_mode.get() {
                 ViewMode::Focus => "game",
@@ -2080,8 +3425,9 @@ impl AppDelegate {
         let mut sidebar_focus_buttons: Vec<Retained<NSButton>> = Vec::new();
 
         let grid_slots = select_grid_account_ids(&active_accounts, selected_id);
-        let is_grid =
-            !self.ivars().showing_new_tab.get() && self.ivars().view_mode.get() == ViewMode::Grid;
+        let is_grid = !self.ivars().showing_new_tab.get()
+            && !self.ivars().showing_history.get()
+            && self.ivars().view_mode.get() == ViewMode::Grid;
 
         let scroll_bounds = sidebar.scroll_view.bounds();
         let doc_width = scroll_bounds.size.width.max(SIDEBAR_WIDTH);
@@ -2144,11 +3490,12 @@ impl AppDelegate {
             doc_view.addSubview(&empty_label);
             y += 124.0;
         } else {
-            let active_view_account = if self.ivars().showing_new_tab.get() {
-                None
-            } else {
-                selected_id
-            };
+            let active_view_account =
+                if self.ivars().showing_new_tab.get() || self.ivars().showing_history.get() {
+                    None
+                } else {
+                    selected_id
+                };
 
             let group_font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightSemibold) };
             let badge_font =
@@ -2228,9 +3575,14 @@ impl AppDelegate {
                     let is_selected = active_view_account == Some(account.id);
                     let slot_pos = grid_slots.iter().position(|id| *id == account.id);
                     let in_visible_grid = is_grid && slot_pos.is_some();
+                    let health = self.ivars().recovery.borrow().health_snapshot(account.id);
 
                     let row_h = 32.0;
-                    let fill = if is_selected {
+                    let fill = if health.needs_attention {
+                        NSColor::systemRedColor().colorWithAlphaComponent(0.14)
+                    } else if health.is_reconnecting {
+                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.14)
+                    } else if is_selected {
                         NSColor::controlAccentColor().colorWithAlphaComponent(0.18)
                     } else if in_visible_grid {
                         NSColor::controlAccentColor().colorWithAlphaComponent(0.08)
@@ -2248,7 +3600,17 @@ impl AppDelegate {
                         &fill,
                         6.0,
                     );
-                    if is_selected {
+                    if health.needs_attention {
+                        row_box.setBorderWidth(1.0);
+                        row_box.setBorderColor(
+                            &NSColor::systemRedColor().colorWithAlphaComponent(0.6),
+                        );
+                    } else if health.is_reconnecting {
+                        row_box.setBorderWidth(1.0);
+                        row_box.setBorderColor(
+                            &NSColor::systemOrangeColor().colorWithAlphaComponent(0.6),
+                        );
+                    } else if is_selected {
                         row_box.setBorderWidth(1.0);
                         row_box.setBorderColor(
                             &NSColor::controlAccentColor().colorWithAlphaComponent(0.55),
@@ -2264,11 +3626,26 @@ impl AppDelegate {
                     } else {
                         row_w - 54.0
                     };
-                    let prefix = if account.is_active { "●" } else { "○" };
-                    let suffix = if account.is_active {
-                        ""
+                    let prefix = health_prefix(&health.state, account.is_active);
+                    let suffix = if !account.is_active {
+                        " (encerrada)".to_string()
                     } else {
-                        " (encerrada)"
+                        match &health.state {
+                            SessionHealthState::Reconnecting {
+                                attempt,
+                                max_attempts,
+                                ..
+                            } => format!(" ({attempt}/{max_attempts})"),
+                            SessionHealthState::AttentionRequired {
+                                kind: AttentionKind::LoginRequired,
+                                ..
+                            } => " (login)".to_string(),
+                            SessionHealthState::AttentionRequired {
+                                kind: AttentionKind::ReconnectExhausted,
+                                ..
+                            } => " (atenção)".to_string(),
+                            _ => String::new(),
+                        }
                     };
                     let title = format!("{prefix} {}{suffix}", account.account_name);
 
@@ -2289,9 +3666,23 @@ impl AppDelegate {
                     }
                     if !account.is_active {
                         select_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                    } else if health.needs_attention {
+                        select_btn.setContentTintColor(Some(&NSColor::systemRedColor()));
+                    } else if health.is_reconnecting {
+                        select_btn.setContentTintColor(Some(&NSColor::systemOrangeColor()));
                     }
                     let short_uuid = &account.data_store_uuid.simple().to_string()[..8];
-                    let acc_tip = format!("{} — perfil {}", account.url, short_uuid);
+                    let acc_tip = if let Some(reason) = health.state.reason() {
+                        format!(
+                            "{} — {} ({}) · perfil {}",
+                            account.url, health.display_label, reason, short_uuid
+                        )
+                    } else {
+                        format!(
+                            "{} — {} · perfil {}",
+                            account.url, health.display_label, short_uuid
+                        )
+                    };
                     select_btn.setToolTip(Some(&NSString::from_str(&acc_tip)));
                     row_box.addSubview(&select_btn);
                     sidebar_focus_buttons.push(select_btn);
@@ -2377,8 +3768,11 @@ impl AppDelegate {
             sidebar
                 .focus_mode_button
                 .setNextKeyView(Some(&sidebar.grid_mode_button));
+            sidebar
+                .grid_mode_button
+                .setNextKeyView(Some(&sidebar.history_button));
             if let Some(first_btn) = sidebar_focus_buttons.first() {
-                sidebar.grid_mode_button.setNextKeyView(Some(first_btn));
+                sidebar.history_button.setNextKeyView(Some(first_btn));
                 for pair in sidebar_focus_buttons.windows(2) {
                     pair[0].setNextKeyView(Some(&pair[1]));
                 }
@@ -2387,7 +3781,7 @@ impl AppDelegate {
                 }
             } else {
                 sidebar
-                    .grid_mode_button
+                    .history_button
                     .setNextKeyView(Some(&sidebar.add_button));
             }
         }
@@ -2412,11 +3806,43 @@ impl AppDelegate {
         let Some(grid_tiles) = self.ivars().grid_tiles.get() else {
             return;
         };
+        let history = self.ivars().history_controls.get();
 
         let bounds = main_area.bounds();
         game_container.setFrame(bounds);
         grid_backdrop.setFrame(game_container.bounds());
         new_tab.overlay.setFrame(bounds);
+        if let Some(hist) = history {
+            hist.overlay.setFrame(bounds);
+            let w = bounds.size.width.max(400.0);
+            let h = bounds.size.height.max(300.0);
+            let header_h = 68.0;
+            let notif_h = 46.0;
+            hist.header_bar.setFrame(NSRect::new(
+                NSPoint::new(0.0, h - header_h),
+                NSSize::new(w, header_h),
+            ));
+            hist.reevaluate_button.setFrame(NSRect::new(
+                NSPoint::new(w - 266.0, 20.0),
+                NSSize::new(134.0, 28.0),
+            ));
+            hist.close_button.setFrame(NSRect::new(
+                NSPoint::new(w - 124.0, 20.0),
+                NSSize::new(106.0, 28.0),
+            ));
+            hist.notification_banner.setFrame(NSRect::new(
+                NSPoint::new(18.0, h - header_h - notif_h - 10.0),
+                NSSize::new((w - 36.0).max(200.0), notif_h),
+            ));
+            hist.notification_label.setFrame(NSRect::new(
+                NSPoint::new(12.0, 6.0),
+                NSSize::new((w - 60.0).max(160.0), notif_h - 12.0),
+            ));
+            hist.scroll_view.setFrame(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(w, (h - header_h - notif_h - 22.0).max(120.0)),
+            ));
+        }
 
         let card_x = ((bounds.size.width - NEW_TAB_CARD_WIDTH) * 0.5).max(20.0);
         let card_y = ((bounds.size.height - NEW_TAB_CARD_HEIGHT) * 0.5).max(20.0);
@@ -2439,11 +3865,12 @@ impl AppDelegate {
 
         let window_state = self.ivars().window_state.get();
         let showing_new_tab = self.ivars().showing_new_tab.get();
+        let showing_history = self.ivars().showing_history.get();
         let view_mode = self.ivars().view_mode.get();
 
         let visibility_plan = compute_webview_visibility(
             window_state,
-            showing_new_tab,
+            showing_new_tab || showing_history,
             view_mode,
             &active_accounts,
             selected_id,
@@ -2458,6 +3885,31 @@ impl AppDelegate {
 
         if showing_new_tab {
             new_tab.overlay.setHidden(false);
+            if let Some(hist) = history {
+                hist.overlay.setHidden(true);
+            }
+            game_container.setHidden(true);
+            grid_backdrop.setHidden(true);
+            for tile in grid_tiles {
+                tile.container.setHidden(true);
+            }
+            for entry in webviews.values() {
+                entry.webview.setHidden(true);
+            }
+            return;
+        }
+
+        if showing_history {
+            new_tab.overlay.setHidden(true);
+            if let Some(hist) = history {
+                hist.overlay.setHidden(false);
+                hist.close_button
+                    .setTitle(&NSString::from_str(if has_active_game {
+                        "Voltar ao jogo"
+                    } else {
+                        "Nova aba"
+                    }));
+            }
             game_container.setHidden(true);
             grid_backdrop.setHidden(true);
             for tile in grid_tiles {
@@ -2470,6 +3922,9 @@ impl AppDelegate {
         }
 
         new_tab.overlay.setHidden(true);
+        if let Some(hist) = history {
+            hist.overlay.setHidden(true);
+        }
         game_container.setHidden(false);
 
         match view_mode {
@@ -2518,11 +3973,18 @@ impl AppDelegate {
                         (grid_ids.get(slot_idx), geoms.get(slot_idx))
                     {
                         let is_selected = selected_id == Some(acc_id);
+                        let health = self.ivars().recovery.borrow().health_snapshot(acc_id);
                         let tile_ns_rect = to_ns_rect(geom.tile_frame);
                         tile.container.setFrame(tile_ns_rect);
                         tile.container.setHidden(!window_is_visible);
 
-                        if is_selected {
+                        if health.needs_attention {
+                            tile.container.setBorderWidth(1.5);
+                            tile.container.setBorderColor(&NSColor::systemRedColor());
+                        } else if health.is_reconnecting {
+                            tile.container.setBorderWidth(1.5);
+                            tile.container.setBorderColor(&NSColor::systemOrangeColor());
+                        } else if is_selected {
                             tile.container.setBorderWidth(1.5);
                             tile.container
                                 .setBorderColor(&NSColor::controlAccentColor());
@@ -2554,14 +4016,31 @@ impl AppDelegate {
                             NSSize::new(focus_w, 22.0),
                         ));
 
+                        let prefix = health_prefix(&health.state, true);
+                        let status_tag = match &health.state {
+                            SessionHealthState::Reconnecting {
+                                attempt,
+                                max_attempts,
+                                ..
+                            } => format!(" · ↻{attempt}/{max_attempts}"),
+                            SessionHealthState::AttentionRequired {
+                                kind: AttentionKind::LoginRequired,
+                                ..
+                            } => " · Login".to_string(),
+                            SessionHealthState::AttentionRequired {
+                                kind: AttentionKind::ReconnectExhausted,
+                                ..
+                            } => " · Atenção".to_string(),
+                            _ => String::new(),
+                        };
                         let label = if let Some(acc) = accounts_by_id.get(&acc_id) {
                             let game_name = group_names
                                 .get(&acc.group_id)
                                 .map(String::as_str)
                                 .unwrap_or("Jogo");
-                            format!("● {game_name} · {}", acc.account_name)
+                            format!("{prefix} {game_name} · {}{status_tag}", acc.account_name)
                         } else {
-                            format!("● Conta {}", slot_idx + 1)
+                            format!("{prefix} Conta {}{status_tag}", slot_idx + 1)
                         };
                         tile.select_button.setTitle(&NSString::from_str(&label));
                         let title_font = if is_selected {
@@ -2589,6 +4068,8 @@ impl AppDelegate {
         };
         let title = if self.ivars().showing_new_tab.get() {
             "Idle Hub — Nova aba".to_string()
+        } else if self.ivars().showing_history.get() {
+            "Idle Hub — Histórico de sessões".to_string()
         } else {
             let guard = self.ivars().context.borrow();
             let view_mode = self.ivars().view_mode.get();
@@ -2881,6 +4362,18 @@ impl AppDelegate {
             if matches_view(&sb.grid_mode_button) {
                 return "sidebar_grid_button".to_string();
             }
+            if matches_view(&sb.history_button) {
+                return "sidebar_history_button".to_string();
+            }
+        }
+
+        if let Some(hist) = self.ivars().history_controls.get() {
+            if matches_view(&hist.close_button) {
+                return "history_close_button".to_string();
+            }
+            if matches_view(&hist.reevaluate_button) {
+                return "history_reevaluate_button".to_string();
+            }
         }
 
         let is_view: bool = unsafe { msg_send![&responder, isKindOfClass: NSView::class()] };
@@ -3052,6 +4545,117 @@ impl AppDelegate {
                 let _ = envelope
                     .reply_tx
                     .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::OpenHistoryPanel => {
+                self.open_history_panel();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::CloseHistoryPanel => {
+                self.close_history_panel();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::RetrySession { account_id } => {
+                let Ok(uuid) = Uuid::parse_str(&account_id) else {
+                    let _ = envelope
+                        .reply_tx
+                        .send(ControlResponse::err("account_id UUID inválido"));
+                    return;
+                };
+                match self.trigger_manual_retry(uuid) {
+                    Ok(()) => {
+                        let _ = envelope
+                            .reply_tx
+                            .send(ControlResponse::ok(self.build_status_json()));
+                    }
+                    Err(err) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                    }
+                }
+            }
+            ControlCommand::TriggerWake => {
+                let ws = NSWorkspace::sharedWorkspace();
+                let ws_center = ws.notificationCenter();
+                unsafe {
+                    ws_center
+                        .postNotificationName_object(NSWorkspaceDidWakeNotification, Some(&*ws));
+                }
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::TerminateWebContent { account_id } => {
+                let Ok(uuid) = Uuid::parse_str(&account_id) else {
+                    let _ = envelope
+                        .reply_tx
+                        .send(ControlResponse::err("account_id UUID inválido"));
+                    return;
+                };
+                let web_pid: i32 = self
+                    .ivars()
+                    .webviews
+                    .borrow()
+                    .get(&uuid)
+                    .map(|entry| unsafe {
+                        let responds: bool = msg_send![
+                            &entry.webview,
+                            respondsToSelector: sel!(_webProcessIdentifier)
+                        ];
+                        if responds {
+                            msg_send![&entry.webview, _webProcessIdentifier]
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                if web_pid <= 0 {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(
+                        "processo WebContent indisponível para esta conta",
+                    ));
+                    return;
+                }
+                let rc = unsafe { kill(web_pid, SIGKILL_NUM) };
+                if rc != 0 {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(format!(
+                        "falha ao encerrar WebContent PID {web_pid} (rc={rc})"
+                    )));
+                    return;
+                }
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "terminated_pid": web_pid,
+                    "status": self.build_status_json(),
+                })));
+            }
+            ControlCommand::GetHistory { account_id, limit } => {
+                let parsed_acc = match account_id {
+                    Some(raw) => match Uuid::parse_str(&raw) {
+                        Ok(id) => Some(id),
+                        Err(err) => {
+                            let _ = envelope
+                                .reply_tx
+                                .send(ControlResponse::err(format!("account_id inválido: {err}")));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let events = {
+                    let guard = self.ivars().context.borrow();
+                    match guard.as_ref() {
+                        Some(ctx) => ctx
+                            .hub
+                            .list_session_events(parsed_acc, limit.unwrap_or(100))
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    }
+                };
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "events": events,
+                    "notification_status": self.ivars().notifier.borrow().as_ref().map(|n| n.status()),
+                })));
             }
             ControlCommand::SubmitNewTab {
                 url,
@@ -3320,22 +4924,24 @@ impl AppDelegate {
     }
 
     fn build_status_json(&self) -> Value {
-        let (config, groups, selected_id) = {
+        let (config, groups, selected_id, recent_events) = {
             let guard = self.ivars().context.borrow();
             match guard.as_ref() {
                 Some(ctx) => (
                     Some(ctx.config.clone()),
                     ctx.hub.sidebar_groups().unwrap_or_default(),
                     ctx.hub.selected_account_id(),
+                    ctx.hub.list_session_events(None, 50).unwrap_or_default(),
                 ),
-                None => (None, Vec::new(), None),
+                None => (None, Vec::new(), None, Vec::new()),
             }
         };
 
         let webviews = self.ivars().webviews.borrow();
+        let recovery = self.ivars().recovery.borrow();
         let groups_json: Vec<Value> = groups
             .iter()
-            .map(|g| serialize_group_view(g, &webviews))
+            .map(|g| serialize_group_view(g, &webviews, &recovery))
             .collect();
 
         let (window_visible, window_miniaturized) = self
@@ -3377,12 +4983,22 @@ impl AppDelegate {
             })
             .unwrap_or_default();
 
+        let notification_status = self.ivars().notifier.borrow().as_ref().map(|n| n.status());
+
         json!({
             "pid": std::process::id(),
             "db_path": config.as_ref().map(|c| c.db_path.display().to_string()),
             "scheduling_policy": config.as_ref().map(|c| c.scheduling_policy.as_str()),
             "prevent_app_nap": config.as_ref().map(|c| c.prevent_app_nap).unwrap_or(false),
+            "reconnect_backoff_ms": recovery.config().backoff_schedule_ms,
             "activity_assertion_active": self.ivars().activity_token.borrow().is_some(),
+            "workspace_wake_observer_installed": self.ivars().workspace_wake_observer_installed.get(),
+            "wake_reevaluations_count": recovery.wake_reevaluations_count(),
+            "last_wake_at": recovery.last_wake_at(),
+            "attention_count": recovery.attention_count(),
+            "reconnecting_count": recovery.reconnecting_count(),
+            "cancelled_retries_count": recovery.cancelled_retries_count(),
+            "showing_history": self.ivars().showing_history.get(),
             "window_state": self.ivars().window_state.get().as_str(),
             "window_visible": window_visible,
             "window_miniaturized": window_miniaturized,
@@ -3400,6 +5016,8 @@ impl AppDelegate {
             "new_tab_key_view_chain": self.describe_new_tab_key_view_chain(),
             "new_tab_error": self.ivars().new_tab_error.borrow().clone(),
             "sidebar_notice": self.ivars().sidebar_notice.borrow().clone(),
+            "notification_status": notification_status,
+            "recent_events": recent_events,
             "sidebar_groups": groups_json,
         })
     }
@@ -3408,12 +5026,14 @@ impl AppDelegate {
 fn serialize_group_view(
     group_view: &GameGroupView,
     webviews: &HashMap<Uuid, ActiveWebView>,
+    recovery: &RecoveryManager,
 ) -> Value {
     let accounts_json: Vec<Value> = group_view
         .accounts
         .iter()
         .map(|acc| {
             let wv = webviews.get(&acc.id);
+            let health = recovery.health_snapshot(acc.id);
             let (
                 has_webview,
                 webview_instance_id,
@@ -3467,6 +5087,16 @@ fn serialize_group_view(
                 "webview_hidden": webview_hidden,
                 "webview_frame": webview_frame,
                 "web_content_pid": web_pid,
+                "health_state": health.status_key,
+                "health_label": health.display_label,
+                "attention_kind": health.state.attention_kind().map(|k| k.as_str()),
+                "needs_attention": health.needs_attention,
+                "is_reconnecting": health.is_reconnecting,
+                "reconnect_attempt": health.attempt,
+                "reconnect_max_attempts": health.max_attempts,
+                "next_retry_delay_ms": health.next_retry_delay_ms,
+                "last_error": health.last_error,
+                "last_http_status": health.last_http_status,
             })
         })
         .collect();
@@ -3508,6 +5138,7 @@ fn macos_keycode_for_key(key: &str) -> u16 {
         "v" => 9,
         "w" => 13,
         "x" => 7,
+        "y" => 16,
         "z" => 6,
         "1" => 18,
         "2" => 19,
@@ -3604,6 +5235,229 @@ fn to_wk_scheduling_policy(policy: SchedulingPolicy) -> WKInactiveSchedulingPoli
         SchedulingPolicy::Throttle => WKInactiveSchedulingPolicy::Throttle,
         SchedulingPolicy::Suspend => WKInactiveSchedulingPolicy::Suspend,
     }
+}
+
+fn health_prefix(state: &SessionHealthState, is_active: bool) -> &'static str {
+    if !is_active {
+        return "○";
+    }
+    match state {
+        SessionHealthState::Closed => "○",
+        SessionHealthState::Connecting => "◔",
+        SessionHealthState::Active => "●",
+        SessionHealthState::Reconnecting { .. } => "↻",
+        SessionHealthState::AttentionRequired { .. } => "⚠",
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_unix_time_utc_short(ts: i64) -> String {
+    let secs_in_day = ts.rem_euclid(86_400);
+    let h = secs_in_day / 3_600;
+    let m = (secs_in_day % 3_600) / 60;
+    let s = secs_in_day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+const AUTH_INSPECT_JS: &str = r#"(() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'));
+  const visiblePw = pwInputs.filter(isVisible);
+  const hasVisiblePassword = visiblePw.length > 0;
+  let hasLoginFormContext = false;
+  if (hasVisiblePassword) {
+    const loginRe = /(login|log in|sign in|signin|entrar|acessar|autentica|password|senha|session|sess[aã]o|account|conta)/i;
+    hasLoginFormContext = visiblePw.some((el) => {
+      const form = el.closest('form, [role="dialog"], .login, .auth, main, body');
+      const txt = form ? (form.innerText || '').slice(0, 600) : '';
+      const action = form && form.getAttribute ? (form.getAttribute('action') || '') : '';
+      const hasUserInput = form
+        ? Boolean(form.querySelector('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[name*="login" i]'))
+        : false;
+      return hasUserInput || loginRe.test(txt) || loginRe.test(action) || loginRe.test(document.title || '');
+    });
+  }
+  const alertNodes = Array.from(
+    document.querySelectorAll('h1, h2, [role="alert"], .alert, .error, .session-expired, [data-session-state]')
+  );
+  const alertTexts = [];
+  for (const node of alertNodes.slice(0, 20)) {
+    if (isVisible(node)) {
+      const t = (node.innerText || node.textContent || '').trim();
+      if (t) alertTexts.push(t.slice(0, 160));
+    }
+  }
+  const explicitState =
+    (document.documentElement && document.documentElement.getAttribute('data-session-state')) ||
+    (document.body && document.body.getAttribute('data-session-state')) ||
+    (document.querySelector('meta[name="idle-hub-session-state"]') &&
+      document.querySelector('meta[name="idle-hub-session-state"]').getAttribute('content')) ||
+    null;
+  return JSON.stringify({
+    current_url: location.href,
+    has_visible_password_input: hasVisiblePassword,
+    has_login_form_context: hasLoginFormContext,
+    page_title: (document.title || '').slice(0, 200),
+    visible_alert_text: alertTexts.join(' | ').slice(0, 500),
+    explicit_session_state: explicitState
+  });
+})()"#;
+
+const WAKE_HEALTH_PROBE_JS: &str = r#"
+const controller = new AbortController();
+const timeoutId = setTimeout(() => controller.abort(), 5000);
+let fetchStatus = null;
+let finalUrl = location.href;
+let fetchError = null;
+try {
+  const resp = await fetch(location.href, {
+    method: 'GET',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'follow',
+    signal: controller.signal
+  });
+  fetchStatus = resp.status;
+  finalUrl = resp.url || location.href;
+  if (resp.body && typeof resp.body.cancel === 'function') {
+    try { await resp.body.cancel(); } catch (_) {}
+  }
+} catch (err) {
+  fetchError = String(err && err.message ? err.message : err);
+} finally {
+  clearTimeout(timeoutId);
+}
+const isVisible = (el) => {
+  if (!el) return false;
+  const style = window.getComputedStyle(el);
+  if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    return false;
+  }
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+};
+const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'));
+const visiblePw = pwInputs.filter(isVisible);
+const hasVisiblePassword = visiblePw.length > 0;
+let hasLoginFormContext = false;
+if (hasVisiblePassword) {
+  const loginRe = /(login|log in|sign in|signin|entrar|acessar|autentica|password|senha|session|sess[aã]o|account|conta)/i;
+  hasLoginFormContext = visiblePw.some((el) => {
+    const form = el.closest('form, [role="dialog"], .login, .auth, main, body');
+    const txt = form ? (form.innerText || '').slice(0, 600) : '';
+    const action = form && form.getAttribute ? (form.getAttribute('action') || '') : '';
+    const hasUserInput = form
+      ? Boolean(form.querySelector('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[name*="login" i]'))
+      : false;
+    return hasUserInput || loginRe.test(txt) || loginRe.test(action) || loginRe.test(document.title || '');
+  });
+}
+const alertNodes = Array.from(
+  document.querySelectorAll('h1, h2, [role="alert"], .alert, .error, .session-expired, [data-session-state]')
+);
+const alertTexts = [];
+for (const node of alertNodes.slice(0, 20)) {
+  if (isVisible(node)) {
+    const t = (node.innerText || node.textContent || '').trim();
+    if (t) alertTexts.push(t.slice(0, 160));
+  }
+}
+const explicitState =
+  (document.documentElement && document.documentElement.getAttribute('data-session-state')) ||
+  (document.body && document.body.getAttribute('data-session-state')) ||
+  (document.querySelector('meta[name="idle-hub-session-state"]') &&
+    document.querySelector('meta[name="idle-hub-session-state"]').getAttribute('content')) ||
+  null;
+return JSON.stringify({
+  fetch_status: fetchStatus,
+  final_url: finalUrl,
+  fetch_error: fetchError,
+  dom: {
+    current_url: finalUrl,
+    has_visible_password_input: hasVisiblePassword,
+    has_login_form_context: hasLoginFormContext,
+    page_title: (document.title || '').slice(0, 200),
+    visible_alert_text: alertTexts.join(' | ').slice(0, 500),
+    explicit_session_state: explicitState
+  }
+});
+"#;
+
+fn parse_js_auth_snapshot(result: *mut AnyObject) -> Option<PageAuthSnapshot> {
+    if result.is_null() {
+        return None;
+    }
+    let obj_ref = unsafe { &*result };
+    let desc: Retained<NSString> = unsafe { msg_send![obj_ref, description] };
+    serde_json::from_str::<PageAuthSnapshot>(&desc.to_string()).ok()
+}
+
+fn evaluate_wake_probe_js_result(
+    result: *mut AnyObject,
+    original_url: &str,
+    had_healthy_load: bool,
+) -> WakeProbeResult {
+    if result.is_null() {
+        return WakeProbeResult::Failed("Sonda de retomada retornou vazio".to_string());
+    }
+    let obj_ref = unsafe { &*result };
+    let desc: Retained<NSString> = unsafe { msg_send![obj_ref, description] };
+    let Ok(parsed) = serde_json::from_str::<Value>(&desc.to_string()) else {
+        return WakeProbeResult::Failed("Resposta inválida da sonda de retomada".to_string());
+    };
+
+    if let Some(err) = parsed.get("fetch_error").and_then(Value::as_str) {
+        if !err.is_empty() {
+            return WakeProbeResult::Failed(format!(
+                "Conectividade indisponível ao acordar: {err}"
+            ));
+        }
+    }
+
+    let fetch_status = parsed
+        .get("fetch_status")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok());
+
+    if fetch_status == Some(401) {
+        return WakeProbeResult::LoginRequired(LoginRequiredReason::HttpUnauthorized);
+    }
+
+    if let Some(status) = fetch_status {
+        if is_recoverable_http_status(status) {
+            return WakeProbeResult::Failed(format!("HTTP {status} após retomada"));
+        }
+    }
+
+    let mut dom_snapshot = parsed
+        .get("dom")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<PageAuthSnapshot>(v).ok())
+        .unwrap_or_default();
+    if let Some(final_url) = parsed.get("final_url").and_then(Value::as_str) {
+        dom_snapshot.current_url = final_url.to_string();
+    }
+    dom_snapshot.http_status = fetch_status;
+
+    if let Some(reason) = detect_login_required(original_url, had_healthy_load, &dom_snapshot) {
+        return WakeProbeResult::LoginRequired(reason);
+    }
+
+    WakeProbeResult::Healthy
 }
 
 pub fn run(config: AppConfig) -> Result<(), String> {

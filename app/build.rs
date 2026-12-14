@@ -13,5 +13,6 @@ fn main() {
             "cargo:rustc-link-arg-bin=idle-hub=-Wl,-sectcreate,__TEXT,__info_plist,{}",
             info_plist.display()
         );
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
     }
 }

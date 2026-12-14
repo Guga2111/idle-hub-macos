@@ -785,7 +785,10 @@ def run_validation(binary: Path) -> dict[str, Any]:
         )
         vm_row = conn.execute("SELECT value FROM app_state WHERE key='view_mode'").fetchone()
         conn.close()
-        assert_true(tables == ["account_profiles", "app_state", "game_groups"], f"Tabelas inesperadas: {tables}")
+        assert_true(
+            tables == ["account_profiles", "app_state", "game_groups", "session_events"],
+            f"Tabelas inesperadas: {tables}",
+        )
         assert_true(vm_row == ("grid",), f"view_mode não persistido no SQLite: {vm_row}")
 
         print("\n=== [RUN 2] Restauração do modo Grade após reinício e encerramento via ⌘Q ===")

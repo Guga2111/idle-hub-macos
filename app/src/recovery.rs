@@ -1,0 +1,1533 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+use uuid::Uuid;
+
+use crate::config::DEFAULT_RECONNECT_BACKOFF_MS;
+use crate::model::{
+    AccountProfile, AttentionKind, NewSessionEvent, SessionEventKind, SessionHealthState,
+};
+use crate::notifications::{NotificationKind, NotificationRequest};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryConfig {
+    pub backoff_schedule_ms: Vec<u64>,
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            backoff_schedule_ms: DEFAULT_RECONNECT_BACKOFF_MS.to_vec(),
+        }
+    }
+}
+
+impl RecoveryConfig {
+    pub fn new(backoff_schedule_ms: Vec<u64>) -> Self {
+        if backoff_schedule_ms.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                backoff_schedule_ms,
+            }
+        }
+    }
+
+    pub fn max_attempts(&self) -> u32 {
+        self.backoff_schedule_ms.len() as u32
+    }
+
+    /// Retorna o atraso em ms para uma tentativa 1-based (`attempt = 1..=max_attempts`).
+    pub fn delay_for_attempt(&self, attempt: u32) -> Option<u64> {
+        let idx = attempt.checked_sub(1)? as usize;
+        self.backoff_schedule_ms.get(idx).copied()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationErrorClass {
+    Ignored,
+    Recoverable(String),
+}
+
+/// Classifica erros do `WKNavigationDelegate` (`didFailProvisionalNavigation` / `didFailNavigation`).
+///
+/// Erros de cancelamento normal (`NSURLErrorCancelled = -999` e
+/// `WebKitErrorFrameLoadInterruptedByPolicyChange = 102`) não representam quedas da sessão.
+pub fn classify_wk_navigation_error(
+    domain: &str,
+    code: i64,
+    description: &str,
+) -> NavigationErrorClass {
+    if domain == "NSURLErrorDomain" && code == -999 {
+        return NavigationErrorClass::Ignored;
+    }
+    if domain == "WebKitErrorDomain" && code == 102 {
+        return NavigationErrorClass::Ignored;
+    }
+    let trimmed = description.trim();
+    let summary = if trimmed.is_empty() {
+        format!("{domain} ({code})")
+    } else {
+        format!("{trimmed} ({domain} {code})")
+    };
+    NavigationErrorClass::Recoverable(summary)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    ProvisionalNavigation,
+    Navigation,
+    WebContentProcessTerminated,
+    HttpServerError(u16),
+    WakeCheckFailed,
+}
+
+impl FailureKind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::ProvisionalNavigation => "Falha ao iniciar carregamento",
+            Self::Navigation => "Falha durante carregamento",
+            Self::WebContentProcessTerminated => "Processo WebContent encerrado inesperadamente",
+            Self::HttpServerError(_) => "Erro HTTP do servidor",
+            Self::WakeCheckFailed => "Falha detectada ao acordar da suspensão",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginRequiredReason {
+    HttpUnauthorized,
+    LoginRouteRedirect { sanitized_path: String },
+    ExpiredSessionPage { indicator: String },
+    PasswordFormAppeared,
+}
+
+impl LoginRequiredReason {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::HttpUnauthorized => "Servidor retornou HTTP 401 — login necessário.".to_string(),
+            Self::LoginRouteRedirect { sanitized_path } => {
+                format!("Redirecionado para rota de login ({sanitized_path}).")
+            }
+            Self::ExpiredSessionPage { indicator } => {
+                format!("Sessão expirada detectada na página ({indicator}).")
+            }
+            Self::PasswordFormAppeared => {
+                "Formulário de login/senha exibido — é preciso entrar novamente.".to_string()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageAuthSnapshot {
+    pub current_url: String,
+    pub http_status: Option<u16>,
+    pub has_visible_password_input: bool,
+    pub has_login_form_context: bool,
+    pub page_title: String,
+    pub visible_alert_text: String,
+    pub explicit_session_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeProbeResult {
+    Healthy,
+    LoginRequired(LoginRequiredReason),
+    Failed(String),
+}
+
+/// Remove query string e fragmento de uma URL antes de gravá-la em histórico local ou notificações.
+pub fn sanitize_url_for_history(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(url) => {
+            let path = url.path();
+            if path.is_empty() {
+                "/".to_string()
+            } else {
+                path.to_string()
+            }
+        }
+        Err(_) => "/".to_string(),
+    }
+}
+
+pub fn is_recoverable_http_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..=599).contains(&status)
+}
+
+pub fn is_login_route_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url) else {
+        return false;
+    };
+    let path_lower = url.path().to_ascii_lowercase();
+    let segments: Vec<&str> = path_lower
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+
+    if segments.iter().any(|seg| {
+        matches!(
+            *seg,
+            "login" | "signin" | "sign-in" | "log-in" | "reauth" | "session-expired"
+        )
+    }) {
+        return true;
+    }
+
+    if path_lower.contains("/auth/login")
+        || path_lower.contains("/session/expired")
+        || path_lower.contains("/oauth/authorize")
+        || path_lower.contains("/sso/login")
+    {
+        return true;
+    }
+
+    if let Some(query) = url.query() {
+        let q = query.to_ascii_lowercase();
+        if q.contains("session_expired")
+            || q.contains("login_required")
+            || q.contains("reauth=1")
+            || q.contains("reauth=true")
+            || q.contains("expired=1")
+            || q.contains("expired=true")
+            || q.contains("reason=session_expired")
+            || q.contains("reason=expired")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Detecta se a página atual indica necessidade de novo login sem causar falsos positivos
+/// em jogos públicos (ex.: Evolve Idle, Trimps) nem expor comandos internos do hub.
+pub fn detect_login_required(
+    original_url: &str,
+    had_healthy_load: bool,
+    snapshot: &PageAuthSnapshot,
+) -> Option<LoginRequiredReason> {
+    if snapshot.http_status == Some(401) {
+        return Some(LoginRequiredReason::HttpUnauthorized);
+    }
+
+    if let Some(explicit) = snapshot.explicit_session_state.as_deref() {
+        if explicit.trim().eq_ignore_ascii_case("login_required")
+            || explicit.trim().eq_ignore_ascii_case("session_expired")
+        {
+            return Some(LoginRequiredReason::ExpiredSessionPage {
+                indicator: explicit.trim().to_string(),
+            });
+        }
+    }
+
+    let combined_text = format!(
+        "{} {}",
+        snapshot.page_title.to_ascii_lowercase(),
+        snapshot.visible_alert_text.to_ascii_lowercase()
+    );
+    const EXPIRED_PHRASES: &[&str] = &[
+        "session expired",
+        "sessão expirada",
+        "sessao expirada",
+        "login required",
+        "faça login novamente",
+        "faca login novamente",
+        "entrar novamente",
+        "please sign in again",
+        "your session has expired",
+        "sua sessão expirou",
+        "sua sessao expirou",
+    ];
+    for phrase in EXPIRED_PHRASES {
+        if combined_text.contains(phrase) {
+            return Some(LoginRequiredReason::ExpiredSessionPage {
+                indicator: (*phrase).to_string(),
+            });
+        }
+    }
+
+    let current_is_login_route = is_login_route_url(&snapshot.current_url);
+    let original_is_login_route = is_login_route_url(original_url);
+
+    if current_is_login_route && (!original_is_login_route || had_healthy_load) {
+        return Some(LoginRequiredReason::LoginRouteRedirect {
+            sanitized_path: sanitize_url_for_history(&snapshot.current_url),
+        });
+    }
+
+    if snapshot.has_visible_password_input
+        && snapshot.has_login_form_context
+        && (had_healthy_load || !original_is_login_route)
+    {
+        return Some(LoginRequiredReason::PasswordFormAppeared);
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryAction {
+    ScheduleRetry {
+        account_id: Uuid,
+        token: u64,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+    },
+    CancelTimer {
+        account_id: Uuid,
+    },
+    ReloadSession {
+        account_id: Uuid,
+        attempt: u32,
+        max_attempts: u32,
+    },
+    ProbeSessionHealth {
+        account_id: Uuid,
+    },
+    RecordEvent(NewSessionEvent),
+    EmitNotification(NotificationRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHealthSnapshot {
+    pub account_id: Uuid,
+    pub state: SessionHealthState,
+    pub status_key: String,
+    pub display_label: String,
+    pub needs_attention: bool,
+    pub is_reconnecting: bool,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub next_retry_delay_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_http_status: Option<u16>,
+    pub had_healthy_load: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SessionRuntime {
+    account_id: Uuid,
+    game_name: String,
+    account_name: String,
+    original_url: String,
+    data_store_uuid: Uuid,
+    state: SessionHealthState,
+    attempt_count: u32,
+    waiting_for_timer: bool,
+    in_flight_attempt: bool,
+    timer_token: u64,
+    had_healthy_load: bool,
+    last_error: Option<String>,
+    last_http_status: Option<u16>,
+    next_retry_delay_ms: Option<u64>,
+}
+
+impl SessionRuntime {
+    fn make_event(
+        &self,
+        event_kind: SessionEventKind,
+        detail: impl Into<String>,
+        attempt_number: Option<u32>,
+        max_attempts: Option<u32>,
+        backoff_ms: Option<u64>,
+        now: i64,
+    ) -> NewSessionEvent {
+        NewSessionEvent {
+            account_id: self.account_id,
+            game_name: self.game_name.clone(),
+            account_name: self.account_name.clone(),
+            data_store_uuid: self.data_store_uuid,
+            event_kind,
+            detail: detail.into(),
+            attempt_number,
+            max_attempts,
+            backoff_ms,
+            created_at: now,
+        }
+    }
+
+    fn snapshot(&self, max_attempts: u32) -> SessionHealthSnapshot {
+        SessionHealthSnapshot {
+            account_id: self.account_id,
+            state: self.state.clone(),
+            status_key: self.state.status_key().to_string(),
+            display_label: self.state.display_label(),
+            needs_attention: self.state.needs_attention(),
+            is_reconnecting: self.state.is_reconnecting(),
+            attempt: self.attempt_count,
+            max_attempts,
+            next_retry_delay_ms: self.next_retry_delay_ms,
+            last_error: self.last_error.clone(),
+            last_http_status: self.last_http_status,
+            had_healthy_load: self.had_healthy_load,
+        }
+    }
+}
+
+pub struct RecoveryManager {
+    config: RecoveryConfig,
+    sessions: HashMap<Uuid, SessionRuntime>,
+    cancelled_retries_count: u64,
+    wake_reevaluations_count: u64,
+    last_wake_at: Option<i64>,
+}
+
+impl RecoveryManager {
+    pub fn new(config: RecoveryConfig) -> Self {
+        Self {
+            config,
+            sessions: HashMap::new(),
+            cancelled_retries_count: 0,
+            wake_reevaluations_count: 0,
+            last_wake_at: None,
+        }
+    }
+
+    pub fn config(&self) -> &RecoveryConfig {
+        &self.config
+    }
+
+    pub fn cancelled_retries_count(&self) -> u64 {
+        self.cancelled_retries_count
+    }
+
+    pub fn wake_reevaluations_count(&self) -> u64 {
+        self.wake_reevaluations_count
+    }
+
+    pub fn last_wake_at(&self) -> Option<i64> {
+        self.last_wake_at
+    }
+
+    pub fn register_active_session(&mut self, account: &AccountProfile, game_name: &str) {
+        if let Some(existing) = self.sessions.get_mut(&account.id) {
+            existing.game_name = game_name.to_string();
+            existing.account_name = account.account_name.clone();
+            existing.original_url = account.url.clone();
+            existing.data_store_uuid = account.data_store_uuid;
+            if existing.state == SessionHealthState::Closed {
+                existing.state = SessionHealthState::Connecting;
+                existing.attempt_count = 0;
+                existing.waiting_for_timer = false;
+                existing.in_flight_attempt = false;
+                existing.had_healthy_load = false;
+                existing.last_error = None;
+                existing.last_http_status = None;
+                existing.next_retry_delay_ms = None;
+                existing.timer_token = existing.timer_token.wrapping_add(1);
+            }
+            return;
+        }
+
+        self.sessions.insert(
+            account.id,
+            SessionRuntime {
+                account_id: account.id,
+                game_name: game_name.to_string(),
+                account_name: account.account_name.clone(),
+                original_url: account.url.clone(),
+                data_store_uuid: account.data_store_uuid,
+                state: SessionHealthState::Connecting,
+                attempt_count: 0,
+                waiting_for_timer: false,
+                in_flight_attempt: false,
+                timer_token: 0,
+                had_healthy_load: false,
+                last_error: None,
+                last_http_status: None,
+                next_retry_delay_ms: None,
+            },
+        );
+    }
+
+    pub fn set_last_http_status(&mut self, account_id: Uuid, status: Option<u16>) {
+        if let Some(rt) = self.sessions.get_mut(&account_id) {
+            rt.last_http_status = status;
+        }
+    }
+
+    pub fn last_http_status(&self, account_id: Uuid) -> Option<u16> {
+        self.sessions
+            .get(&account_id)
+            .and_then(|rt| rt.last_http_status)
+    }
+
+    pub fn had_healthy_load(&self, account_id: Uuid) -> bool {
+        self.sessions
+            .get(&account_id)
+            .is_some_and(|rt| rt.had_healthy_load)
+    }
+
+    pub fn original_url(&self, account_id: Uuid) -> Option<&str> {
+        self.sessions
+            .get(&account_id)
+            .map(|rt| rt.original_url.as_str())
+    }
+
+    pub fn is_session_active(&self, account_id: Uuid) -> bool {
+        self.sessions
+            .get(&account_id)
+            .is_some_and(|rt| rt.state != SessionHealthState::Closed)
+    }
+
+    pub fn health_snapshot(&self, account_id: Uuid) -> SessionHealthSnapshot {
+        let max_attempts = self.config.max_attempts();
+        match self.sessions.get(&account_id) {
+            Some(rt) => rt.snapshot(max_attempts),
+            None => SessionHealthSnapshot {
+                account_id,
+                state: SessionHealthState::Closed,
+                status_key: "closed".to_string(),
+                display_label: "Encerrada".to_string(),
+                needs_attention: false,
+                is_reconnecting: false,
+                attempt: 0,
+                max_attempts,
+                next_retry_delay_ms: None,
+                last_error: None,
+                last_http_status: None,
+                had_healthy_load: false,
+            },
+        }
+    }
+
+    pub fn attention_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|rt| rt.state.needs_attention())
+            .count()
+    }
+
+    pub fn reconnecting_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|rt| rt.state.is_reconnecting())
+            .count()
+    }
+
+    pub fn on_navigation_finished(
+        &mut self,
+        account_id: Uuid,
+        snapshot: &PageAuthSnapshot,
+        now: i64,
+    ) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get(&account_id) else {
+            return Vec::new();
+        };
+        if rt.state == SessionHealthState::Closed {
+            return Vec::new();
+        }
+
+        if let Some(status) = snapshot.http_status {
+            if is_recoverable_http_status(status) {
+                return self.on_recoverable_failure(
+                    account_id,
+                    FailureKind::HttpServerError(status),
+                    format!("HTTP {status}"),
+                    now,
+                );
+            }
+        }
+
+        if let Some(reason) = detect_login_required(&rt.original_url, rt.had_healthy_load, snapshot)
+        {
+            return self.on_login_required(account_id, reason, now);
+        }
+
+        let max_attempts = self.config.max_attempts();
+        let rt = self.sessions.get_mut(&account_id).expect("checked above");
+        let prev_state = rt.state.clone();
+        let prev_attempt = rt.attempt_count;
+        let had_timer = rt.waiting_for_timer;
+
+        rt.state = SessionHealthState::Active;
+        rt.had_healthy_load = true;
+        rt.attempt_count = 0;
+        rt.waiting_for_timer = false;
+        rt.in_flight_attempt = false;
+        rt.next_retry_delay_ms = None;
+        rt.last_error = None;
+        if let Some(status) = snapshot.http_status {
+            rt.last_http_status = Some(status);
+        }
+
+        let mut actions = Vec::new();
+        if had_timer {
+            rt.timer_token = rt.timer_token.wrapping_add(1);
+            actions.push(RecoveryAction::CancelTimer { account_id });
+        }
+
+        match prev_state {
+            SessionHealthState::Reconnecting { .. } => {
+                let attempt_num = prev_attempt.max(1);
+                actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                    SessionEventKind::Recovered,
+                    format!(
+                        "Sessão recuperada automaticamente na tentativa {attempt_num}/{max_attempts} no mesmo perfil."
+                    ),
+                    Some(attempt_num),
+                    Some(max_attempts),
+                    None,
+                    now,
+                )));
+            }
+            SessionHealthState::AttentionRequired {
+                kind: AttentionKind::LoginRequired,
+                ..
+            } => {
+                actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                    SessionEventKind::Recovered,
+                    "Sessão restabelecida após novo login no mesmo perfil.",
+                    None,
+                    None,
+                    None,
+                    now,
+                )));
+            }
+            SessionHealthState::AttentionRequired {
+                kind: AttentionKind::ReconnectExhausted,
+                ..
+            } => {
+                actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                    SessionEventKind::Recovered,
+                    "Sessão restabelecida após intervenção manual ou retomada.",
+                    None,
+                    None,
+                    None,
+                    now,
+                )));
+            }
+            _ => {}
+        }
+
+        actions
+    }
+
+    pub fn on_recoverable_failure(
+        &mut self,
+        account_id: Uuid,
+        failure_kind: FailureKind,
+        detail: impl Into<String>,
+        now: i64,
+    ) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+
+        if rt.state == SessionHealthState::Closed {
+            return Vec::new();
+        }
+
+        // Se já estamos aguardando um timer agendado para uma tentativa, ignora erros secundários
+        // até a tentativa disparar (evita avançar duas vezes pelo mesmo incidente).
+        if rt.waiting_for_timer {
+            return Vec::new();
+        }
+
+        // Não reinicia loop automático se a sessão já esgotou tentativas ou exige login manual.
+        if matches!(rt.state, SessionHealthState::AttentionRequired { .. }) {
+            return Vec::new();
+        }
+
+        let raw_detail = detail.into();
+        let reason = if raw_detail.trim().is_empty() {
+            failure_kind.prefix().to_string()
+        } else {
+            format!("{}: {}", failure_kind.prefix(), raw_detail.trim())
+        };
+
+        let mut actions = Vec::new();
+        let max_attempts = self.config.max_attempts();
+        let is_initial_drop = !rt.in_flight_attempt && rt.attempt_count == 0;
+        rt.in_flight_attempt = false;
+        rt.last_error = Some(reason.clone());
+
+        if is_initial_drop {
+            actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                SessionEventKind::Disconnected,
+                reason.clone(),
+                None,
+                Some(max_attempts),
+                None,
+                now,
+            )));
+        }
+
+        let next_attempt = rt.attempt_count + 1;
+        if let Some(delay_ms) = self.config.delay_for_attempt(next_attempt) {
+            rt.attempt_count = next_attempt;
+            rt.waiting_for_timer = true;
+            rt.next_retry_delay_ms = Some(delay_ms);
+            rt.timer_token = rt.timer_token.wrapping_add(1);
+            let token = rt.timer_token;
+            rt.state = SessionHealthState::Reconnecting {
+                attempt: next_attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            };
+            actions.push(RecoveryAction::ScheduleRetry {
+                account_id,
+                token,
+                attempt: next_attempt,
+                max_attempts,
+                delay_ms,
+            });
+        } else {
+            rt.waiting_for_timer = false;
+            rt.next_retry_delay_ms = None;
+            rt.timer_token = rt.timer_token.wrapping_add(1);
+            rt.state = SessionHealthState::AttentionRequired {
+                kind: AttentionKind::ReconnectExhausted,
+                reason: reason.clone(),
+            };
+            let exhausted_msg = format!(
+                "Tentativas automáticas esgotadas ({max_attempts}/{max_attempts}): {reason}"
+            );
+            actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                SessionEventKind::ReconnectExhausted,
+                exhausted_msg.clone(),
+                Some(max_attempts),
+                Some(max_attempts),
+                None,
+                now,
+            )));
+            actions.push(RecoveryAction::EmitNotification(NotificationRequest {
+                account_id: rt.account_id,
+                game_name: rt.game_name.clone(),
+                account_name: rt.account_name.clone(),
+                data_store_uuid: rt.data_store_uuid,
+                kind: NotificationKind::ReconnectExhausted,
+                title: "Idle Hub — Atenção necessária".to_string(),
+                subtitle: format!("{} · {}", rt.game_name, rt.account_name),
+                body: format!(
+                    "Não foi possível reconectar após {max_attempts} tentativas automáticas. Abra a conta para verificar."
+                ),
+                created_at: now,
+            }));
+        }
+
+        actions
+    }
+
+    pub fn on_retry_timer_fired(
+        &mut self,
+        account_id: Uuid,
+        token: u64,
+        now: i64,
+    ) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+
+        // Cancela silenciosamente se a sessão foi encerrada ou o token ficou obsoleto.
+        if rt.state == SessionHealthState::Closed
+            || !rt.waiting_for_timer
+            || rt.timer_token != token
+        {
+            return Vec::new();
+        }
+
+        let max_attempts = self.config.max_attempts();
+        let attempt = rt.attempt_count;
+        let delay_ms = rt.next_retry_delay_ms;
+
+        rt.waiting_for_timer = false;
+        rt.in_flight_attempt = true;
+        rt.next_retry_delay_ms = None;
+
+        let detail = match delay_ms {
+            Some(ms) => format!(
+                "Tentativa automática {attempt}/{max_attempts} após espera de {} no mesmo perfil.",
+                format_backoff_duration(ms)
+            ),
+            None => format!("Tentativa automática {attempt}/{max_attempts} no mesmo perfil."),
+        };
+
+        vec![
+            RecoveryAction::RecordEvent(rt.make_event(
+                SessionEventKind::ReconnectAttempt,
+                detail,
+                Some(attempt),
+                Some(max_attempts),
+                delay_ms,
+                now,
+            )),
+            RecoveryAction::ReloadSession {
+                account_id,
+                attempt,
+                max_attempts,
+            },
+        ]
+    }
+
+    pub fn on_login_required(
+        &mut self,
+        account_id: Uuid,
+        reason: LoginRequiredReason,
+        now: i64,
+    ) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+        if rt.state == SessionHealthState::Closed {
+            return Vec::new();
+        }
+
+        let already_login_required = matches!(
+            rt.state,
+            SessionHealthState::AttentionRequired {
+                kind: AttentionKind::LoginRequired,
+                ..
+            }
+        );
+
+        let had_timer = rt.waiting_for_timer;
+        let reason_text = reason.describe();
+
+        rt.waiting_for_timer = false;
+        rt.in_flight_attempt = false;
+        rt.attempt_count = 0;
+        rt.next_retry_delay_ms = None;
+        rt.timer_token = rt.timer_token.wrapping_add(1);
+        rt.last_error = Some(reason_text.clone());
+        rt.state = SessionHealthState::AttentionRequired {
+            kind: AttentionKind::LoginRequired,
+            reason: reason_text.clone(),
+        };
+
+        let mut actions = Vec::new();
+        if had_timer {
+            actions.push(RecoveryAction::CancelTimer { account_id });
+        }
+
+        if !already_login_required {
+            actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                SessionEventKind::LoginRequired,
+                reason_text.clone(),
+                None,
+                None,
+                None,
+                now,
+            )));
+            actions.push(RecoveryAction::EmitNotification(NotificationRequest {
+                account_id: rt.account_id,
+                game_name: rt.game_name.clone(),
+                account_name: rt.account_name.clone(),
+                data_store_uuid: rt.data_store_uuid,
+                kind: NotificationKind::LoginRequired,
+                title: "Idle Hub — Login necessário".to_string(),
+                subtitle: format!("{} · {}", rt.game_name, rt.account_name),
+                body: format!("É preciso entrar novamente nesta conta. {reason_text}"),
+                created_at: now,
+            }));
+        }
+
+        actions
+    }
+
+    pub fn on_manual_retry(&mut self, account_id: Uuid, now: i64) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+        if rt.state == SessionHealthState::Closed {
+            return Vec::new();
+        }
+
+        let max_attempts = self.config.max_attempts();
+        let had_timer = rt.waiting_for_timer;
+        rt.waiting_for_timer = false;
+        rt.in_flight_attempt = true;
+        rt.attempt_count = 0;
+        rt.next_retry_delay_ms = None;
+        rt.timer_token = rt.timer_token.wrapping_add(1);
+        rt.state = SessionHealthState::Connecting;
+
+        let mut actions = Vec::new();
+        if had_timer {
+            actions.push(RecoveryAction::CancelTimer { account_id });
+        }
+        actions.push(RecoveryAction::RecordEvent(rt.make_event(
+            SessionEventKind::ReconnectAttempt,
+            "Reconexão manual solicitada pelo usuário no mesmo perfil.",
+            Some(1),
+            Some(max_attempts),
+            Some(0),
+            now,
+        )));
+        actions.push(RecoveryAction::ReloadSession {
+            account_id,
+            attempt: 1,
+            max_attempts,
+        });
+        actions
+    }
+
+    pub fn on_session_closed(&mut self, account_id: Uuid, now: i64) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+
+        let had_pending_retry =
+            rt.waiting_for_timer || matches!(rt.state, SessionHealthState::Reconnecting { .. });
+        let pending_attempt = rt.attempt_count;
+        let max_attempts = self.config.max_attempts();
+
+        rt.state = SessionHealthState::Closed;
+        rt.waiting_for_timer = false;
+        rt.in_flight_attempt = false;
+        rt.attempt_count = 0;
+        rt.next_retry_delay_ms = None;
+        rt.timer_token = rt.timer_token.wrapping_add(1);
+
+        let mut actions = Vec::new();
+        if had_pending_retry {
+            self.cancelled_retries_count += 1;
+            actions.push(RecoveryAction::CancelTimer { account_id });
+            actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                SessionEventKind::ReconnectCancelled,
+                format!(
+                    "Tentativa pendente ({pending_attempt}/{max_attempts}) cancelada ao encerrar a sessão."
+                ),
+                Some(pending_attempt),
+                Some(max_attempts),
+                None,
+                now,
+            )));
+        }
+        actions
+    }
+
+    pub fn on_session_deleted(&mut self, account_id: Uuid) -> Vec<RecoveryAction> {
+        if let Some(rt) = self.sessions.remove(&account_id) {
+            if rt.waiting_for_timer || matches!(rt.state, SessionHealthState::Reconnecting { .. }) {
+                self.cancelled_retries_count += 1;
+                return vec![RecoveryAction::CancelTimer { account_id }];
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn on_app_shutdown(&mut self) -> Vec<RecoveryAction> {
+        let mut actions = Vec::new();
+        for rt in self.sessions.values_mut() {
+            let had_pending =
+                rt.waiting_for_timer || matches!(rt.state, SessionHealthState::Reconnecting { .. });
+            rt.state = SessionHealthState::Closed;
+            rt.waiting_for_timer = false;
+            rt.in_flight_attempt = false;
+            rt.next_retry_delay_ms = None;
+            rt.timer_token = rt.timer_token.wrapping_add(1);
+            if had_pending {
+                self.cancelled_retries_count += 1;
+                actions.push(RecoveryAction::CancelTimer {
+                    account_id: rt.account_id,
+                });
+            }
+        }
+        actions
+    }
+
+    /// Reavalia todas as sessões ativas ao acordar da suspensão (`NSWorkspaceDidWakeNotification`).
+    pub fn on_system_wake(&mut self, now: i64) -> Vec<RecoveryAction> {
+        self.wake_reevaluations_count += 1;
+        self.last_wake_at = Some(now);
+
+        let max_attempts = self.config.max_attempts();
+        let mut active_ids: Vec<Uuid> = self
+            .sessions
+            .values()
+            .filter(|rt| rt.state != SessionHealthState::Closed)
+            .map(|rt| rt.account_id)
+            .collect();
+        active_ids.sort();
+
+        let mut actions = Vec::new();
+        for account_id in active_ids {
+            let Some(rt) = self.sessions.get_mut(&account_id) else {
+                continue;
+            };
+
+            actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                SessionEventKind::WakeReevaluation,
+                "Mac acordou da suspensão — reavaliando saúde da sessão ativa.",
+                None,
+                None,
+                None,
+                now,
+            )));
+
+            match rt.state {
+                SessionHealthState::Reconnecting { .. } => {
+                    rt.waiting_for_timer = false;
+                    rt.in_flight_attempt = true;
+                    rt.next_retry_delay_ms = None;
+                    rt.timer_token = rt.timer_token.wrapping_add(1);
+                    let attempt = rt.attempt_count.max(1);
+                    actions.push(RecoveryAction::CancelTimer { account_id });
+                    actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                        SessionEventKind::ReconnectAttempt,
+                        format!(
+                            "Tentativa {attempt}/{max_attempts} disparada imediatamente após retomada da suspensão."
+                        ),
+                        Some(attempt),
+                        Some(max_attempts),
+                        Some(0),
+                        now,
+                    )));
+                    actions.push(RecoveryAction::ReloadSession {
+                        account_id,
+                        attempt,
+                        max_attempts,
+                    });
+                }
+                SessionHealthState::AttentionRequired {
+                    kind: AttentionKind::ReconnectExhausted,
+                    ..
+                } => {
+                    // Após suspensão, a rede pode ter voltado: reinicia verificação limpa.
+                    rt.state = SessionHealthState::Connecting;
+                    rt.attempt_count = 0;
+                    rt.waiting_for_timer = false;
+                    rt.in_flight_attempt = true;
+                    rt.next_retry_delay_ms = None;
+                    rt.timer_token = rt.timer_token.wrapping_add(1);
+                    actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                        SessionEventKind::ReconnectAttempt,
+                        "Reavaliando sessão esgotada após retomada da suspensão.",
+                        Some(1),
+                        Some(max_attempts),
+                        Some(0),
+                        now,
+                    )));
+                    actions.push(RecoveryAction::ReloadSession {
+                        account_id,
+                        attempt: 1,
+                        max_attempts,
+                    });
+                }
+                SessionHealthState::Active
+                | SessionHealthState::Connecting
+                | SessionHealthState::AttentionRequired {
+                    kind: AttentionKind::LoginRequired,
+                    ..
+                } => {
+                    actions.push(RecoveryAction::ProbeSessionHealth { account_id });
+                }
+                SessionHealthState::Closed => {}
+            }
+        }
+
+        actions
+    }
+
+    pub fn on_wake_probe_result(
+        &mut self,
+        account_id: Uuid,
+        result: WakeProbeResult,
+        now: i64,
+    ) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+        if rt.state == SessionHealthState::Closed {
+            return Vec::new();
+        }
+
+        match result {
+            WakeProbeResult::Healthy => {
+                let was_attention =
+                    matches!(rt.state, SessionHealthState::AttentionRequired { .. });
+                rt.state = SessionHealthState::Active;
+                rt.had_healthy_load = true;
+                rt.last_error = None;
+                if was_attention {
+                    vec![RecoveryAction::RecordEvent(rt.make_event(
+                        SessionEventKind::Recovered,
+                        "Sessão confirmada saudável após retomada da suspensão.",
+                        None,
+                        None,
+                        None,
+                        now,
+                    ))]
+                } else {
+                    Vec::new()
+                }
+            }
+            WakeProbeResult::LoginRequired(reason) => {
+                self.on_login_required(account_id, reason, now)
+            }
+            WakeProbeResult::Failed(detail) => {
+                self.on_recoverable_failure(account_id, FailureKind::WakeCheckFailed, detail, now)
+            }
+        }
+    }
+}
+
+pub fn format_backoff_duration(ms: u64) -> String {
+    if ms >= 1_000 && ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else if ms >= 1_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::{NotificationSink, RecordingNotificationSink};
+    use crate::storage::HubStorage;
+    use crate::url_policy::validate_game_url;
+
+    fn make_test_account(url: &str, name: &str) -> AccountProfile {
+        AccountProfile {
+            id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            account_name: name.to_string(),
+            url: url.to_string(),
+            data_store_uuid: Uuid::new_v4(),
+            is_active: true,
+            sort_order: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        }
+    }
+
+    fn healthy_snapshot(url: &str) -> PageAuthSnapshot {
+        PageAuthSnapshot {
+            current_url: url.to_string(),
+            http_status: Some(200),
+            has_visible_password_input: false,
+            has_login_form_context: false,
+            page_title: "Evolve Idle".to_string(),
+            visible_alert_text: String::new(),
+            explicit_session_state: None,
+        }
+    }
+
+    #[test]
+    fn spaced_backoff_retries_and_recovers_reusing_same_profile() {
+        let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
+        let acc = make_test_account("https://game.example.com/play", "Conta 1");
+        mgr.register_active_session(&acc, "Jogo Teste");
+
+        // Carga inicial saudável
+        let init = mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 100);
+        assert!(init.is_empty());
+        assert_eq!(
+            mgr.health_snapshot(acc.id).state,
+            SessionHealthState::Active
+        );
+
+        // Queda controlada -> registra disconnected e agenda tentativa 1 após 2000ms
+        let fail0 = mgr.on_recoverable_failure(
+            acc.id,
+            FailureKind::WebContentProcessTerminated,
+            "processo encerrado",
+            110,
+        );
+        assert_eq!(fail0.len(), 2);
+        assert!(matches!(
+            &fail0[0],
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::Disconnected
+                    && ev.data_store_uuid == acc.data_store_uuid
+        ));
+        let token1 = match &fail0[1] {
+            RecoveryAction::ScheduleRetry {
+                account_id,
+                token,
+                attempt,
+                max_attempts,
+                delay_ms,
+            } => {
+                assert_eq!(*account_id, acc.id);
+                assert_eq!(*attempt, 1);
+                assert_eq!(*max_attempts, 3);
+                assert_eq!(*delay_ms, 2_000);
+                *token
+            }
+            other => panic!("esperado ScheduleRetry, obtido {other:?}"),
+        };
+
+        // Erro duplicado enquanto timer 1 ainda aguarda deve ser ignorado
+        assert!(mgr
+            .on_recoverable_failure(acc.id, FailureKind::Navigation, "duplicado", 111)
+            .is_empty());
+
+        // Timer 1 dispara -> registra reconnect_attempt 1/3 e recarrega mesma sessão
+        let fire1 = mgr.on_retry_timer_fired(acc.id, token1, 112);
+        assert!(matches!(
+            &fire1[0],
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::ReconnectAttempt
+                    && ev.attempt_number == Some(1)
+                    && ev.backoff_ms == Some(2_000)
+        ));
+        assert!(matches!(
+            &fire1[1],
+            RecoveryAction::ReloadSession {
+                account_id,
+                attempt: 1,
+                max_attempts: 3
+            } if *account_id == acc.id
+        ));
+
+        // Tentativa 1 falha -> agenda tentativa 2 após 5000ms (sem duplicar disconnected)
+        let fail1 =
+            mgr.on_recoverable_failure(acc.id, FailureKind::HttpServerError(503), "HTTP 503", 113);
+        assert_eq!(fail1.len(), 1);
+        let token2 = match &fail1[0] {
+            RecoveryAction::ScheduleRetry {
+                attempt: 2,
+                delay_ms: 5_000,
+                token,
+                ..
+            } => *token,
+            other => panic!("esperado ScheduleRetry 2/5000ms, obtido {other:?}"),
+        };
+
+        // Timer 2 dispara e página responde HTTP 200 -> recupera!
+        let fire2 = mgr.on_retry_timer_fired(acc.id, token2, 118);
+        assert!(matches!(
+            &fire2[1],
+            RecoveryAction::ReloadSession { attempt: 2, .. }
+        ));
+
+        let recovered = mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 119);
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(
+            &recovered[0],
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::Recovered
+                    && ev.attempt_number == Some(2)
+                    && ev.data_store_uuid == acc.data_store_uuid
+        ));
+        assert_eq!(
+            mgr.health_snapshot(acc.id).state,
+            SessionHealthState::Active
+        );
+    }
+
+    #[test]
+    fn exhausting_retries_marks_attention_required_and_emits_notification() {
+        let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
+        let mut sink = RecordingNotificationSink::new();
+        let acc = make_test_account("https://game.example.com/play", "Conta 1");
+        mgr.register_active_session(&acc, "Jogo Teste");
+
+        let mut actions = mgr.on_recoverable_failure(
+            acc.id,
+            FailureKind::ProvisionalNavigation,
+            "servidor offline",
+            200,
+        );
+
+        let expected_delays = [2_000u64, 5_000, 15_000];
+        for (idx, expected_delay) in expected_delays.iter().enumerate() {
+            let sched = actions
+                .iter()
+                .find_map(|a| match a {
+                    RecoveryAction::ScheduleRetry {
+                        token,
+                        attempt,
+                        delay_ms,
+                        ..
+                    } => Some((*token, *attempt, *delay_ms)),
+                    _ => None,
+                })
+                .expect("deveria agendar tentativa");
+            assert_eq!(sched.1, (idx + 1) as u32);
+            assert_eq!(sched.2, *expected_delay);
+
+            let _ = mgr.on_retry_timer_fired(acc.id, sched.0, 200 + (idx as i64 + 1) * 10);
+            actions = mgr.on_recoverable_failure(
+                acc.id,
+                FailureKind::ProvisionalNavigation,
+                "servidor continua offline",
+                201 + (idx as i64 + 1) * 10,
+            );
+        }
+
+        // Após a 3a tentativa falhar, deve esgotar tentativas e disparar notificação (sem 4a tentativa)
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, RecoveryAction::ScheduleRetry { .. })),
+            "não deve agendar tentativa extra após esgotamento"
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::ReconnectExhausted
+        )));
+
+        for action in &actions {
+            if let RecoveryAction::EmitNotification(req) = action {
+                sink.dispatch(req);
+            }
+        }
+        assert_eq!(sink.records().len(), 1);
+        assert_eq!(sink.records()[0].kind, NotificationKind::ReconnectExhausted);
+
+        let snap = mgr.health_snapshot(acc.id);
+        assert!(snap.needs_attention);
+        assert_eq!(
+            snap.state.attention_kind(),
+            Some(AttentionKind::ReconnectExhausted)
+        );
+        assert_eq!(mgr.attention_count(), 1);
+    }
+
+    #[test]
+    fn closing_session_cancels_pending_retries_and_ignores_stale_timer() {
+        let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
+        let acc = make_test_account("https://game.example.com/play", "Conta 1");
+        mgr.register_active_session(&acc, "Jogo Teste");
+
+        let fail = mgr.on_recoverable_failure(
+            acc.id,
+            FailureKind::ProvisionalNavigation,
+            "queda controlada",
+            300,
+        );
+        let token = fail
+            .iter()
+            .find_map(|a| match a {
+                RecoveryAction::ScheduleRetry { token, .. } => Some(*token),
+                _ => None,
+            })
+            .unwrap();
+
+        let close_actions = mgr.on_session_closed(acc.id, 301);
+        assert!(close_actions.iter().any(
+            |a| matches!(a, RecoveryAction::CancelTimer { account_id } if *account_id == acc.id)
+        ));
+        assert!(close_actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::RecordEvent(ev) if ev.event_kind == SessionEventKind::ReconnectCancelled
+        )));
+        assert_eq!(mgr.cancelled_retries_count(), 1);
+        assert_eq!(
+            mgr.health_snapshot(acc.id).state,
+            SessionHealthState::Closed
+        );
+
+        // Mesmo se um timer antigo disparar depois de encerrar, nunca recarrega a sessão encerrada.
+        let stale_fire = mgr.on_retry_timer_fired(acc.id, token, 305);
+        assert!(stale_fire.is_empty());
+    }
+
+    #[test]
+    fn detects_login_required_without_breaking_public_games() {
+        // Jogo público (Evolve Idle): HTTP 200, sem formulário de senha, sem rota de login -> saudável.
+        let public_snap = healthy_snapshot("https://pmotschmann.github.io/Evolve/");
+        assert_eq!(
+            detect_login_required("https://pmotschmann.github.io/Evolve/", true, &public_snap),
+            None
+        );
+
+        // HTTP 401 -> login obrigatório imediato
+        let snap_401 = PageAuthSnapshot {
+            current_url: "https://game.example.com/play".into(),
+            http_status: Some(401),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_login_required("https://game.example.com/play", false, &snap_401),
+            Some(LoginRequiredReason::HttpUnauthorized)
+        );
+
+        // Redirecionamento de /play para /login?token=secret -> detecta e sanitiza query string!
+        let snap_redirect = PageAuthSnapshot {
+            current_url: "https://game.example.com/auth/login?token=supersecret&next=/play".into(),
+            http_status: Some(200),
+            has_visible_password_input: true,
+            has_login_form_context: true,
+            page_title: "Entrar".into(),
+            visible_alert_text: String::new(),
+            explicit_session_state: None,
+        };
+        let reason =
+            detect_login_required("https://game.example.com/play", true, &snap_redirect).unwrap();
+        assert_eq!(
+            reason,
+            LoginRequiredReason::LoginRouteRedirect {
+                sanitized_path: "/auth/login".into()
+            }
+        );
+        assert!(!reason.describe().contains("supersecret"));
+
+        // Formulário de senha em SPA após sessão já estar saudável -> detecta login necessário
+        let snap_modal = PageAuthSnapshot {
+            current_url: "https://game.example.com/play".into(),
+            http_status: Some(200),
+            has_visible_password_input: true,
+            has_login_form_context: true,
+            page_title: "Game".into(),
+            visible_alert_text: String::new(),
+            explicit_session_state: None,
+        };
+        assert_eq!(
+            detect_login_required("https://game.example.com/play", true, &snap_modal),
+            Some(LoginRequiredReason::PasswordFormAppeared)
+        );
+
+        // Texto explícito de sessão expirada
+        let snap_expired = PageAuthSnapshot {
+            current_url: "https://game.example.com/play".into(),
+            http_status: Some(200),
+            page_title: "Sessão expirada".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            detect_login_required("https://game.example.com/play", true, &snap_expired),
+            Some(LoginRequiredReason::ExpiredSessionPage { .. })
+        ));
+    }
+
+    #[test]
+    fn login_required_emits_notification_once_and_recovers_after_relogin() {
+        let mut mgr = RecoveryManager::new(RecoveryConfig::default());
+        let mut sink = RecordingNotificationSink::new();
+        let acc = make_test_account("https://game.example.com/play", "Conta Auth");
+        mgr.register_active_session(&acc, "MMO Idle");
+
+        mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 400);
+
+        let login_snap = PageAuthSnapshot {
+            current_url: "https://game.example.com/login?expired=1".into(),
+            http_status: Some(200),
+            has_visible_password_input: true,
+            has_login_form_context: true,
+            page_title: "Login".into(),
+            visible_alert_text: "Sessão expirada".into(),
+            explicit_session_state: None,
+        };
+        let actions = mgr.on_navigation_finished(acc.id, &login_snap, 410);
+        for a in &actions {
+            if let RecoveryAction::EmitNotification(req) = a {
+                sink.dispatch(req);
+            }
+        }
+        assert_eq!(sink.records().len(), 1);
+        assert_eq!(sink.records()[0].kind, NotificationKind::LoginRequired);
+        assert_eq!(
+            mgr.health_snapshot(acc.id).state.attention_kind(),
+            Some(AttentionKind::LoginRequired)
+        );
+
+        // Repetir o carregamento da tela de login não envia notificação duplicada.
+        let dup_actions = mgr.on_navigation_finished(acc.id, &login_snap, 415);
+        assert!(!dup_actions
+            .iter()
+            .any(|a| matches!(a, RecoveryAction::EmitNotification(_))));
+
+        // Após usuário autenticar e voltar para /play, sessão volta para Active e grava recovered.
+        let back = mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 430);
+        assert!(back
+            .iter()
+            .any(|a| matches!(a, RecoveryAction::RecordEvent(ev) if ev.event_kind == SessionEventKind::Recovered)));
+        assert_eq!(
+            mgr.health_snapshot(acc.id).state,
+            SessionHealthState::Active
+        );
+    }
+
+    #[test]
+    fn system_wake_reevaluates_all_active_sessions_and_persists_events_in_sqlite() {
+        let mut storage = HubStorage::open_in_memory().unwrap();
+        let url = validate_game_url("https://game.example.com/play").unwrap();
+        let (group, acc_healthy) = storage
+            .create_account_session(&url, Some("Jogo Wake"), Some("Saudável"))
+            .unwrap();
+        let (_, acc_down) = storage
+            .create_account_session(&url, Some("Jogo Wake"), Some("Caiu no Sleep"))
+            .unwrap();
+        let (_, acc_closed) = storage
+            .create_account_session(&url, Some("Jogo Wake"), Some("Encerrada"))
+            .unwrap();
+        storage.set_account_active(acc_closed.id, false).unwrap();
+
+        let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![500, 1_000]));
+        mgr.register_active_session(&acc_healthy, &group.name);
+        mgr.register_active_session(&acc_down, &group.name);
+        mgr.register_active_session(&acc_closed, &group.name);
+        mgr.on_navigation_finished(acc_healthy.id, &healthy_snapshot(&acc_healthy.url), 500);
+        mgr.on_navigation_finished(acc_down.id, &healthy_snapshot(&acc_down.url), 500);
+        mgr.on_session_closed(acc_closed.id, 501);
+
+        let wake_actions = mgr.on_system_wake(600);
+        assert_eq!(mgr.wake_reevaluations_count(), 1);
+
+        // Deve disparar ProbeSessionHealth apenas para as 2 sessões ativas (nunca para a encerrada)
+        let probed: Vec<Uuid> = wake_actions
+            .iter()
+            .filter_map(|a| match a {
+                RecoveryAction::ProbeSessionHealth { account_id } => Some(*account_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(probed.len(), 2);
+        assert!(probed.contains(&acc_healthy.id));
+        assert!(probed.contains(&acc_down.id));
+        assert!(!probed.contains(&acc_closed.id));
+
+        for action in &wake_actions {
+            if let RecoveryAction::RecordEvent(ev) = action {
+                storage.record_session_event(ev).unwrap();
+            }
+        }
+
+        // Sessão saudável continua ativa; sessão que caiu no sleep inicia recuperação espaçada.
+        assert!(mgr
+            .on_wake_probe_result(acc_healthy.id, WakeProbeResult::Healthy, 601)
+            .is_empty());
+        let down_actions = mgr.on_wake_probe_result(
+            acc_down.id,
+            WakeProbeResult::Failed("timeout ao acordar".into()),
+            602,
+        );
+        for action in &down_actions {
+            if let RecoveryAction::RecordEvent(ev) = action {
+                storage.record_session_event(ev).unwrap();
+            }
+        }
+        assert!(down_actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::ScheduleRetry {
+                attempt: 1,
+                delay_ms: 500,
+                ..
+            }
+        )));
+
+        let saved_events = storage.list_session_events(None, 20).unwrap();
+        assert_eq!(saved_events.len(), 3); // 2 wake_reevaluation + 1 disconnected
+        assert_eq!(saved_events[0].event_kind, SessionEventKind::Disconnected);
+        assert_eq!(saved_events[0].account_id, acc_down.id);
+    }
+
+    #[test]
+    fn ignores_cancelled_and_policy_interrupted_wk_errors() {
+        assert_eq!(
+            classify_wk_navigation_error("NSURLErrorDomain", -999, "cancelled"),
+            NavigationErrorClass::Ignored
+        );
+        assert_eq!(
+            classify_wk_navigation_error("WebKitErrorDomain", 102, "Frame load interrupted"),
+            NavigationErrorClass::Ignored
+        );
+        assert!(matches!(
+            classify_wk_navigation_error("NSURLErrorDomain", -1004, "Could not connect to the server."),
+            NavigationErrorClass::Recoverable(msg) if msg.contains("-1004")
+        ));
+    }
+}

@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::layout::select_grid_account_ids;
 use crate::model::{
-    AccountProfile, GameGroup, GameGroupView, HubError, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
+    AccountProfile, GameGroup, GameGroupView, HubError, NewSessionEvent, SessionEvent, ViewMode,
+    MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::storage::HubStorage;
 use crate::url_policy::validate_game_url;
@@ -169,6 +170,33 @@ impl HubManager {
 
     pub fn find_account(&self, account_id: Uuid) -> Result<Option<AccountProfile>, HubError> {
         self.storage.find_account(account_id)
+    }
+
+    pub fn find_group(&self, group_id: Uuid) -> Result<Option<GameGroup>, HubError> {
+        self.storage.find_group(group_id)
+    }
+
+    pub fn group_name_for_account(&self, account_id: Uuid) -> Result<String, HubError> {
+        let Some(account) = self.storage.find_account(account_id)? else {
+            return Err(HubError::AccountNotFound(account_id));
+        };
+        Ok(self
+            .storage
+            .find_group(account.group_id)?
+            .map(|g| g.name)
+            .unwrap_or_else(|| "Jogo".to_string()))
+    }
+
+    pub fn record_session_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, HubError> {
+        self.storage.record_session_event(event)
+    }
+
+    pub fn list_session_events(
+        &self,
+        account_id: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<SessionEvent>, HubError> {
+        self.storage.list_session_events(account_id, limit)
     }
 
     pub fn group_prefill(&self, group_id: Uuid) -> Result<Option<(GameGroup, String)>, HubError> {

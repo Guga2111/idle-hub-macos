@@ -612,7 +612,7 @@ def run_validation(binary: Path) -> dict[str, Any]:
             ).fetchall()
         )
         assert_true(
-            tables == ["account_profiles", "app_state", "game_groups"],
+            tables == ["account_profiles", "app_state", "game_groups", "session_events"],
             f"Tabelas SQLite inesperadas: {tables}",
         )
         raw_db_bytes = db_path.read_bytes()

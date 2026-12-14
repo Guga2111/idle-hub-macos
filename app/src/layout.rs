@@ -316,6 +316,7 @@ pub enum ShortcutAction {
     ToggleViewMode,
     SetFocusView,
     SetGridView,
+    ToggleHistoryPanel,
     SelectAccountSlot(usize),
     SelectPreviousAccount,
     SelectNextAccount,
@@ -399,6 +400,12 @@ pub const APP_SHORTCUTS: &[ShortcutBinding] = &[
         key: "2",
         modifiers: ShortcutModifiers::CMD_OPTION,
         menu_title: "Visão em grade",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::ToggleHistoryPanel,
+        key: "y",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Histórico de sessões",
     },
     ShortcutBinding {
         action: ShortcutAction::SelectAccountSlot(0),
@@ -764,6 +771,10 @@ mod tests {
         assert_eq!(
             find_shortcut_action("q", ShortcutModifiers::CMD),
             Some(ShortcutAction::QuitApp)
+        );
+        assert_eq!(
+            find_shortcut_action("y", ShortcutModifiers::CMD),
+            Some(ShortcutAction::ToggleHistoryPanel)
         );
     }
 }
