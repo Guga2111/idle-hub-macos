@@ -31,6 +31,7 @@ pub const CSP_DEVICE_LINK_HEADER_VALUE: &str = "default-src 'none'; style-src 's
 #[derive(Clone)]
 pub struct AppState {
     pub auth: AuthService,
+    pub git_sha: Arc<str>,
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub expected_origin: Option<Arc<str>>,

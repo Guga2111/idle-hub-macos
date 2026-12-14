@@ -1,6 +1,7 @@
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod healthcheck;
 pub mod rate_limit;
 pub mod service;
 pub mod validation;
@@ -35,6 +36,7 @@ pub fn build_app(pool: PgPool, config: &ServerConfig) -> Result<Router, String> 
 
     let state = AppState {
         auth,
+        git_sha: Arc::from(config.git_sha.as_str()),
         cookie_secure: config.cookie_secure,
         trust_proxy: config.trust_proxy,
         expected_origin: config.expected_origin().map(Arc::from),

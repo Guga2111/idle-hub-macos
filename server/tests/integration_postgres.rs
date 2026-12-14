@@ -16,7 +16,7 @@ use uuid::Uuid;
 use idle_hub_server::build_app;
 use idle_hub_server::config::{CryptoConfig, RateLimitConfig, ServerConfig};
 use idle_hub_server::crypto::compute_pkce_s256_challenge;
-use idle_hub_server::db;
+use idle_hub_server::{db, healthcheck};
 
 struct TestApp {
     base_url: String,
@@ -87,6 +87,7 @@ impl TestApp {
             database_url: base_db_url.clone(),
             bind_addr: addr,
             public_base_url: base_url.clone(),
+            git_sha: "test-sha-0123456789abcdef0123456789abcdef".to_string(),
             cookie_secure,
             trust_proxy,
             session_ttl: Duration::from_secs(3600),
@@ -233,6 +234,27 @@ async fn healthz_and_security_headers() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["database"], "ok");
     assert_eq!(body["service"], "idle-hub-server");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["git_sha"], "test-sha-0123456789abcdef0123456789abcdef");
+
+    let addr_only = app
+        .base_url
+        .strip_prefix("http://")
+        .expect("base_url de teste deve usar http://");
+    let probe_addr = addr_only.to_string();
+    let probe = tokio::task::spawn_blocking(move || {
+        healthcheck::run_healthcheck(
+            Some(&probe_addr),
+            Some("test-sha-0123456789abcdef0123456789abcdef"),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("sonda --healthcheck deve confirmar /healthz e git_sha");
+    assert_eq!(
+        probe["git_sha"],
+        "test-sha-0123456789abcdef0123456789abcdef"
+    );
 
     let css = client
         .get(format!("{}/assets/style.css", app.base_url))

@@ -6,6 +6,7 @@ use argon2::Params;
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3000";
 pub const DEFAULT_PUBLIC_BASE_URL: &str = "http://127.0.0.1:3000";
+pub const DEFAULT_GIT_SHA: &str = "unknown";
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 60 * 60 * 24 * 7; // 7 dias
 pub const DEFAULT_DEVICE_LINK_REQUEST_TTL_SECS: u64 = 60 * 5; // 5 minutos
 pub const DEFAULT_DEVICE_LINK_CODE_TTL_SECS: u64 = 60 * 2; // 2 minutos
@@ -88,6 +89,7 @@ pub struct ServerConfig {
     pub database_url: String,
     pub bind_addr: SocketAddr,
     pub public_base_url: String,
+    pub git_sha: String,
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub session_ttl: Duration,
@@ -96,6 +98,13 @@ pub struct ServerConfig {
     pub max_db_connections: u32,
     pub crypto: CryptoConfig,
     pub rate_limits: RateLimitConfig,
+}
+
+pub fn compile_time_git_sha() -> &'static str {
+    option_env!("IDLE_HUB_GIT_SHA")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_GIT_SHA)
 }
 
 impl ServerConfig {
@@ -127,6 +136,11 @@ impl ServerConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string());
         let public_base_url = normalize_base_url(&public_base_url_raw)?;
+
+        let git_sha_raw = lookup("IDLE_HUB_GIT_SHA")
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| compile_time_git_sha().to_string());
+        let git_sha = validate_git_sha(&git_sha_raw)?;
 
         let cookie_secure = match lookup("IDLE_HUB_COOKIE_SECURE") {
             Some(raw) if !raw.trim().is_empty() => parse_bool("IDLE_HUB_COOKIE_SECURE", &raw)?,
@@ -244,6 +258,7 @@ impl ServerConfig {
             database_url,
             bind_addr,
             public_base_url,
+            git_sha,
             cookie_secure,
             trust_proxy,
             session_ttl: Duration::from_secs(session_ttl_secs),
@@ -290,6 +305,24 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
     if after_scheme.is_empty() || after_scheme.starts_with('/') {
         return Err(format!(
             "IDLE_HUB_PUBLIC_BASE_URL inválido '{raw}': host ausente"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_git_sha(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(format!(
+            "IDLE_HUB_GIT_SHA inválido '{raw}': precisa ter entre 1 e 64 caracteres"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "IDLE_HUB_GIT_SHA inválido '{raw}': use apenas caracteres ASCII alfanuméricos, '-', '_' ou '.'"
         ));
     }
     Ok(trimmed.to_string())
@@ -406,5 +439,30 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("IDLE_HUB_ARGON2_M_COST_KIB"));
+    }
+
+    #[test]
+    fn resolves_and_validates_git_sha() {
+        let fallback_cfg = ServerConfig::from_lookup(lookup_from(&[
+            ("DATABASE_URL", "postgres://u:p@127.0.0.1:5432/db"),
+            ("IDLE_HUB_GIT_SHA", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(fallback_cfg.git_sha, compile_time_git_sha());
+
+        let explicit_sha = "2f59986abcdef1234567890abcdef1234567890a";
+        let explicit_cfg = ServerConfig::from_lookup(lookup_from(&[
+            ("DATABASE_URL", "postgres://u:p@127.0.0.1:5432/db"),
+            ("IDLE_HUB_GIT_SHA", explicit_sha),
+        ]))
+        .unwrap();
+        assert_eq!(explicit_cfg.git_sha, explicit_sha);
+
+        let err = ServerConfig::from_lookup(lookup_from(&[
+            ("DATABASE_URL", "postgres://u:p@127.0.0.1:5432/db"),
+            ("IDLE_HUB_GIT_SHA", "bad sha\nwith newline"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("IDLE_HUB_GIT_SHA"));
     }
 }

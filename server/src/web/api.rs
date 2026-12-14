@@ -21,6 +21,7 @@ struct HealthResponse {
     service: &'static str,
     database: &'static str,
     version: &'static str,
+    git_sha: String,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +155,7 @@ struct ApiErrorBody {
 }
 
 pub async fn healthz(State(state): State<AppState>) -> Response {
+    let git_sha = state.git_sha.to_string();
     match db::check_health(state.auth.pool()).await {
         Ok(()) => (
             StatusCode::OK,
@@ -162,6 +164,7 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
                 service: "idle-hub-server",
                 database: "ok",
                 version: env!("CARGO_PKG_VERSION"),
+                git_sha,
             }),
         )
             .into_response(),
@@ -172,6 +175,7 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
                 service: "idle-hub-server",
                 database: "error",
                 version: env!("CARGO_PKG_VERSION"),
+                git_sha,
             }),
         )
             .into_response(),

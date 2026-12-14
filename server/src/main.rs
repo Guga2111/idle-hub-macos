@@ -1,3 +1,4 @@
+use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -6,10 +7,14 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use idle_hub_server::config::ServerConfig;
-use idle_hub_server::{build_app, db};
+use idle_hub_server::{build_app, db, healthcheck};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Some(code) = maybe_handle_cli() {
+        return code;
+    }
+
     init_tracing();
 
     let config = match ServerConfig::from_env() {
@@ -58,6 +63,8 @@ async fn main() -> ExitCode {
     info!(
         bind_addr = %local_addr,
         public_base_url = %config.public_base_url,
+        version = env!("CARGO_PKG_VERSION"),
+        git_sha = %config.git_sha,
         cookie_secure = config.cookie_secure,
         trust_proxy = config.trust_proxy,
         "Idle Hub server iniciado"
@@ -76,6 +83,62 @@ async fn main() -> ExitCode {
 
     info!("Idle Hub server encerrado com sucesso");
     ExitCode::SUCCESS
+}
+
+fn maybe_handle_cli() -> Option<ExitCode> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return None;
+    }
+
+    match args[0].as_str() {
+        "--healthcheck" => {
+            let mut expected_sha: Option<&str> = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--expect-sha" => {
+                        let Some(value) = args.get(idx + 1) else {
+                            eprintln!("Erro: --expect-sha exige um valor");
+                            return Some(ExitCode::from(2));
+                        };
+                        expected_sha = Some(value.as_str());
+                        idx += 2;
+                    }
+                    other => {
+                        eprintln!("Argumento inválido para --healthcheck: {other}");
+                        return Some(ExitCode::from(2));
+                    }
+                }
+            }
+
+            let bind_override = env::var("IDLE_HUB_BIND_ADDR").ok();
+            match healthcheck::run_healthcheck(bind_override.as_deref(), expected_sha) {
+                Ok(payload) => {
+                    println!("{payload}");
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(err) => {
+                    eprintln!("Healthcheck falhou: {err}");
+                    Some(ExitCode::FAILURE)
+                }
+            }
+        }
+        "--version" => {
+            println!(
+                "idle-hub-server {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                idle_hub_server::config::compile_time_git_sha()
+            );
+            Some(ExitCode::SUCCESS)
+        }
+        other => {
+            eprintln!(
+                "Argumento desconhecido: {other}. Uso: idle-hub-server [--healthcheck [--expect-sha <sha>] | --version]"
+            );
+            Some(ExitCode::from(2))
+        }
+    }
 }
 
 fn init_tracing() {
