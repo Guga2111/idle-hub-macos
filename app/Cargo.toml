@@ -53,6 +53,7 @@ objc2-foundation = { version = "0.3", features = [
     "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
     "NSApplication",
     "NSBox",
     "NSButton",
@@ -68,9 +69,11 @@ objc2-app-kit = { version = "0.3", features = [
     "NSMenu",
     "NSMenuItem",
     "NSParagraphStyle",
+    "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
     "NSScrollView",
+    "NSSecureTextField",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
@@ -81,6 +84,12 @@ objc2-app-kit = { version = "0.3", features = [
     "NSWorkspace",
     "objc2-core-foundation",
     "objc2-quartz-core",
+] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = [
+    "std",
+    "LAContext",
+    "LAError",
+    "block2",
 ] }
 objc2-quartz-core = { version = "0.3", features = [
     "CALayer",

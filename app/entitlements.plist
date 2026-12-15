@@ -9,8 +9,10 @@
   - com.apple.security.network.server: listener loopback efêmero (127.0.0.1:<porta>/callback) durante o vínculo do Mac pelo navegador padrão.
 
   Nota sobre Keychain (Chaves do macOS):
-  O Idle Hub armazena a credencial de vínculo no login Keychain tradicional (kSecClassGenericPassword sem
-  kSecUseDataProtectionKeychain) em um app não-sandboxed assinado com Developer ID. O entitlement restrito
+  O Idle Hub armazena a credencial de vínculo e o cofre de logins de jogos no login Keychain tradicional
+  (kSecClassGenericPassword sem kSecUseDataProtectionKeychain, kSecAttrSynchronizable = false) em um app
+  não-sandboxed assinado com Developer ID. Sem o Keychain de proteção de dados não há SecAccessControl por
+  item: revelar ou copiar uma senha do cofre exige autenticação local pelo app (LocalAuthentication). O entitlement restrito
   keychain-access-groups é intencionalmente omitido (ele exigiria provisioning profile embutido e causaria
   rejeição pelo AMFI sem perfil). Com assinatura Developer ID estável, o macOS preserva o acesso silencioso
   ao item do Keychain entre atualizações pelo Designated Requirement do certificado.
