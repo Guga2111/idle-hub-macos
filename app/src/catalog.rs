@@ -286,42 +286,15 @@ pub struct CatalogRefresh {
 pub(crate) mod tests {
     use super::*;
 
-    /// Mesmo conteúdo publicado por `server/assets/catalog.json` (parte 1/2).
-    pub(crate) const SERVER_CATALOG_JSON: &str = r#"{
-      "version": "2026-12-15.1",
-      "games": [
-        {
-          "id": "evolve-idle",
-          "name": "Evolve Idle",
-          "category": "Incremental",
-          "url": "https://pmotschmann.github.io/Evolve/",
-          "compatibility": {
-            "status": "compativel",
-            "tested_at": "2026-12-13",
-            "notes": "4 sessões simultâneas em perfis isolados."
-          },
-          "topidle_slug": null
-        },
-        {
-          "id": "trimps",
-          "name": "Trimps",
-          "category": "Incremental",
-          "url": "https://trimps.github.io/",
-          "compatibility": {
-            "status": "compativel",
-            "tested_at": "2026-12-13",
-            "notes": "4 sessões simultâneas em perfis isolados."
-          },
-          "topidle_slug": null
-        }
-      ]
-    }"#;
+    /// O próprio catálogo publicado pelo servidor (`server/assets/catalog.json`),
+    /// lido do repositório para que os testes do app nunca divirjam dele.
+    pub(crate) const SERVER_CATALOG_JSON: &str = include_str!("../../server/assets/catalog.json");
 
     #[test]
     fn parses_server_catalog_format() {
         let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
-        assert_eq!(catalog.version, "2026-12-15.1");
-        assert_eq!(catalog.games.len(), 2);
+        assert_eq!(catalog.version, "2026-12-15.2");
+        assert_eq!(catalog.games.len(), 3);
         let evolve = &catalog.games[0];
         assert_eq!(evolve.id, "evolve-idle");
         assert_eq!(evolve.name, "Evolve Idle");
@@ -367,34 +340,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn linked_card_offers_vote_for_the_right_game() {
-        let linked = SERVER_CATALOG_JSON.replacen(
-            r#""topidle_slug": null"#,
-            r#""topidle_slug": "evolve-idle-a1b2c3""#,
-            1,
-        );
-        let catalog = Catalog::parse(&linked).unwrap();
-        let evolve = catalog.games[0].card_actions();
+    fn published_catalog_offers_vote_only_on_the_linked_game() {
+        let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
+        let actions = |id: &str| {
+            catalog
+                .games
+                .iter()
+                .find(|game| game.id == id)
+                .unwrap()
+                .card_actions()
+        };
+
+        // Foliary: link oficial do próprio jogo e Adicionar conta com a URL oficial.
+        let foliary = actions("foliary");
         assert_eq!(
-            evolve.topidle_vote_url.as_deref(),
-            Some("https://topidle.com/jogo/evolve-idle-a1b2c3?votar=1")
+            foliary.topidle_vote_url.as_deref(),
+            Some("https://topidle.com/jogo/foliary-a-colonia-ganha-vida-ba190b?votar=1")
         );
+        assert_eq!(foliary.add_account.url, "https://foliary.com.br/");
+        assert_eq!(foliary.add_account.game_name, "Foliary");
+
+        // Fichas sem vínculo não oferecem a ação, mas mantêm Adicionar conta.
+        let evolve = actions("evolve-idle");
+        assert_eq!(evolve.topidle_vote_url, None);
         assert_eq!(
             evolve.add_account.url,
             "https://pmotschmann.github.io/Evolve/"
         );
-        // Ficha sem vínculo não oferece a ação, mas mantém Adicionar conta.
-        let trimps = catalog.games[1].card_actions();
+        let trimps = actions("trimps");
         assert_eq!(trimps.topidle_vote_url, None);
         assert_eq!(trimps.add_account.url, "https://trimps.github.io/");
-    }
-
-    #[test]
-    fn published_catalog_without_links_shows_no_vote_action() {
-        let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
-        for game in &catalog.games {
-            assert_eq!(game.card_actions().topidle_vote_url, None, "{}", game.id);
-        }
     }
 
     #[test]
@@ -453,7 +428,7 @@ pub(crate) mod tests {
     fn classifies_ok_not_modified_and_failures() {
         match classify_catalog_response(200, SERVER_CATALOG_JSON, Some(" \"abc123\" ")).unwrap() {
             CatalogFetch::Updated { catalog, etag } => {
-                assert_eq!(catalog.games.len(), 2);
+                assert_eq!(catalog.games.len(), 3);
                 assert_eq!(etag.as_deref(), Some("\"abc123\""));
             }
             other => panic!("esperava Updated, obtido {other:?}"),

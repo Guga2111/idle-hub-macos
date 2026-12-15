@@ -8,7 +8,7 @@
 - [Validação #267 parte 1/2 — catálogo no servidor](2026-12-15-catalogo-servidor.md) · [parte 2/2 — catálogo no app](2026-12-15-catalogo-app.md)  
 - TopIdle: [Integração](https://topidle.com/integracao.html) · [Ranking mensal](https://topidle.com/jogos-idle-lancados)
 
-Esta entrega altera só o app (`app/`) e a documentação. O servidor não mudou: o campo `topidle_slug` já existe no catálogo publicado, e nenhum jogo do catálogo atual tem identificador confirmado no TopIdle (seção 2).
+A primeira entrega (PR #3) alterou só o app (`app/`) e a documentação: o campo `topidle_slug` já existia no catálogo publicado, mas nenhum jogo do catálogo tinha identificador confirmado no TopIdle (seção 2). A segunda entrega (seção 6) adiciona ao catálogo do servidor o **Foliary**, primeiro jogo com vínculo TopIdle conferido.
 
 ---
 
@@ -33,7 +33,7 @@ Esta entrega altera só o app (`app/`) e a documentação. O servidor não mudou
 
 ---
 
-## 2. Vínculos TopIdle do catálogo (pendência)
+## 2. Vínculos TopIdle do catálogo
 
 Em 15/12/2026 foram lidas a [documentação de integração](https://topidle.com/integracao.html) e o [ranking mensal](https://topidle.com/jogos-idle-lancados):
 
@@ -44,10 +44,9 @@ Em 15/12/2026 foram lidas a [documentação de integração](https://topidle.com
 | --- | --- | --- |
 | Evolve Idle | Não listado no ranking | `null` |
 | Trimps | Não listado no ranking | `null` |
+| Foliary (catálogo `2026-12-15.2`, seção 6) | 9º do ranking mensal, ficha **Verificado** | `foliary-a-colonia-ganha-vida-ba190b` |
 
-Por isso `server/assets/catalog.json` continua com `topidle_slug: null` nos dois jogos, e o app não mostra **Votar no TopIdle** em nenhuma ficha do catálogo publicado hoje.
-
-**Pendência:** preencher `topidle_slug` quando um jogo do catálogo passar a constar no TopIdle, ou quando um jogo do TopIdle entrar no catálogo.
+Evolve Idle e Trimps seguem com `topidle_slug: null` e sem **Votar no TopIdle**. Para outro jogo com vínculo:
 
 1. Copiar o identificador exatamente como aparece em `https://topidle.com/jogo/<id>` no ranking ou no painel do jogo no TopIdle.
 2. Publicar nova `version` do catálogo no servidor.
@@ -81,7 +80,7 @@ Testes novos ou ampliados:
 
 ### Ponta a ponta no binário real
 
-[`app/scripts/validate_catalog.py`](../../app/scripts/validate_catalog.py) ganhou a etapa 2, *Votar no TopIdle e ranking mensal*. O serviço de catálogo local do script publica Trimps com o identificador fictício `trimps-teste-a1b2c3`. Ele existe só no teste, para provar a montagem do link sem afirmar um vínculo real.
+[`app/scripts/validate_catalog.py`](../../app/scripts/validate_catalog.py) ganhou a etapa 2, *Votar no TopIdle e ranking mensal*. Na primeira entrega, o serviço de catálogo local do script publicava Trimps com o identificador fictício `trimps-teste-a1b2c3`. Desde a seção 6, o script publica o próprio `server/assets/catalog.json` e verifica o vínculo real do Foliary.
 
 ```sh
 cd app
@@ -106,13 +105,7 @@ Depende de um Mac com interface, navegador padrão configurado e o app empacotad
 **Pré-requisitos:**
 
 - `.dmg` ou `cargo build --release` deste PR, e Mac vinculado ao serviço do hub.
-- Como o catálogo publicado não tem vínculos (seção 2), o passo 4.1 precisa de um catálogo de teste. Duas opções:
-  - servidor local com `server/assets/catalog.json` alterado só na máquina de teste;
-  - serviço local do script `validate_catalog.py`, com o app iniciado com `--hub-url` apontando para ele.
-
-  O catálogo de teste deve ter dois jogos:
-  - um jogo com `topidle_slug` de um jogo real do ranking, por exemplo `idledex`;
-  - outro jogo com `topidle_slug: null`.
+- Catálogo `2026-12-15.2` ou mais novo (seção 6): o Foliary tem vínculo, e Evolve Idle e Trimps têm `topidle_slug: null`. Até o deploy do servidor, use um servidor local da `main` ou o serviço local do script `validate_catalog.py`, com o app iniciado com `--hub-url` apontando para ele.
 
 ### 4.1 Abrir a votação do jogo correto
 
@@ -129,7 +122,7 @@ Depende de um Mac com interface, navegador padrão configurado e o app empacotad
 
 ### 4.2 Ficha sem vínculo
 
-1. Na ficha com `topidle_slug: null` (e em Evolve Idle e Trimps no catálogo publicado), conferir que **não** há **Votar no TopIdle**. Devem aparecer apenas **Adicionar conta** e o uso do jogo.
+1. Nas fichas com `topidle_slug: null` (Evolve Idle e Trimps), conferir que **não** há **Votar no TopIdle**. Devem aparecer apenas **Adicionar conta** e o uso do jogo.
 
 ### 4.3 Ranking mensal completo
 
@@ -154,3 +147,71 @@ Depende de um Mac com interface, navegador padrão configurado e o app empacotad
 - O identificador TopIdle de cada jogo é curado à mão no catálogo do servidor. O hub não consulta a API do TopIdle e não sabe se o voto foi concluído.
 - O TopIdle permite um voto por jogador no período definido por ele. O hub apenas abre a página, sem controle próprio de cota.
 - O link do ranking é fixo no app (`TOPIDLE_RANKING_URL`). Se o TopIdle mudar o endereço, é preciso uma nova versão do app.
+
+---
+
+## 6. Foliary com votação no TopIdle (segunda entrega da #268)
+
+**SHA base:** `f8e7435` (`main`)
+
+### 6.1 Escolha do jogo e fonte
+
+Em 15/12/2026 foi lido o [ranking mensal](https://topidle.com/jogos-idle-lancados): `ItemList` com 162 jogos e `canonical` `https://topidle.com/jogos-idle-lancados`. Os primeiros colocados são, na maioria, jogos derivados de franquias de terceiros (Poke, Ragnarok, Tibia, Digimon). O **Foliary** é o primeiro jogo de marca própria e de navegador do topo, em 9º lugar:
+
+| Evidência | Valor observado |
+| --- | --- |
+| Ficha no TopIdle | `https://topidle.com/jogo/foliary-a-colonia-ganha-vida-ba190b` (`canonical` igual, `data-game-id="foliary-a-colonia-ganha-vida-ba190b"`) |
+| Situação da ficha | **Verificado** (reivindicada pela equipe do jogo), *Lançado*, categoria *Estratégia e simulação*, com recompensa por voto |
+| Plataforma | Descrição da ficha: "Jogue no navegador em português, inglês e espanhol" |
+| URL oficial | `https://topidle.com/go/foliary-a-colonia-ganha-vida-ba190b` → `302` para `https://foliary.com.br/?utm_source=topidle&…`. O catálogo usa `https://foliary.com.br/`, sem os parâmetros de campanha |
+| Site oficial | `https://foliary.com.br/` responde `200` por HTTPS, com HSTS, e tem o título "Foliary — A colônia ganha vida" |
+
+**Identificador correto:** o ranking tem uma segunda ficha, `foliary-c74352` (110ª). Ela não é reivindicada ("Equipe ausente"), não é verificada e tem 8 votos no mês. O `/go/` dela não leva ao site do jogo. O catálogo usa a ficha verificada, cujo `/go/` aponta para o site oficial: `foliary-a-colonia-ganha-vida-ba190b`.
+
+### 6.2 Ficha no catálogo (`server/assets/catalog.json`, versão `2026-12-15.2`)
+
+| Campo | Valor |
+| --- | --- |
+| `id` | `foliary` |
+| `name` / `category` | `Foliary` / `Estratégia` |
+| `url` | `https://foliary.com.br/` |
+| `compatibility` | `nao_testado`, `tested_at: null`. O Foliary ainda não passou pelo roteiro de 4 sessões, segundo plano e restauração no Mac. A nota registra só a fonte (ranking do TopIdle, ficha verificada). |
+| `topidle_slug` | `foliary-a-colonia-ganha-vida-ba190b` |
+
+Os testes do app passam a ler o próprio `server/assets/catalog.json` (`include_str!`, só em `#[cfg(test)]`). Antes eles usavam uma cópia manual, que podia divergir. O `validate_catalog.py` também publica o arquivo real.
+
+### 6.3 Link oficial aberto no navegador
+
+`https://topidle.com/jogo/foliary-a-colonia-ganha-vida-ba190b?votar=1` foi aberto no Chrome em 15/12/2026:
+
+- `curl`: `200`, sem redirecionamento, `canonical` da ficha do Foliary.
+- No navegador, a página do Foliary abre direto no diálogo do voto, **"Receber recompensa pelo voto?"**. O campo *ID da colônia* está vazio, porque o link não leva dado de conta, e o voto espera a ação do usuário (**Autorizar e votar** ou **votar sem recompensa**). O TopIdle retira `votar=1` da barra de endereço.
+- Nenhum botão foi clicado. A confirmação do voto fica com o usuário.
+
+### 6.4 Validação automatizada
+
+Rust `1.100.1`, Apple Silicon, macOS 26.6:
+
+| Comando | Resultado |
+| --- | --- |
+| `server`: `cargo fmt --check` | Passou |
+| `server`: `cargo clippy --all-targets --locked -- -D warnings` | Passou, sem avisos |
+| `server`: `cargo test --locked` | Passou: 52 testes. `embedded_catalog_is_valid_and_has_only_documented_results` exige o Foliary como único vínculo e com status `nao_testado` |
+| `app`: `cargo fmt --check` | Passou |
+| `app`: `cargo clippy --all-targets --locked -- -D warnings` | Passou, sem avisos |
+| `app`: `cargo test --locked` | Passou: 85 testes. `published_catalog_offers_vote_only_on_the_linked_game` cobre a ficha do Foliary e as fichas sem vínculo |
+| `app`: `cargo build --release --locked` + `python3 scripts/validate_catalog.py --bin target/release/idle-hub --out <tmp>` | **29 verificações passaram**, com estado isolado em diretório temporário e serviço de Chaves próprio |
+
+Verificações da etapa 2 do script sobre o catálogo real:
+
+- **Votar no TopIdle** do Foliary entrega `https://topidle.com/jogo/foliary-a-colonia-ganha-vida-ba190b?votar=1` com esquema `https`, host `topidle.com`, parâmetros apenas `votar=1` e sem fragmento.
+- Evolve Idle e Trimps não oferecem a ação, e o comando de voto para jogo sem vínculo é recusado.
+- **Adicionar conta** do Foliary abre o formulário de nova aba. Enviado, ele cria a conta com `https://foliary.com.br/` no grupo *Foliary*.
+- O ranking mensal abre `https://topidle.com/jogos-idle-lancados`.
+- Com o app reaberto e o serviço fora do ar, o voto do Foliary continua disponível pela lista salva.
+
+### 6.5 Depende do deploy e da publicação
+
+- **Deploy do servidor na VPS** (fora do escopo): até lá, `GET /api/v1/catalog` em produção continua servindo a versão `2026-12-15.1`, sem o Foliary. Depois do deploy, o roteiro da [validação do catálogo no servidor](2026-12-15-catalogo-servidor.md) deve mostrar `version` `2026-12-15.2` e um `ETag` novo.
+- **Release do app:** não é necessária para a ficha nova, porque apps que já leem o catálogo com `topidle_slug` (PR #3) recebem o Foliary pelo serviço. A conferência visual no Mac (seção 4) depende de um `.dmg` publicado ou de um build local.
+- **Compatibilidade:** o Foliary segue `nao_testado` até um teste no Mac seguindo o roteiro das validações #260 a #262.

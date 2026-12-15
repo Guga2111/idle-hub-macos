@@ -15,6 +15,8 @@ o mesmo formato, `ETag` e `304` do servidor (`server/src/web/api.rs`), e comprov
 4. **Votar no TopIdle** (#268) entrega ao navegador padrão só o link oficial do
    jogo correto (`https://topidle.com/jogo/<id>?votar=1`, sem dado de conta);
    a ficha sem vínculo não oferece a ação; o ranking mensal abre o link oficial.
+   O serviço local publica `server/assets/catalog.json` sem alterações, então o
+   vínculo verificado é o do catálogo de produção (Foliary).
    O app roda com `--capture-browser-url-for-testing`: registra o link em vez de
    abrir o navegador (a abertura real está no roteiro manual).
 
@@ -42,41 +44,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-# Identificador fictício só deste serviço de teste: valida a montagem do link,
-# não um vínculo real (o catálogo publicado não tem jogos no TopIdle ainda).
-TRIMPS_TEST_TOPIDLE_SLUG = "trimps-teste-a1b2c3"
-TRIMPS_VOTE_URL = f"https://topidle.com/jogo/{TRIMPS_TEST_TOPIDLE_SLUG}?votar=1"
+# O serviço local publica o próprio catálogo versionado do servidor: a
+# validação exercita os vínculos TopIdle que vão para produção.
+CATALOG_PATH = Path(__file__).resolve().parents[2] / "server" / "assets" / "catalog.json"
+CATALOG = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+CATALOG_IDS = [game["id"] for game in CATALOG["games"]]
+LINKED_GAME_ID = "foliary"
+LINKED_GAME_URL = "https://foliary.com.br/"
+LINKED_VOTE_URL = "https://topidle.com/jogo/foliary-a-colonia-ganha-vida-ba190b?votar=1"
 TOPIDLE_RANKING_URL = "https://topidle.com/jogos-idle-lancados"
-
-CATALOG = {
-    "version": "2026-12-15.1",
-    "games": [
-        {
-            "id": "evolve-idle",
-            "name": "Evolve Idle",
-            "category": "Incremental",
-            "url": "https://pmotschmann.github.io/Evolve/",
-            "compatibility": {
-                "status": "compativel",
-                "tested_at": "2026-12-13",
-                "notes": "4 sessões simultâneas em perfis isolados.",
-            },
-            "topidle_slug": None,
-        },
-        {
-            "id": "trimps",
-            "name": "Trimps",
-            "category": "Incremental",
-            "url": "https://trimps.github.io/",
-            "compatibility": {
-                "status": "compativel",
-                "tested_at": "2026-12-13",
-                "notes": "4 sessões simultâneas em perfis isolados.",
-            },
-            "topidle_slug": TRIMPS_TEST_TOPIDLE_SLUG,
-        },
-    ],
-}
 LIMIT_MESSAGE = (
     'Limite de 4 sessões simultâneas atingido para "Evolve Idle" (4/4 ativas). '
     "Encerre uma sessão deste jogo antes de abrir outra."
@@ -229,13 +205,17 @@ def check(cond: bool, message: str, report: list[str]) -> None:
 def check_topidle(app: "IdleHub", checks: list[str]) -> None:
     cat = app.catalog()
     games = {g["id"]: g for g in cat["snapshot"]["games"]}
-    check(games["trimps"]["topidle_vote_url"] == TRIMPS_VOTE_URL, "ficha com vínculo expõe o link de votação do próprio jogo", checks)
-    check(games["evolve-idle"]["topidle_vote_url"] is None, "ficha sem vínculo não oferece Votar no TopIdle", checks)
+    check(games[LINKED_GAME_ID]["topidle_vote_url"] == LINKED_VOTE_URL, "ficha do Foliary expõe o link de votação do próprio jogo", checks)
+    check(
+        all(games[gid]["topidle_vote_url"] is None for gid in ("evolve-idle", "trimps")),
+        "fichas sem vínculo (Evolve Idle, Trimps) não oferecem Votar no TopIdle",
+        checks,
+    )
     check(cat["topidle_ranking_url"] == TOPIDLE_RANKING_URL, "catálogo expõe o ranking mensal oficial", checks)
 
-    vote = app.cmd({"cmd": "vote_on_topidle", "game_id": "trimps"})
+    vote = app.cmd({"cmd": "vote_on_topidle", "game_id": LINKED_GAME_ID})
     opened = urlsplit(vote["opened_url"])
-    check(vote["opened_url"] == TRIMPS_VOTE_URL, "Votar no TopIdle entrega ao navegador o link do jogo correto", checks)
+    check(vote["opened_url"] == LINKED_VOTE_URL, "Votar no TopIdle entrega ao navegador o link do jogo correto", checks)
     check(
         opened.scheme == "https"
         and opened.netloc == "topidle.com"
@@ -246,6 +226,17 @@ def check_topidle(app: "IdleHub", checks: list[str]) -> None:
     )
     no_link = app.raw({"cmd": "vote_on_topidle", "game_id": "evolve-idle"})
     check(not no_link["ok"] and "TopIdle" in no_link.get("error", ""), "votar em jogo sem vínculo é recusado", checks)
+    form = app.cmd({"cmd": "add_account_from_catalog", "game_id": LINKED_GAME_ID})
+    check(form["main_view_mode"] == "new_tab", "Adicionar conta do Foliary abre o formulário de nova aba", checks)
+    add = app.cmd({"cmd": "add_account_from_catalog", "game_id": LINKED_GAME_ID, "submit": True})
+    check(
+        add["prefill"] == {"url": LINKED_GAME_URL, "game_name": "Foliary"}
+        and add["account"]["url"] == LINKED_GAME_URL
+        and add["group"]["name"] == "Foliary",
+        "Adicionar conta do Foliary abre a URL oficial no grupo Foliary",
+        checks,
+    )
+    app.cmd({"cmd": "open_catalog_panel"})
     ranking = app.cmd({"cmd": "open_topidle_ranking"})
     check(ranking["opened_url"] == TOPIDLE_RANKING_URL, "ranking mensal abre o link oficial do TopIdle", checks)
 
@@ -262,7 +253,7 @@ def run(binary: Path) -> dict[str, Any]:
             cat = app.wait_catalog("current")
             snap = cat["snapshot"]
             check(snap["version"] == CATALOG["version"], "versão do catálogo gravada no SQLite", checks)
-            check([g["id"] for g in snap["games"]] == ["evolve-idle", "trimps"], "lista com os 2 jogos do serviço", checks)
+            check([g["id"] for g in snap["games"]] == CATALOG_IDS, f"lista com os {len(CATALOG_IDS)} jogos de server/assets/catalog.json", checks)
             check(snap["etag"] == service.etag, "ETag do serviço guardado com a cópia local", checks)
             check(service.requests[0]["if_none_match"] is None, "primeira consulta sem If-None-Match", checks)
 
@@ -320,12 +311,12 @@ def run(binary: Path) -> dict[str, Any]:
         with IdleHub(binary, state_dir, service.url, keychain_service) as app:
             app.cmd({"cmd": "open_catalog_panel"})
             cat = app.wait_catalog("unavailable")
-            check(cat["snapshot"] is not None and len(cat["snapshot"]["games"]) == 2, "após reabrir offline, a lista salva é exibida", checks)
+            check(cat["snapshot"] is not None and len(cat["snapshot"]["games"]) == len(CATALOG_IDS), "após reabrir offline, a lista salva é exibida", checks)
             check(bool(cat["unavailable_reason"]), "motivo da indisponibilidade registrado para o aviso discreto", checks)
             data = app.cmd({"cmd": "add_account_from_catalog", "game_id": "trimps", "submit": True})
             check(data["group"]["name"] == "Trimps", "Adicionar conta funciona offline a partir da lista salva", checks)
-            vote = app.cmd({"cmd": "vote_on_topidle", "game_id": "trimps"})
-            check(vote["opened_url"] == TRIMPS_VOTE_URL, "Votar no TopIdle funciona offline a partir da lista salva", checks)
+            vote = app.cmd({"cmd": "vote_on_topidle", "game_id": LINKED_GAME_ID})
+            check(vote["opened_url"] == LINKED_VOTE_URL, "Votar no TopIdle funciona offline a partir da lista salva", checks)
 
     return {
         "binary": str(binary),
