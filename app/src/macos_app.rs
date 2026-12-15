@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
@@ -28,9 +28,9 @@ use objc2_foundation::{
 };
 use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 use objc2_web_kit::{
-    WKContentWorld, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationDelegate,
-    WKNavigationResponse, WKNavigationResponsePolicy, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore,
+    WKContentWorld, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -53,8 +53,11 @@ use crate::keychain::{
     DeviceCredentialStore, MacOsGameLoginStore, MacOsKeychainStore, StoredDeviceCredential,
 };
 use crate::layout::{
-    compute_grid_tile_rects, compute_webview_visibility, select_grid_account_ids, RectF,
-    MAX_GRID_TILES,
+    compute_grid_tile_rects, compute_webview_visibility, live_panel_width, select_grid_account_ids,
+    RectF, MAX_GRID_TILES,
+};
+use crate::live_channel::{
+    is_allowed_panel_navigation, parse_live_channel_link, LiveChannel, LiveService,
 };
 use crate::login_vault::{GameLoginDraft, LocalAuthGrant, LoginVault, LoginVaultError};
 use crate::model::{
@@ -87,6 +90,9 @@ const GRID_PADDING: f64 = 8.0;
 const GRID_GAP: f64 = 8.0;
 const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
 const GRID_TILE_BORDER_INSET: f64 = 1.0;
+const LIVE_PANEL_HEADER_HEIGHT: f64 = 150.0;
+const LIVE_PANEL_IDLE_MESSAGE: &str =
+    "Cole o link de um canal e clique em Assistir. Nada é reproduzido antes disso.";
 const SIGKILL_NUM: i32 = 9;
 
 #[link(name = "System", kind = "dylib")]
@@ -168,6 +174,35 @@ struct ActiveWebView {
     url: String,
     data_store: Retained<WKWebsiteDataStore>,
     webview: Retained<WKWebView>,
+}
+
+/// Controles do painel de lives (à direita da área dos jogos).
+struct LivePanelControls {
+    divider: Retained<NSBox>,
+    panel: Retained<NSView>,
+    url_field: Retained<NSTextField>,
+    browser_button: Retained<NSButton>,
+    status_label: Retained<NSTextField>,
+    body: Retained<NSView>,
+    placeholder_label: Retained<NSTextField>,
+}
+
+/// WebView do painel de lives.
+///
+/// Fica fora de `webviews` de propósito: não entra nos comandos de controle, na
+/// recuperação nem na visibilidade das sessões de jogo, e usa um
+/// `WKWebsiteDataStore` não persistente próprio, sem scripts nem handlers do hub.
+struct LiveSession {
+    channel: LiveChannel,
+    webview: Retained<WKWebView>,
+    playback_failed: bool,
+    _navigation_delegate: Retained<LivePanelNavigationDelegate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveStatusTone {
+    Info,
+    Error,
 }
 
 struct ScheduledRetryTimer {
@@ -391,6 +426,7 @@ struct SidebarControls {
     grid_mode_button: Retained<NSButton>,
     history_button: Retained<NSButton>,
     catalog_button: Retained<NSButton>,
+    live_button: Retained<NSButton>,
     scroll_view: Retained<NSScrollView>,
     account_status_label: Retained<NSTextField>,
     verify_link_button: Retained<NSButton>,
@@ -402,6 +438,7 @@ struct MenuControls {
     grid_view_item: Retained<NSMenuItem>,
     history_item: Retained<NSMenuItem>,
     catalog_item: Retained<NSMenuItem>,
+    live_item: Retained<NSMenuItem>,
     account_slot_items: Vec<Retained<NSMenuItem>>,
 }
 
@@ -413,6 +450,146 @@ struct RuntimeContext {
     link_event_tx: mpsc::Sender<LinkUiEvent>,
     link_event_rx: mpsc::Receiver<LinkUiEvent>,
     _control_server: Option<ControlServer>,
+}
+
+struct LivePanelNavigationDelegateIvars {
+    owner: Weak<AppDelegate>,
+    service: LiveService,
+}
+
+define_class!(
+    /// Delegate de navegação exclusivo da WebView do painel de lives.
+    ///
+    /// Restringe o quadro principal ao domínio oficial do serviço carregado e
+    /// informa falhas ao hub para oferecer **Abrir no navegador**.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = LivePanelNavigationDelegateIvars]
+    struct LivePanelNavigationDelegate;
+
+    unsafe impl NSObjectProtocol for LivePanelNavigationDelegate {}
+
+    unsafe impl WKNavigationDelegate for LivePanelNavigationDelegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn web_view_decide_policy_for_navigation_action(
+            &self,
+            _web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            // Subquadros (players e anúncios incorporados) seguem a política de origem do
+            // WebKit; o quadro principal e pedidos de nova janela ficam no domínio oficial.
+            let targets_subframe = unsafe { navigation_action.targetFrame() }
+                .is_some_and(|frame| unsafe { !frame.isMainFrame() });
+            let allowed = targets_subframe || {
+                let request = unsafe { navigation_action.request() };
+                let url = request
+                    .URL()
+                    .and_then(|url| url.absoluteString())
+                    .map(|url| url.to_string())
+                    .unwrap_or_default();
+                is_allowed_panel_navigation(self.ivars().service, &url)
+            };
+            decision_handler.call((if allowed {
+                WKNavigationActionPolicy::Allow
+            } else {
+                WKNavigationActionPolicy::Cancel
+            },));
+            if !allowed {
+                if let Some(owner) = self.ivars().owner.load() {
+                    owner.handle_live_navigation_blocked(self.ivars().service);
+                }
+            }
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn web_view_decide_policy_for_navigation_response(
+            &self,
+            _web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let mut http_error = None;
+            if unsafe { navigation_response.isForMainFrame() } {
+                let response = unsafe { navigation_response.response() };
+                let is_http: bool =
+                    unsafe { msg_send![&*response, isKindOfClass: NSHTTPURLResponse::class()] };
+                if is_http {
+                    let status_code: NSInteger = unsafe { msg_send![&*response, statusCode] };
+                    if status_code >= 400 {
+                        http_error = Some(status_code);
+                    }
+                }
+            }
+            decision_handler.call((WKNavigationResponsePolicy::Allow,));
+            if let (Some(code), Some(owner)) = (http_error, self.ivars().owner.load()) {
+                owner.handle_live_playback_unavailable(format!("o serviço respondeu HTTP {code}"));
+            }
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn web_view_did_finish_navigation(
+            &self,
+            _web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+        ) {
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.handle_live_did_finish();
+            }
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn web_view_did_fail_provisional_navigation(
+            &self,
+            _web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            self.report_navigation_error(error);
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn web_view_did_fail_navigation(
+            &self,
+            _web_view: &WKWebView,
+            _navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            self.report_navigation_error(error);
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn web_view_web_content_process_did_terminate(&self, _web_view: &WKWebView) {
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.handle_live_playback_unavailable(
+                    "o processo do WebKit do painel foi encerrado".to_string(),
+                );
+            }
+        }
+    }
+);
+
+impl LivePanelNavigationDelegate {
+    fn new(mtm: MainThreadMarker, owner: &AppDelegate, service: LiveService) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(LivePanelNavigationDelegateIvars {
+            owner: Weak::new(owner),
+            service,
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn report_navigation_error(&self, error: &NSError) {
+        let domain = error.domain().to_string();
+        let code = error.code() as i64;
+        let description = error.localizedDescription().to_string();
+        if let NavigationErrorClass::Recoverable(summary) =
+            classify_wk_navigation_error(&domain, code, &description)
+        {
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.handle_live_playback_unavailable(summary);
+            }
+        }
+    }
 }
 
 struct AppDelegateIvars {
@@ -445,6 +622,9 @@ struct AppDelegateIvars {
     /// Ações da ficha exibida em cada posição (tag dos botões da ficha).
     catalog_cards: RefCell<Vec<CatalogCardActions>>,
     activation_controls: OnceCell<ActivationControls>,
+    live_panel_controls: OnceCell<LivePanelControls>,
+    live_session: RefCell<Option<LiveSession>>,
+    showing_live_panel: Cell<bool>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
     status_menu_actions: RefCell<Vec<(String, isize)>>,
@@ -1039,6 +1219,28 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleLivePanel:))]
+        fn action_toggle_live_panel(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().showing_live_panel.get() {
+                self.close_live_panel();
+            } else {
+                if self.ivars().window_state.get() != WindowState::Visible {
+                    self.apply_window_state(WindowState::Visible);
+                }
+                self.open_live_panel();
+            }
+        }
+
+        #[unsafe(method(playLiveChannel:))]
+        fn action_play_live_channel(&self, _sender: Option<&AnyObject>) {
+            self.play_live_channel_from_field();
+        }
+
+        #[unsafe(method(openLiveInBrowser:))]
+        fn action_open_live_in_browser(&self, _sender: Option<&AnyObject>) {
+            self.open_live_channel_in_browser();
+        }
+
         #[unsafe(method(reevaluateSessionsNow:))]
         fn action_reevaluate_sessions_now(&self, _sender: Option<&AnyObject>) {
             self.handle_system_wake();
@@ -1157,6 +1359,9 @@ impl AppDelegate {
             catalog_state: RefCell::new(CatalogUiState::default()),
             catalog_cards: RefCell::new(Vec::new()),
             activation_controls: OnceCell::new(),
+            live_panel_controls: OnceCell::new(),
+            live_session: RefCell::new(None),
+            showing_live_panel: Cell::new(false),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
             status_menu_actions: RefCell::new(Vec::new()),
@@ -1428,6 +1633,16 @@ impl AppDelegate {
         );
         view_menu.addItem(&history_item);
 
+        let live_item = self.make_menu_item(
+            mtm,
+            "Painel de lives",
+            sel!(toggleLivePanel:),
+            "l",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            Some(self),
+        );
+        view_menu.addItem(&live_item);
+
         view_menu_item.setSubmenu(Some(&view_menu));
         main_menu.addItem(&view_menu_item);
 
@@ -1501,6 +1716,7 @@ impl AppDelegate {
             grid_view_item,
             history_item,
             catalog_item,
+            live_item,
             account_slot_items,
         });
     }
@@ -1958,10 +2174,7 @@ impl AppDelegate {
         let catalog_button = self.make_button(
             mtm,
             "Catálogo de jogos",
-            NSRect::new(
-                NSPoint::new(14.0, 10.0),
-                NSSize::new(SIDEBAR_WIDTH - 28.0, 26.0),
-            ),
+            NSRect::new(NSPoint::new(14.0, 10.0), NSSize::new(half_w, 26.0)),
             sel!(toggleCatalogPanel:),
             -1,
         );
@@ -1970,6 +2183,23 @@ impl AppDelegate {
             "Jogos testados no Mac, com URL oficial e compatibilidade (⌘K)"
         )));
         header.addSubview(&catalog_button);
+
+        // Painel de lives da Twitch e da Kick ao lado do jogo (⌘⌥L)
+        let live_button = self.make_button(
+            mtm,
+            "Lives",
+            NSRect::new(
+                NSPoint::new(14.0 + half_w + 6.0, 10.0),
+                NSSize::new(half_w, 26.0),
+            ),
+            sel!(toggleLivePanel:),
+            -1,
+        );
+        live_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        live_button.setToolTip(Some(ns_string!(
+            "Lives da Twitch e da Kick ao lado do jogo, sem recarregar as sessões (⌘⌥L)"
+        )));
+        header.addSubview(&live_button);
 
         let header_sep = NSBox::initWithFrame(
             NSBox::alloc(mtm),
@@ -2141,13 +2371,21 @@ impl AppDelegate {
         activation_controls.overlay.setHidden(true);
         main_area.addSubview(&activation_controls.overlay);
 
+        // Painel de lives: fora da área principal, para os jogos continuarem visíveis ao lado
+        let live_panel_controls = self.build_live_panel(mtm, root_bounds.size.height);
+        live_panel_controls.divider.setHidden(true);
+        live_panel_controls.panel.setHidden(true);
+        root_view.addSubview(&live_panel_controls.divider);
+        root_view.addSubview(&live_panel_controls.panel);
+
         // Cadeia inicial de keyView para navegação por teclado
         unsafe {
             add_button.setNextKeyView(Some(&focus_mode_button));
             focus_mode_button.setNextKeyView(Some(&grid_mode_button));
             grid_mode_button.setNextKeyView(Some(&history_button));
             history_button.setNextKeyView(Some(&catalog_button));
-            catalog_button.setNextKeyView(Some(&add_button));
+            catalog_button.setNextKeyView(Some(&live_button));
+            live_button.setNextKeyView(Some(&add_button));
         }
         window.setInitialFirstResponder(Some(&new_tab_controls.url_field));
 
@@ -2158,6 +2396,7 @@ impl AppDelegate {
             grid_mode_button,
             history_button,
             catalog_button,
+            live_button,
             scroll_view,
             account_status_label,
             verify_link_button,
@@ -2172,7 +2411,377 @@ impl AppDelegate {
         let _ = self.ivars().catalog_controls.set(catalog_controls);
         let _ = self.ivars().login_controls.set(login_controls);
         let _ = self.ivars().activation_controls.set(activation_controls);
+        let _ = self.ivars().live_panel_controls.set(live_panel_controls);
         let _ = self.ivars().window.set(window);
+    }
+
+    fn build_live_panel(&self, mtm: MainThreadMarker, height: f64) -> LivePanelControls {
+        let width = 400.0;
+        let height = height.max(LIVE_PANEL_HEADER_HEIGHT + 120.0);
+        let body_height = height - LIVE_PANEL_HEADER_HEIGHT;
+
+        let divider = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height)),
+        );
+        divider.setBoxType(NSBoxType::Separator);
+
+        let panel = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
+        );
+
+        // Cabeçalho: título, link do canal, Assistir, Abrir no navegador e estado
+        let header = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, body_height),
+                NSSize::new(width, LIVE_PANEL_HEADER_HEIGHT),
+            ),
+        );
+        header.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+
+        let title_label = make_label(
+            mtm,
+            "Lives · Twitch e Kick",
+            NSRect::new(NSPoint::new(14.0, 116.0), NSSize::new(width - 120.0, 22.0)),
+            &NSFont::boldSystemFontOfSize(14.0),
+            &NSColor::labelColor(),
+        );
+        title_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&title_label);
+
+        let close_button = self.make_button(
+            mtm,
+            "Fechar",
+            NSRect::new(NSPoint::new(width - 92.0, 112.0), NSSize::new(78.0, 28.0)),
+            sel!(toggleLivePanel:),
+            -1,
+        );
+        close_button.setToolTip(Some(ns_string!(
+            "Fechar o painel e liberar a reprodução (⌘⌥L)"
+        )));
+        close_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        header.addSubview(&close_button);
+
+        let url_field = make_input_field(
+            mtm,
+            "https://www.twitch.tv/canal ou https://kick.com/canal",
+            NSRect::new(NSPoint::new(14.0, 76.0), NSSize::new(width - 128.0, 26.0)),
+        );
+        url_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        unsafe {
+            url_field.setTarget(Some(self));
+            url_field.setAction(Some(sel!(playLiveChannel:)));
+        }
+        header.addSubview(&url_field);
+
+        let play_button = self.make_button(
+            mtm,
+            "Assistir",
+            NSRect::new(NSPoint::new(width - 108.0, 74.0), NSSize::new(94.0, 30.0)),
+            sel!(playLiveChannel:),
+            -1,
+        );
+        play_button.setToolTip(Some(ns_string!(
+            "Carregar a live no painel; a reprodução só começa com este clique"
+        )));
+        play_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        header.addSubview(&play_button);
+
+        let browser_button = self.make_button(
+            mtm,
+            "Abrir no navegador",
+            NSRect::new(NSPoint::new(14.0, 40.0), NSSize::new(170.0, 28.0)),
+            sel!(openLiveInBrowser:),
+            -1,
+        );
+        browser_button.setToolTip(Some(ns_string!(
+            "Abrir a página oficial do canal no navegador padrão"
+        )));
+        header.addSubview(&browser_button);
+
+        let status_label = make_wrapping_label(
+            mtm,
+            LIVE_PANEL_IDLE_MESSAGE,
+            NSRect::new(NSPoint::new(14.0, 4.0), NSSize::new(width - 28.0, 34.0)),
+            &NSFont::systemFontOfSize(11.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&status_label);
+
+        let header_sep = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 1.0)),
+        );
+        header_sep.setBoxType(NSBoxType::Separator);
+        header_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&header_sep);
+        panel.addSubview(&header);
+
+        // Corpo: aviso enquanto nada é reproduzido; a WKWebView entra aqui após Assistir
+        let body = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, body_height)),
+        );
+        body.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        let placeholder_label = make_wrapping_label(
+            mtm,
+            "Aceita links de twitch.tv e kick.com. A live roda em uma sessão separada das contas de jogo e é encerrada ao fechar o painel.",
+            NSRect::new(
+                NSPoint::new(24.0, (body_height * 0.5 - 40.0).max(0.0)),
+                NSSize::new(width - 48.0, 80.0),
+            ),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        placeholder_label.setAlignment(NSTextAlignment::Center);
+        placeholder_label.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewMinYMargin
+                | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
+        body.addSubview(&placeholder_label);
+        panel.addSubview(&body);
+
+        unsafe {
+            url_field.setNextKeyView(Some(&play_button));
+            play_button.setNextKeyView(Some(&browser_button));
+            browser_button.setNextKeyView(Some(&close_button));
+            close_button.setNextKeyView(Some(&url_field));
+        }
+
+        LivePanelControls {
+            divider,
+            panel,
+            url_field,
+            browser_button,
+            status_label,
+            body,
+            placeholder_label,
+        }
+    }
+
+    fn open_live_panel(&self) {
+        self.ivars().showing_live_panel.set(true);
+        self.after_live_panel_toggle();
+        if let (Some(window), Some(controls)) = (
+            self.ivars().window.get(),
+            self.ivars().live_panel_controls.get(),
+        ) {
+            let _ = window.makeFirstResponder(Some(&controls.url_field));
+        }
+    }
+
+    /// Fecha o painel e libera a WebView da live (e o processo WebContent dela).
+    fn close_live_panel(&self) {
+        if !self.ivars().showing_live_panel.replace(false) {
+            return;
+        }
+        self.release_live_webview();
+        self.set_live_status(LIVE_PANEL_IDLE_MESSAGE, LiveStatusTone::Info, false);
+        self.after_live_panel_toggle();
+        self.focus_active_surface();
+    }
+
+    fn after_live_panel_toggle(&self) {
+        self.sync_view_mode_controls();
+        self.relayout_views();
+        self.rebuild_info_panel();
+    }
+
+    fn play_live_channel_from_field(&self) {
+        let Some(controls) = self.ivars().live_panel_controls.get() else {
+            return;
+        };
+        match parse_live_channel_link(&controls.url_field.stringValue().to_string()) {
+            Ok(channel) => {
+                controls
+                    .url_field
+                    .setStringValue(&NSString::from_str(&channel.browser_url()));
+                self.start_live_webview(channel);
+            }
+            Err(err) => self.set_live_status(&err.to_string(), LiveStatusTone::Error, false),
+        }
+    }
+
+    fn start_live_webview(&self, channel: LiveChannel) {
+        let mtm = MainThreadMarker::from(self);
+        let Some(controls) = self.ivars().live_panel_controls.get() else {
+            return;
+        };
+        self.release_live_webview();
+
+        // Sessão WebKit própria e não persistente: nenhum cookie ou armazenamento é
+        // compartilhado com os perfis dos jogos nem gravado em disco.
+        let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+        let wk_config = unsafe { WKWebViewConfiguration::new(mtm) };
+        unsafe {
+            wk_config.setWebsiteDataStore(&data_store);
+        }
+        let webview = unsafe {
+            WKWebView::initWithFrame_configuration(
+                WKWebView::alloc(mtm),
+                controls.body.bounds(),
+                &wk_config,
+            )
+        };
+        let delegate = LivePanelNavigationDelegate::new(mtm, self, channel.service());
+        unsafe {
+            webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        }
+        webview.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        controls.placeholder_label.setHidden(true);
+        controls.body.addSubview(&webview);
+
+        let panel_url = channel.panel_url();
+        self.set_live_status(
+            &format!("Carregando {}…", channel.label()),
+            LiveStatusTone::Info,
+            false,
+        );
+        *self.ivars().live_session.borrow_mut() = Some(LiveSession {
+            channel,
+            webview: webview.clone(),
+            playback_failed: false,
+            _navigation_delegate: delegate,
+        });
+
+        if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&panel_url)) {
+            let request = NSURLRequest::requestWithURL(&ns_url);
+            let _ = unsafe { webview.loadRequest(&request) };
+        }
+    }
+
+    /// Remove a WebView da live da hierarquia e solta a última referência a ela,
+    /// encerrando mídia, rede e o processo WebContent associado.
+    fn release_live_webview(&self) {
+        let Some(session) = self.ivars().live_session.borrow_mut().take() else {
+            return;
+        };
+        unsafe {
+            session.webview.setNavigationDelegate(None);
+            session.webview.stopLoading();
+            session
+                .webview
+                .pauseAllMediaPlaybackWithCompletionHandler(None);
+            session
+                .webview
+                .closeAllMediaPresentationsWithCompletionHandler(None);
+        }
+        if let (Some(window), Some(controls)) = (
+            self.ivars().window.get(),
+            self.ivars().live_panel_controls.get(),
+        ) {
+            let webview_has_focus = window.firstResponder().is_some_and(|responder| {
+                responder
+                    .downcast_ref::<NSView>()
+                    .is_some_and(|view| view.isDescendantOf(&session.webview))
+            });
+            if webview_has_focus {
+                let _ = window.makeFirstResponder(Some(&controls.url_field));
+            }
+            controls.placeholder_label.setHidden(false);
+        }
+        session.webview.removeFromSuperview();
+    }
+
+    fn open_live_channel_in_browser(&self) {
+        let Some(controls) = self.ivars().live_panel_controls.get() else {
+            return;
+        };
+        let channel = match parse_live_channel_link(&controls.url_field.stringValue().to_string()) {
+            Ok(channel) => channel,
+            Err(err) => {
+                self.set_live_status(&err.to_string(), LiveStatusTone::Error, false);
+                return;
+            }
+        };
+        let (_, opened) = self.open_url_in_default_browser(&channel.browser_url());
+        if opened {
+            self.set_live_status(
+                &format!("{} aberto no navegador padrão.", channel.label()),
+                LiveStatusTone::Info,
+                false,
+            );
+        } else {
+            self.set_live_status(
+                "Não foi possível abrir o navegador padrão do macOS.",
+                LiveStatusTone::Error,
+                true,
+            );
+        }
+    }
+
+    fn handle_live_did_finish(&self) {
+        let label = {
+            let session = self.ivars().live_session.borrow();
+            match session.as_ref() {
+                Some(session) if !session.playback_failed => session.channel.label(),
+                _ => return,
+            }
+        };
+        self.set_live_status(
+            &format!(
+                "{label} no painel. Use os controles do player para pausar ou ajustar o volume."
+            ),
+            LiveStatusTone::Info,
+            false,
+        );
+    }
+
+    fn handle_live_playback_unavailable(&self, reason: String) {
+        {
+            let mut session = self.ivars().live_session.borrow_mut();
+            let Some(session) = session.as_mut() else {
+                return;
+            };
+            session.playback_failed = true;
+        }
+        self.set_live_status(
+            &format!("Reprodução interna indisponível ({reason}). Use Abrir no navegador."),
+            LiveStatusTone::Error,
+            true,
+        );
+    }
+
+    fn handle_live_navigation_blocked(&self, service: LiveService) {
+        self.set_live_status(
+            &format!(
+                "O painel só abre páginas oficiais da {}. Use Abrir no navegador para continuar fora do hub.",
+                service.display_name()
+            ),
+            LiveStatusTone::Error,
+            true,
+        );
+    }
+
+    /// Atualiza o estado do painel; `offer_browser` destaca **Abrir no navegador**.
+    fn set_live_status(&self, message: &str, tone: LiveStatusTone, offer_browser: bool) {
+        let Some(controls) = self.ivars().live_panel_controls.get() else {
+            return;
+        };
+        controls
+            .status_label
+            .setStringValue(&NSString::from_str(message));
+        let color = match tone {
+            LiveStatusTone::Info => NSColor::secondaryLabelColor(),
+            LiveStatusTone::Error => NSColor::systemRedColor(),
+        };
+        controls.status_label.setTextColor(Some(&color));
+        let accent = NSColor::controlAccentColor();
+        controls
+            .browser_button
+            .setBezelColor(offer_browser.then_some(&*accent));
     }
 
     fn build_grid_tile_controls(
@@ -3524,6 +4133,7 @@ impl AppDelegate {
 
         self.stop_link_listener();
         self.cancel_all_retry_timers();
+        self.release_live_webview();
         let _ = self.ivars().recovery.borrow_mut().on_app_shutdown();
 
         if self
@@ -6030,6 +6640,17 @@ impl AppDelegate {
             sidebar
                 .history_button
                 .setTitle(&NSString::from_str(&history_title));
+            if self.ivars().showing_live_panel.get() {
+                sidebar.live_button.setFont(Some(&active_font));
+                sidebar
+                    .live_button
+                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
+            } else {
+                sidebar.live_button.setFont(Some(&inactive_font));
+                sidebar
+                    .live_button
+                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
             if showing_history {
                 sidebar.history_button.setFont(Some(&active_font));
                 sidebar
@@ -6085,6 +6706,13 @@ impl AppDelegate {
             } else {
                 NSControlStateValueOff
             });
+            menus
+                .live_item
+                .setState(if self.ivars().showing_live_panel.get() {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
 
             let (active_accounts, selected_id) = {
                 let guard = self.ivars().context.borrow();
@@ -6578,6 +7206,7 @@ impl AppDelegate {
         let login = self.ivars().login_controls.get();
         let activation_controls = self.ivars().activation_controls.get();
 
+        self.layout_main_area_and_live_panel(main_area);
         let bounds = main_area.bounds();
         game_container.setFrame(bounds);
         grid_backdrop.setFrame(game_container.bounds());
@@ -6858,6 +7487,51 @@ impl AppDelegate {
                     }
                 }
             }
+        }
+    }
+
+    /// Divide a área à direita da sidebar entre jogos e painel de lives.
+    ///
+    /// Só altera frames: as `WKWebView`s dos jogos continuam na mesma hierarquia,
+    /// sem recarregar nem encerrar sessões ao abrir ou fechar o painel.
+    fn layout_main_area_and_live_panel(&self, main_area: &NSView) {
+        let Some(root_view) = self.ivars().window.get().and_then(|w| w.contentView()) else {
+            return;
+        };
+        let root = root_view.bounds();
+        let main_x = SIDEBAR_WIDTH + 1.0;
+        let available = (root.size.width - main_x).max(200.0);
+        let height = root.size.height;
+        let panel_width = if self.ivars().showing_live_panel.get() {
+            live_panel_width(available)
+        } else {
+            0.0
+        };
+        let show_panel = panel_width > 0.0;
+        let main_width = if show_panel {
+            available - panel_width - 1.0
+        } else {
+            available
+        };
+        main_area.setFrame(NSRect::new(
+            NSPoint::new(main_x, 0.0),
+            NSSize::new(main_width, height),
+        ));
+
+        let Some(live) = self.ivars().live_panel_controls.get() else {
+            return;
+        };
+        live.divider.setHidden(!show_panel);
+        live.panel.setHidden(!show_panel);
+        if show_panel {
+            live.divider.setFrame(NSRect::new(
+                NSPoint::new(main_x + main_width, 0.0),
+                NSSize::new(1.0, height),
+            ));
+            live.panel.setFrame(NSRect::new(
+                NSPoint::new(main_x + main_width + 1.0, 0.0),
+                NSSize::new(panel_width, height),
+            ));
         }
     }
 
@@ -7352,6 +8026,27 @@ impl AppDelegate {
         }
     }
 
+    /// Preenche o link do painel de lives e aciona **Assistir** (`play`) ou
+    /// **Abrir no navegador**, como o usuário faria.
+    fn run_live_panel_action(&self, url: &str, play: bool) -> ControlResponse {
+        if !self.ivars().showing_live_panel.get() {
+            self.open_live_panel();
+        }
+        let Some(controls) = self.ivars().live_panel_controls.get() else {
+            return ControlResponse::err("painel de lives indisponível");
+        };
+        controls.url_field.setStringValue(&NSString::from_str(url));
+        if play {
+            self.play_live_channel_from_field();
+        } else {
+            self.open_live_channel_in_browser();
+        }
+        ControlResponse::ok(json!({
+            "live_status": controls.status_label.stringValue().to_string(),
+            "status": self.build_status_json(),
+        }))
+    }
+
     fn handle_control_envelope(&self, envelope: ControlEnvelope) {
         match envelope.command {
             ControlCommand::Status => {
@@ -7400,8 +8095,30 @@ impl AppDelegate {
                     .reply_tx
                     .send(ControlResponse::ok(self.build_status_json()));
             }
+            ControlCommand::OpenLivePanel => {
+                if !self.ivars().showing_live_panel.get() {
+                    self.open_live_panel();
+                }
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
             ControlCommand::CloseCatalogPanel => {
                 self.close_catalog_panel();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::PlayLiveChannel { url } => {
+                let reply = self.run_live_panel_action(&url, true);
+                let _ = envelope.reply_tx.send(reply);
+            }
+            ControlCommand::OpenLiveInBrowser { url } => {
+                let reply = self.run_live_panel_action(&url, false);
+                let _ = envelope.reply_tx.send(reply);
+            }
+            ControlCommand::CloseLivePanel => {
+                self.close_live_panel();
                 let _ = envelope
                     .reply_tx
                     .send(ControlResponse::ok(self.build_status_json()));
@@ -7999,8 +8716,30 @@ impl AppDelegate {
 
         let notification_status = self.ivars().notifier.borrow().as_ref().map(|n| n.status());
         let activation_snapshot = self.ivars().activation.borrow().snapshot();
+        let live_panel_json = {
+            let session = self.ivars().live_session.borrow();
+            let web_pid: Option<i32> = session.as_ref().map(|session| unsafe {
+                let responds: bool = msg_send![
+                    &session.webview,
+                    respondsToSelector: sel!(_webProcessIdentifier)
+                ];
+                if responds {
+                    msg_send![&session.webview, _webProcessIdentifier]
+                } else {
+                    0
+                }
+            });
+            json!({
+                "open": self.ivars().showing_live_panel.get(),
+                "webview_loaded": session.is_some(),
+                "channel": session.as_ref().map(|s| s.channel.label()),
+                "panel_url": session.as_ref().map(|s| s.channel.panel_url()),
+                "playback_failed": session.as_ref().map(|s| s.playback_failed),
+                "web_pid": web_pid,
+            })
+        };
 
-        json!({
+        let mut status = json!({
             "pid": std::process::id(),
             "app_version": env!("CARGO_PKG_VERSION"),
             "git_sha": crate::config::compile_time_git_sha(),
@@ -8042,7 +8781,10 @@ impl AppDelegate {
             "notification_status": notification_status,
             "recent_events": recent_events,
             "sidebar_groups": groups_json,
-        })
+        });
+        // Fora do `json!` acima: o objeto já está no limite de recursão da macro.
+        status["live_panel"] = live_panel_json;
+        status
     }
 }
 

@@ -41,6 +41,16 @@ pub enum ControlCommand {
         game_id: String,
     },
     OpenTopidleRanking,
+    OpenLivePanel,
+    /// Simula colar o link no painel de lives e clicar em **Assistir**.
+    PlayLiveChannel {
+        url: String,
+    },
+    /// Simula colar o link no painel de lives e clicar em **Abrir no navegador**.
+    OpenLiveInBrowser {
+        url: String,
+    },
+    CloseLivePanel,
     RetrySession {
         account_id: String,
     },
