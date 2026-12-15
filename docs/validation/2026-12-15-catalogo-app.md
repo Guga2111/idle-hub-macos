@@ -96,7 +96,7 @@ Depende de um Mac com o app empacotado, vínculo real com o serviço do hub em p
 2. Abrir o catálogo. A lista deve continuar aparecendo, com a linha discreta "Serviço do Idle Hub indisponível. Exibindo a última lista salva neste Mac (confirmada há …); ela pode estar desatualizada."
 3. Sair do app (`⌘Q`), reabrir ainda offline e abrir o catálogo. A mesma lista deve aparecer com o aviso.
 4. Ainda offline, clicar em **Adicionar conta** em Trimps. O formulário deve abrir e a conta ser criada; o jogo só carrega quando a rede voltar.
-5. Religar a rede e clicar em **Atualizar**. O aviso deve sumir e o cabeçalho mostrar a confirmação recente.
+5. Religar a rede e clicar em **Atualizar**. O aviso deve sumir. O cabeçalho continua mostrando quando a versão foi **recebida** (`200`); a revalidação com `304` só atualiza a data de confirmação usada no aviso.
 
 ### 3.4 Teclado e acessibilidade
 
@@ -110,3 +110,63 @@ Depende de um Mac com o app empacotado, vínculo real com o serviço do hub em p
 - O catálogo é atualizado ao abrir o app, ao abrir o painel e pelo botão **Atualizar**, sem consulta periódica em segundo plano. Com `ETag`, cada revalidação sem mudança custa um `304` sem corpo.
 - As observações longas são exibidas em até 4 linhas na ficha. O texto completo aparece na dica (tooltip) do campo.
 - Os cartões são montados com AppKit puro, sem medição de texto. A altura das observações é estimada pela quantidade de caracteres.
+
+---
+
+## 5. Validação integrada (15/12/2026)
+
+**SHA base:** `e70be5b` (`main`, com #267, #268, #269 e #270 mergeadas)  
+**Ambiente:** Apple Silicon, macOS 26.6, Rust `1.100.1` (mesma versão do CI)
+
+Esta rodada repete o roteiro do catálogo sobre a `main` integrada, no binário release e pela interface, com estado, contas e serviço de Chaves descartáveis. A seção 5.3 descreve uma regressão encontrada pela interface e a correção incluída nesta entrega.
+
+### 5.1 Binário release (automação pelo socket de controle)
+
+```sh
+cd app
+cargo build --release --locked
+python3 scripts/validate_catalog.py --bin target/release/idle-hub --out <relatorio.json>
+```
+
+| Execução | Resultado |
+| --- | --- |
+| `e70be5b` sem alterações | **27 verificações passaram** (as 19 da #267 mais as 8 da #268) |
+| Com a correção da seção 5.3 | **27 verificações passaram** |
+
+O relatório lista 8 consultas ao serviço local: a primeira sem `If-None-Match`, as revalidações com o `ETag` guardado (`304`), o `503` e as tentativas com o serviço desligado.
+
+Observação de ambiente: nesta máquina, `cargo build --release` emite o aviso `stripping debug info with rust-objcopy failed` porque falta o `libLLVM.dylib` do `rust-objcopy` na instalação local do rustup. O binário é gerado normalmente e o aviso não vem do código.
+
+### 5.2 Interface (AppKit, janela visível)
+
+O binário release foi aberto com `--window-state visible`, estado em diretório temporário, `--keychain-service`/`--login-vault-service` próprios e `--hub-url` apontando para o mesmo serviço local de `validate_catalog.py` (classe `CatalogService`, reaproveitada). Todas as ações foram feitas pela árvore de acessibilidade do macOS (`orca computer`: clique em botões, digitação nos campos e leitura dos textos exibidos), sem usar o socket de controle. A única exceção foi encerrar o app antes de reabri-lo offline.
+
+| Roteiro | Exercitado pela interface | Resultado |
+| --- | --- | --- |
+| 3.1 | **Catálogo de jogos** na barra lateral → cabeçalho `Versão 2026-12-15.1 · 2 jogo(s) · recebida agora`, fichas com compatibilidade `testado em 13/12/2026` → **Adicionar conta** em Evolve Idle abre o formulário com a URL oficial e `Evolve Idle` preenchidos e o foco no nome da conta → **Abrir jogo** cria `Evolve Idle · UI 1`, agrupada com `1/4` | Passou |
+| 3.2 | Mais 3 contas pelo catálogo → ficha `4/4 ativas · limite atingido` → a 5ª mostra no formulário `Limite de 4 sessões simultâneas atingido para "Evolve Idle" (4/4 ativas). Encerre uma sessão deste jogo antes de abrir outra.` → selecionar uma conta e encerrar outra pelo `×` da barra lateral → ficha `3/4 sessões ativas` → **Adicionar conta** ocupa a vaga → Trimps abre com Evolve Idle em 4/4 | Passou após a correção da seção 5.3 |
+| 3.3 | Serviço em `503` + **Atualizar** → lista visível com o aviso. Serviço de volta + **Atualizar** → o aviso some. Serviço desligado + **Atualizar** → `⚠︎ Serviço do Idle Hub indisponível. Exibindo a última lista salva neste Mac (confirmada agora); ela pode estar desatualizada.` → **Adicionar conta** em Trimps funciona offline. App encerrado e reaberto com o serviço inacessível → mesma lista, mesmo aviso e **Adicionar conta** funcionando | Passou |
+
+Ao todo foram 20 verificações pela interface e 1 pela reabertura offline. As capturas da janela foram conferidas visualmente: formulário com a mensagem do limite, catálogo em 4/4 e catálogo reaberto offline com o aviso. A 3.4 (VoiceOver e ordem de `Tab`) não foi repetida, porque depende de interação humana com o leitor de tela.
+
+### 5.3 Regressão encontrada: clicar em uma conta da barra lateral encerrava o app
+
+No roteiro 3.2, o passo "Encerrar uma conta de Evolve Idle (`×` na barra lateral)" encerrou o app no binário release de `e70be5b`:
+
+```
+thread 'main' panicked at src/macos_app.rs:7184:43:
+RefCell already borrowed
+```
+
+Reproduzido de forma isolada: com duas contas abertas, um clique no nome de uma conta na barra lateral também encerra o app.
+
+**Causa:** as ações `selectAccountFromSidebar:`, `closeSessionFromSidebar:`, `selectAccountFromStatusMenu:`, `openAccountFromHistory:` e `retryAccountFromHistory:` liam o id com `if let Some(id) = self.ivars().<lista>.borrow().get(tag).copied() { … }`. Na edição 2021, o `Ref` temporário desse `if let` continua vivo durante o corpo do bloco. A ação chamada ali (`select_or_activate_account`, `close_account_session`) reconstrói a barra lateral e o menu de status, que fazem `borrow_mut()` na mesma lista, e o `RefCell` entra em pânico. O código vem de `7483788` (13/12). A automação não pegou o problema porque usa o socket de controle, que não passa por essas ações AppKit.
+
+**Correção (`app/src/macos_app.rs`):** a função `id_for_sender_tag` lê o `tag` do controle, copia o `Uuid` e libera o empréstimo antes de a ação rodar. As cinco ações acima e as duas que já liam o id em um `let` separado (`deleteAccountFromSidebar:` e `openLoginFromSidebar:`) passaram a usar essa função. O comportamento não muda para `tag` negativo ou fora da lista: nada acontece.
+
+**Verificação após a correção:** `cargo fmt --check` passou, `cargo clippy --all-targets --locked -- -D warnings` passou sem avisos, `cargo test --locked` passou com 86 testes, `cargo build --release --locked` passou, `validate_catalog.py` passou com 27 verificações e o roteiro 3.2 inteiro passou pela interface, inclusive a seleção e o `×` na barra lateral. As ações do menu de status e do histórico tinham o mesmo defeito e receberam a mesma correção, mas não foram exercitadas pela interface nesta rodada.
+
+### 5.4 Depende de build publicado
+
+- A única release publicada é a `v0.1.0` (pre-release, `fcaa90d`), anterior ao catálogo. Ela não tem o painel **Catálogo de jogos**. O roteiro da seção 3 com o `.dmg` precisa de uma nova release a partir da `main` com esta correção. A publicação de release está fora do escopo desta tarefa.
+- O uso com o serviço de produção depende do deploy da parte 1/2 (ver [validação do servidor, seção 5](2026-12-15-catalogo-servidor.md#5-validação-integrada-15122026)). Hoje `GET /api/v1/catalog` responde `404` em produção.

@@ -108,3 +108,40 @@ curl -sS "$BASE/api/v1/catalog" | python3 -m json.tool   # version e games confo
 ```
 
 Também é preciso confirmar que o proxy reverso Nginx repassa `ETag` e `If-None-Match`. Se o `gzip` global da VPS comprimir `application/json`, o Nginx converte o `ETag` em `W/"..."`. O servidor compara `If-None-Match` de forma fraca, então o `304` continua valendo.
+
+---
+
+## 5. Validação integrada (15/12/2026)
+
+**SHA base:** `e70be5b` (`main`). O servidor não foi alterado nesta rodada.
+
+### 5.1 Servidor local (roteiro da seção 4)
+
+Servidor compilado com `cargo build --locked` e iniciado em `127.0.0.1:3917` contra um PostgreSQL `17.12-alpine` descartável em container (`127.0.0.1:54381`, removido ao final). Os comandos da seção 4 foram executados com `BASE=http://127.0.0.1:3917`:
+
+| Verificação | Resultado |
+| --- | --- |
+| `curl -sSI "$BASE/api/v1/catalog"` | `200 OK`, `content-type: application/json`, `etag: "6d3b7c81…7b6843"`, `cache-control: public, max-age=300`, `content-length: 804`, com `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` e CSP |
+| `If-None-Match` com o mesmo `ETag` | `304`, corpo vazio |
+| `If-None-Match: W/"<etag>"` (forma que o `gzip` do Nginx produz) | `304`, corpo vazio |
+| `If-None-Match` com `ETag` antigo | `200`, 804 bytes |
+| `POST /api/v1/catalog` | `405` |
+| SHA-256 do corpo recebido | Igual ao `ETag` (`6d3b7c81912244e77aa452b9a54b3c224ad71e82870084c3edcb7124717b6843`) |
+| Corpo × `server/assets/catalog.json` | JSON idêntico: `version` `2026-12-15.1`, `evolve-idle` e `trimps` `compativel`, `topidle_slug: null` |
+
+Como não houve mudança em `server/`, `cargo fmt`, Clippy e os testes com PostgreSQL não foram repetidos aqui. Eles rodam no CI do PR.
+
+### 5.2 Versão pública (somente leitura)
+
+O endereço do produto está configurado na variável `IDLE_HUB_PUBLIC_BASE_URL` do ambiente `production` do repositório (`https://idlehub.luisgosampaio.com`). Só foram feitas requisições `GET`:
+
+| Requisição | Resultado |
+| --- | --- |
+| `GET /healthz` | `200`, `{"status":"ok","database":"ok","version":"0.1.0","git_sha":"782f34136dbfdd6fe2098314628e2620f5f14722"}` |
+| `GET /api/v1/catalog` | `404` (Nginx) |
+
+O último deploy de produção (workflow **Deploy Server (VPS)**, 15/12/2026 02:31 UTC) publicou `782f341`, anterior a `ed482b5`, que adicionou o endpoint. O `404` é esperado e não indica regressão.
+
+### 5.3 Depende de deploy
+
+O roteiro da seção 4 contra a VPS (`200` + `ETag`, `304` atravessando o Nginx e conteúdo igual a `server/assets/catalog.json`) continua pendente até um novo deploy da `main`, que está fora do escopo desta tarefa. O comportamento com `W/"…"`, o caso do `gzip` do Nginx, já foi confirmado no servidor local.
