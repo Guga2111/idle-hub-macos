@@ -983,56 +983,26 @@ define_class!(
 
         #[unsafe(method(selectAccountFromSidebar:))]
         fn action_select_account_from_sidebar(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    if let Some(account_id) = self
-                        .ivars()
-                        .sidebar_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied()
-                    {
-                        let _ = self.select_or_activate_account(account_id);
-                    }
-                }
+            let account_id = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender);
+            if let Some(account_id) = account_id {
+                let _ = self.select_or_activate_account(account_id);
             }
         }
 
         #[unsafe(method(selectAccountFromStatusMenu:))]
         fn action_select_account_from_status_menu(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    if let Some(account_id) = self
-                        .ivars()
-                        .status_menu_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied()
-                    {
-                        let _ = self.select_or_activate_account(account_id);
-                        self.apply_window_state(WindowState::Visible);
-                    }
-                }
+            let account_id = id_for_sender_tag(&self.ivars().status_menu_account_ids, sender);
+            if let Some(account_id) = account_id {
+                let _ = self.select_or_activate_account(account_id);
+                self.apply_window_state(WindowState::Visible);
             }
         }
 
         #[unsafe(method(closeSessionFromSidebar:))]
         fn action_close_session_from_sidebar(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    if let Some(account_id) = self
-                        .ivars()
-                        .sidebar_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied()
-                    {
-                        let _ = self.close_account_session(account_id);
-                    }
-                }
+            let account_id = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender);
+            if let Some(account_id) = account_id {
+                let _ = self.close_account_session(account_id);
             }
         }
 
@@ -1047,46 +1017,26 @@ define_class!(
 
         #[unsafe(method(deleteAccountFromSidebar:))]
         fn action_delete_account_from_sidebar(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    let account_id = self
-                        .ivars()
-                        .sidebar_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied();
-                    if let Some(account_id) = account_id {
-                        // Conta com login no cofre: o usuário confirma que o login sai junto.
-                        let confirmed = !self.account_has_login(account_id)
-                            || self.confirm_destructive(
-                                "Remover o perfil e o login salvo?",
-                                "Esta conta tem um login guardado no cofre. Remover o perfil também exclui esse login das Chaves deste Mac.",
-                                "Remover",
-                            );
-                        if confirmed {
-                            let _ = self.delete_account_profile(account_id);
-                        }
-                    }
+            let account_id = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender);
+            if let Some(account_id) = account_id {
+                // Conta com login no cofre: o usuário confirma que o login sai junto.
+                let confirmed = !self.account_has_login(account_id)
+                    || self.confirm_destructive(
+                        "Remover o perfil e o login salvo?",
+                        "Esta conta tem um login guardado no cofre. Remover o perfil também exclui esse login das Chaves deste Mac.",
+                        "Remover",
+                    );
+                if confirmed {
+                    let _ = self.delete_account_profile(account_id);
                 }
             }
         }
 
         #[unsafe(method(openLoginFromSidebar:))]
         fn action_open_login_from_sidebar(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    let account_id = self
-                        .ivars()
-                        .sidebar_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied();
-                    if let Some(account_id) = account_id {
-                        let _ = self.open_login_panel(account_id);
-                    }
-                }
+            let account_id = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender);
+            if let Some(account_id) = account_id {
+                let _ = self.open_login_panel(account_id);
             }
         }
 
@@ -1248,37 +1198,17 @@ define_class!(
 
         #[unsafe(method(openAccountFromHistory:))]
         fn action_open_account_from_history(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    if let Some(account_id) = self
-                        .ivars()
-                        .history_action_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied()
-                    {
-                        let _ = self.select_or_activate_account(account_id);
-                    }
-                }
+            let account_id = id_for_sender_tag(&self.ivars().history_action_account_ids, sender);
+            if let Some(account_id) = account_id {
+                let _ = self.select_or_activate_account(account_id);
             }
         }
 
         #[unsafe(method(retryAccountFromHistory:))]
         fn action_retry_account_from_history(&self, sender: Option<&AnyObject>) {
-            if let Some(obj) = sender {
-                let tag: isize = unsafe { msg_send![obj, tag] };
-                if tag >= 0 {
-                    if let Some(account_id) = self
-                        .ivars()
-                        .history_action_account_ids
-                        .borrow()
-                        .get(tag as usize)
-                        .copied()
-                    {
-                        let _ = self.trigger_manual_retry(account_id);
-                    }
-                }
+            let account_id = id_for_sender_tag(&self.ivars().history_action_account_ids, sender);
+            if let Some(account_id) = account_id {
+                let _ = self.trigger_manual_retry(account_id);
             }
         }
 
@@ -8981,6 +8911,18 @@ fn centered_card_rect(bounds: NSRect, width: f64, height: f64) -> NSRect {
 
 fn parse_account_id(raw: &str) -> Result<Uuid, String> {
     Uuid::parse_str(raw).map_err(|_| "account_id UUID inválido".to_string())
+}
+
+/// Devolve o id na posição do `tag` do controle que disparou a ação.
+///
+/// O `Ref` do `RefCell` termina aqui, antes de a ação rodar. Lido direto no
+/// `if let`, ele continuaria vivo no corpo do bloco, e a ação que reconstrói a
+/// barra lateral, o menu de status ou o histórico pediria `borrow_mut` na mesma
+/// lista e o app encerraria com "RefCell already borrowed".
+fn id_for_sender_tag(ids: &RefCell<Vec<Uuid>>, sender: Option<&AnyObject>) -> Option<Uuid> {
+    let tag: isize = unsafe { msg_send![sender?, tag] };
+    let index = usize::try_from(tag).ok()?;
+    ids.borrow().get(index).copied()
 }
 
 /// Copia a senha marcada como conteúdo sensível e devolve o `changeCount` resultante,
