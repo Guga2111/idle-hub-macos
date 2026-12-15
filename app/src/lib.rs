@@ -12,4 +12,5 @@ pub mod model;
 pub mod notifications;
 pub mod recovery;
 pub mod storage;
+pub mod topidle;
 pub mod url_policy;

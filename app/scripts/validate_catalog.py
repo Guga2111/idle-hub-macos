@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validação ponta a ponta do catálogo no app (#267, parte 2/2).
+"""Validação ponta a ponta do catálogo no app (#267, parte 2/2, e #268).
 
 Executa o binário real `idle-hub` (AppKit + WebKit + SQLite) contra um serviço
 de catálogo local controlado em `http://127.0.0.1:<porta>/api/v1/catalog`, com
@@ -12,6 +12,11 @@ o mesmo formato, `ETag` e `304` do servidor (`server/src/web/api.rs`), e comprov
    mensagem do fluxo manual, e outro jogo do catálogo continua liberado.
 3. Com o serviço respondendo `503` ou fora do ar, inclusive após reabrir o app,
    a última lista continua consultável e marcada como possivelmente desatualizada.
+4. **Votar no TopIdle** (#268) entrega ao navegador padrão só o link oficial do
+   jogo correto (`https://topidle.com/jogo/<id>?votar=1`, sem dado de conta);
+   a ficha sem vínculo não oferece a ação; o ranking mensal abre o link oficial.
+   O app roda com `--capture-browser-url-for-testing`: registra o link em vez de
+   abrir o navegador (a abertura real está no roteiro manual).
 
 Isola o estado em um diretório temporário e usa um serviço de Chaves próprio
 (`--keychain-service`) para nunca tocar no vínculo real do Mac. A janela fica
@@ -35,6 +40,13 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+# Identificador fictício só deste serviço de teste: valida a montagem do link,
+# não um vínculo real (o catálogo publicado não tem jogos no TopIdle ainda).
+TRIMPS_TEST_TOPIDLE_SLUG = "trimps-teste-a1b2c3"
+TRIMPS_VOTE_URL = f"https://topidle.com/jogo/{TRIMPS_TEST_TOPIDLE_SLUG}?votar=1"
+TOPIDLE_RANKING_URL = "https://topidle.com/jogos-idle-lancados"
 
 CATALOG = {
     "version": "2026-12-15.1",
@@ -61,7 +73,7 @@ CATALOG = {
                 "tested_at": "2026-12-13",
                 "notes": "4 sessões simultâneas em perfis isolados.",
             },
-            "topidle_slug": None,
+            "topidle_slug": TRIMPS_TEST_TOPIDLE_SLUG,
         },
     ],
 }
@@ -155,6 +167,7 @@ class IdleHub:
             "--skip-activation-for-testing",
             "--scheduling-policy", "none",
             "--window-state", "hidden",
+            "--capture-browser-url-for-testing",
         ]
         self.proc: subprocess.Popen[str] | None = None
 
@@ -213,6 +226,30 @@ def check(cond: bool, message: str, report: list[str]) -> None:
     print(f"  ✓ {message}")
 
 
+def check_topidle(app: "IdleHub", checks: list[str]) -> None:
+    cat = app.catalog()
+    games = {g["id"]: g for g in cat["snapshot"]["games"]}
+    check(games["trimps"]["topidle_vote_url"] == TRIMPS_VOTE_URL, "ficha com vínculo expõe o link de votação do próprio jogo", checks)
+    check(games["evolve-idle"]["topidle_vote_url"] is None, "ficha sem vínculo não oferece Votar no TopIdle", checks)
+    check(cat["topidle_ranking_url"] == TOPIDLE_RANKING_URL, "catálogo expõe o ranking mensal oficial", checks)
+
+    vote = app.cmd({"cmd": "vote_on_topidle", "game_id": "trimps"})
+    opened = urlsplit(vote["opened_url"])
+    check(vote["opened_url"] == TRIMPS_VOTE_URL, "Votar no TopIdle entrega ao navegador o link do jogo correto", checks)
+    check(
+        opened.scheme == "https"
+        and opened.netloc == "topidle.com"
+        and parse_qsl(opened.query) == [("votar", "1")]
+        and not opened.fragment,
+        "link de votação sem dados de conta, perfil, dispositivo ou usuário",
+        checks,
+    )
+    no_link = app.raw({"cmd": "vote_on_topidle", "game_id": "evolve-idle"})
+    check(not no_link["ok"] and "TopIdle" in no_link.get("error", ""), "votar em jogo sem vínculo é recusado", checks)
+    ranking = app.cmd({"cmd": "open_topidle_ranking"})
+    check(ranking["opened_url"] == TOPIDLE_RANKING_URL, "ranking mensal abre o link oficial do TopIdle", checks)
+
+
 def run(binary: Path) -> dict[str, Any]:
     checks: list[str] = []
     service = CatalogService()
@@ -236,7 +273,10 @@ def run(binary: Path) -> dict[str, Any]:
             status = app.cmd({"cmd": "status"})
             check(status["main_view_mode"] == "catalog", "painel do catálogo visível na área principal", checks)
 
-            print("2. Adicionar conta pelo catálogo e limite por jogo")
+            print("2. Votar no TopIdle e ranking mensal (#268)")
+            check_topidle(app, checks)
+
+            print("3. Adicionar conta pelo catálogo e limite por jogo")
             opened = app.cmd({"cmd": "add_account_from_catalog", "game_id": "evolve-idle"})
             check(opened["main_view_mode"] == "new_tab", "Adicionar conta abre o formulário normal de nova aba", checks)
             for idx in range(1, 5):
@@ -268,14 +308,14 @@ def run(binary: Path) -> dict[str, Any]:
             trimps = app.cmd({"cmd": "add_account_from_catalog", "game_id": "trimps", "submit": True})
             check(trimps["group"]["name"] == "Trimps", "outro jogo do catálogo continua liberado", checks)
 
-            print("3. Serviço respondendo 503")
+            print("4. Serviço respondendo 503")
             service.fail_with_503 = True
             app.cmd({"cmd": "refresh_catalog"})
             cat = app.wait_catalog("unavailable")
             check(cat["snapshot"]["version"] == CATALOG["version"], "com 503 a última lista continua consultável", checks)
             service.fail_with_503 = False
 
-        print("4. App reaberto com o serviço fora do ar")
+        print("5. App reaberto com o serviço fora do ar")
         service.stop()
         with IdleHub(binary, state_dir, service.url, keychain_service) as app:
             app.cmd({"cmd": "open_catalog_panel"})
@@ -284,6 +324,8 @@ def run(binary: Path) -> dict[str, Any]:
             check(bool(cat["unavailable_reason"]), "motivo da indisponibilidade registrado para o aviso discreto", checks)
             data = app.cmd({"cmd": "add_account_from_catalog", "game_id": "trimps", "submit": True})
             check(data["group"]["name"] == "Trimps", "Adicionar conta funciona offline a partir da lista salva", checks)
+            vote = app.cmd({"cmd": "vote_on_topidle", "game_id": "trimps"})
+            check(vote["opened_url"] == TRIMPS_VOTE_URL, "Votar no TopIdle funciona offline a partir da lista salva", checks)
 
     return {
         "binary": str(binary),
@@ -293,7 +335,7 @@ def run(binary: Path) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validação do catálogo no app (#267)")
+    parser = argparse.ArgumentParser(description="Validação do catálogo no app (#267, #268)")
     parser.add_argument("--bin", required=True, type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()

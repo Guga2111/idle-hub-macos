@@ -33,7 +33,9 @@ use objc2_web_kit::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::catalog::{format_elapsed_since, CatalogFetch, CatalogFreshness, CompatibilityStatus};
+use crate::catalog::{
+    format_elapsed_since, CatalogCardActions, CatalogFetch, CatalogFreshness, CompatibilityStatus,
+};
 use crate::config::{AppConfig, SchedulingPolicy, WindowState};
 use crate::control::{ControlCommand, ControlEnvelope, ControlResponse, ControlServer};
 use crate::device_link::{
@@ -60,6 +62,7 @@ use crate::recovery::{
     is_recoverable_http_status, FailureKind, LoginRequiredReason, NavigationErrorClass,
     PageAuthSnapshot, RecoveryAction, RecoveryConfig, RecoveryManager, WakeProbeResult,
 };
+use crate::topidle::{validate_topidle_link, TOPIDLE_RANKING_URL};
 
 const SIDEBAR_WIDTH: f64 = 276.0;
 const SIDEBAR_HEADER_HEIGHT: f64 = 162.0;
@@ -178,6 +181,12 @@ struct CatalogControls {
     scroll_view: Retained<NSScrollView>,
 }
 
+/// Link externo entregue ao navegador padrão (`NSWorkspace`).
+struct OpenedExternalLink {
+    url: String,
+    default_browser_app_path: Option<String>,
+}
+
 /// Estado da atualização do catálogo nesta execução do app.
 #[derive(Default)]
 struct CatalogUiState {
@@ -294,8 +303,8 @@ struct AppDelegateIvars {
     history_controls: OnceCell<HistoryControls>,
     catalog_controls: OnceCell<CatalogControls>,
     catalog_state: RefCell<CatalogUiState>,
-    /// Ficha do catálogo exibida em cada posição (tag do botão Adicionar conta).
-    catalog_prefills: RefCell<Vec<NewTabPrefill>>,
+    /// Ações da ficha exibida em cada posição (tag dos botões da ficha).
+    catalog_cards: RefCell<Vec<CatalogCardActions>>,
     activation_controls: OnceCell<ActivationControls>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
@@ -794,6 +803,25 @@ define_class!(
             }
         }
 
+        #[unsafe(method(voteOnTopIdleFromCatalog:))]
+        fn action_vote_on_topidle_from_catalog(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if let Ok(index) = usize::try_from(tag) {
+                    if let Err(err) = self.vote_on_topidle_from_catalog(index) {
+                        eprintln!("[idle-hub] votar no TopIdle: {err}");
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(openTopIdleRanking:))]
+        fn action_open_topidle_ranking(&self, _sender: Option<&AnyObject>) {
+            if let Err(err) = self.open_topidle_link(TOPIDLE_RANKING_URL) {
+                eprintln!("[idle-hub] ranking do TopIdle: {err}");
+            }
+        }
+
         #[unsafe(method(reevaluateSessionsNow:))]
         fn action_reevaluate_sessions_now(&self, _sender: Option<&AnyObject>) {
             self.handle_system_wake();
@@ -904,7 +932,7 @@ impl AppDelegate {
             history_controls: OnceCell::new(),
             catalog_controls: OnceCell::new(),
             catalog_state: RefCell::new(CatalogUiState::default()),
-            catalog_prefills: RefCell::new(Vec::new()),
+            catalog_cards: RefCell::new(Vec::new()),
             activation_controls: OnceCell::new(),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
@@ -4208,9 +4236,41 @@ impl AppDelegate {
     /// oficial e o nome do jogo. O envio passa por `HubManager::open_new_tab`,
     /// que aplica o limite de sessões simultâneas por jogo.
     fn add_account_from_catalog(&self, index: usize) -> Option<NewTabPrefill> {
-        let prefill = self.ivars().catalog_prefills.borrow().get(index).cloned()?;
+        let prefill = self
+            .ivars()
+            .catalog_cards
+            .borrow()
+            .get(index)
+            .map(|card| card.add_account.clone())?;
         self.open_new_tab_panel_with(Some(prefill.clone()));
         Some(prefill)
+    }
+
+    /// **Votar no TopIdle**: abre o link oficial do jogo da ficha `index` no
+    /// navegador padrão; o usuário confirma o voto no próprio TopIdle.
+    fn vote_on_topidle_from_catalog(&self, index: usize) -> Result<OpenedExternalLink, String> {
+        let vote_url = self
+            .ivars()
+            .catalog_cards
+            .borrow()
+            .get(index)
+            .and_then(|card| card.topidle_vote_url.clone())
+            .ok_or_else(|| "a ficha não tem vínculo com o TopIdle".to_string())?;
+        self.open_topidle_link(&vote_url)
+    }
+
+    /// Único caminho de links do TopIdle até o navegador padrão: revalida o
+    /// link (HTTPS, host oficial, sem dados de conta) antes do `NSWorkspace`.
+    fn open_topidle_link(&self, raw: &str) -> Result<OpenedExternalLink, String> {
+        let url = validate_topidle_link(raw).map_err(|err| err.to_string())?;
+        let (default_browser_app_path, opened) = self.open_url_in_default_browser(&url);
+        if !opened {
+            return Err(format!("o navegador padrão não abriu {url}"));
+        }
+        Ok(OpenedExternalLink {
+            url,
+            default_browser_app_path,
+        })
     }
 
     fn rebuild_catalog_panel(&self) {
@@ -4306,7 +4366,33 @@ impl AppDelegate {
             y += 42.0;
         }
 
-        let mut prefills = Vec::new();
+        // Ranking mensal completo do TopIdle, sempre visível no catálogo.
+        let ranking_button = self.make_button(
+            mtm,
+            "Ranking mensal do TopIdle ↗",
+            NSRect::new(NSPoint::new(pad_x, y), NSSize::new(220.0, 28.0)),
+            sel!(openTopIdleRanking:),
+            -1,
+        );
+        ranking_button.setToolTip(Some(&NSString::from_str(&format!(
+            "Abrir o ranking mensal completo no navegador padrão ({TOPIDLE_RANKING_URL})"
+        ))));
+        doc_view.addSubview(&ranking_button);
+        let ranking_hint = make_label(
+            mtm,
+            "Votos são confirmados no próprio TopIdle, no navegador padrão.",
+            NSRect::new(
+                NSPoint::new(pad_x + 230.0, y + 6.0),
+                NSSize::new((inner_w - 230.0).max(120.0), 16.0),
+            ),
+            &NSFont::systemFontOfSize(11.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        ranking_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        doc_view.addSubview(&ranking_hint);
+        y += 40.0;
+
+        let mut cards = Vec::new();
         if let Some(snap) = &snapshot {
             let name_font = unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightSemibold) };
             let status_font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
@@ -4433,7 +4519,23 @@ impl AppDelegate {
                 usage_label.setAlignment(NSTextAlignment::Right);
                 doc_view.addSubview(&usage_label);
 
-                prefills.push(game.new_tab_prefill());
+                let actions = game.card_actions();
+                if actions.topidle_vote_url.is_some() {
+                    let vote_button = self.make_button(
+                        mtm,
+                        "Votar no TopIdle",
+                        NSRect::new(NSPoint::new(right, y + 66.0), NSSize::new(142.0, 28.0)),
+                        sel!(voteOnTopIdleFromCatalog:),
+                        index as isize,
+                    );
+                    vote_button.setToolTip(Some(&NSString::from_str(&format!(
+                        "Abrir a votação de {} no TopIdle pelo navegador padrão",
+                        game.name
+                    ))));
+                    doc_view.addSubview(&vote_button);
+                }
+
+                cards.push(actions);
                 y += card_h + 10.0;
             }
         } else if read_error.is_none() && notice.is_none() {
@@ -4458,7 +4560,7 @@ impl AppDelegate {
             NSSize::new(doc_w, final_h),
         ));
         controls.scroll_view.setDocumentView(Some(&doc_view));
-        *self.ivars().catalog_prefills.borrow_mut() = prefills;
+        *self.ivars().catalog_cards.borrow_mut() = cards;
     }
 
     fn catalog_status_json(&self) -> Value {
@@ -4489,6 +4591,7 @@ impl AppDelegate {
                         "category": g.category,
                         "url": g.url,
                         "compatibility": g.compatibility.status,
+                        "topidle_vote_url": g.topidle_vote_url(),
                     })).collect::<Vec<_>>(),
                 }),
                 None,
@@ -4503,6 +4606,7 @@ impl AppDelegate {
             "snapshot": snapshot_json,
             "read_error": read_error,
             "service_hub_url": self.ivars().activation.borrow().service_hub_url(),
+            "topidle_ranking_url": TOPIDLE_RANKING_URL,
         })
     }
 
@@ -6412,6 +6516,29 @@ impl AppDelegate {
                     }
                 }
             }
+            ControlCommand::VoteOnTopidle { game_id } => {
+                if self.ivars().overlay.get() != MainOverlay::Catalog {
+                    self.open_catalog_panel();
+                }
+                let index = {
+                    let guard = self.ivars().context.borrow();
+                    guard
+                        .as_ref()
+                        .and_then(|ctx| ctx.hub.catalog_snapshot().ok().flatten())
+                        .and_then(|snap| snap.catalog.games.iter().position(|g| g.id == game_id))
+                };
+                let result = match index {
+                    Some(idx) => self
+                        .vote_on_topidle_from_catalog(idx)
+                        .map_err(|err| format!("jogo '{game_id}': {err}")),
+                    None => Err(format!("jogo '{game_id}' não está no catálogo exibido")),
+                };
+                let _ = envelope.reply_tx.send(opened_link_response(result));
+            }
+            ControlCommand::OpenTopidleRanking => {
+                let result = self.open_topidle_link(TOPIDLE_RANKING_URL);
+                let _ = envelope.reply_tx.send(opened_link_response(result));
+            }
             ControlCommand::RetrySession { account_id } => {
                 let Ok(uuid) = Uuid::parse_str(&account_id) else {
                     let _ = envelope
@@ -7046,6 +7173,16 @@ fn macos_keycode_for_key(key: &str) -> u16 {
 }
 
 /// Posiciona o painel do catálogo na área principal (criação e redimensionamento).
+fn opened_link_response(result: Result<OpenedExternalLink, String>) -> ControlResponse {
+    match result {
+        Ok(link) => ControlResponse::ok(json!({
+            "opened_url": link.url,
+            "default_browser_app_path": link.default_browser_app_path,
+        })),
+        Err(message) => ControlResponse::err(message),
+    }
+}
+
 fn layout_catalog_panel(controls: &CatalogControls, bounds: NSRect) {
     let w = bounds.size.width.max(480.0);
     let h = bounds.size.height.max(300.0);

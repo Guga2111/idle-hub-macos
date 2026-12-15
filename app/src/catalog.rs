@@ -3,6 +3,8 @@
 //! O formato espelha `server/src/catalog.rs`. O app valida de novo o que recebe
 //! (fronteira de confiança): a URL oficial passa pela mesma política das abas
 //! ([`validate_game_url`]) antes de ser exibida ou usada em **Adicionar conta**.
+//! O identificador TopIdle (`topidle_slug`) passa pela regra de
+//! [`crate::topidle`], que monta o link oficial de votação.
 //! Campos novos que o servidor venha a publicar são ignorados, e um status de
 //! compatibilidade desconhecido vira [`CompatibilityStatus::Unknown`], para que
 //! versões antigas do app continuem lendo catálogos novos.
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hub_client::HubApiError;
 use crate::model::NewTabPrefill;
+use crate::topidle::{topidle_vote_url, validate_topidle_slug};
 use crate::url_policy::validate_game_url;
 
 const MAX_VERSION_CHARS: usize = 64;
@@ -35,7 +38,8 @@ pub struct CatalogGame {
     /// URL oficial do jogo (`https://`), usada no fluxo de nova aba.
     pub url: String,
     pub compatibility: Compatibility,
-    /// Usado pela votação no TopIdle (#268); preservado no cache local.
+    /// Identificador do jogo no TopIdle; `None` quando não há vínculo
+    /// confirmado (a ficha não oferece **Votar no TopIdle**).
     #[serde(default)]
     pub topidle_slug: Option<String>,
 }
@@ -117,7 +121,29 @@ impl Catalog {
     }
 }
 
+/// Ações oferecidas por uma ficha do catálogo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogCardActions {
+    /// **Adicionar conta**: formulário normal de nova aba preenchido.
+    pub add_account: NewTabPrefill,
+    /// **Votar no TopIdle**: link oficial do jogo; ausente sem vínculo.
+    pub topidle_vote_url: Option<String>,
+}
+
 impl CatalogGame {
+    pub fn card_actions(&self) -> CatalogCardActions {
+        CatalogCardActions {
+            add_account: self.new_tab_prefill(),
+            topidle_vote_url: self.topidle_vote_url(),
+        }
+    }
+
+    /// Link oficial de votação deste jogo no TopIdle, só com o identificador
+    /// do jogo (ver [`crate::topidle`]); `None` quando não há vínculo.
+    pub fn topidle_vote_url(&self) -> Option<String> {
+        topidle_vote_url(self.topidle_slug.as_deref()?).ok()
+    }
+
     /// **Adicionar conta** segue o fluxo normal de nova aba com a URL oficial:
     /// o formulário chega preenchido e a criação passa por
     /// [`crate::hub::HubManager::open_new_tab`], que aplica o limite por jogo.
@@ -133,6 +159,9 @@ impl CatalogGame {
         validate_text("name", &self.name, MAX_NAME_CHARS)?;
         validate_text("category", &self.category, MAX_CATEGORY_CHARS)?;
         validate_game_url(&self.url).map_err(|err| format!("url: {err}"))?;
+        if let Some(slug) = &self.topidle_slug {
+            validate_topidle_slug(slug).map_err(|err| format!("topidle_slug: {err}"))?;
+        }
         if let Some(date) = &self.compatibility.tested_at {
             if !is_iso_date(date) {
                 return Err(format!("tested_at inválido '{date}'"));
@@ -335,6 +364,56 @@ pub(crate) mod tests {
             "Compatibilidade não informada"
         );
         assert_eq!(game.topidle_slug.as_deref(), Some("jogo-novo"));
+    }
+
+    #[test]
+    fn linked_card_offers_vote_for_the_right_game() {
+        let linked = SERVER_CATALOG_JSON.replacen(
+            r#""topidle_slug": null"#,
+            r#""topidle_slug": "evolve-idle-a1b2c3""#,
+            1,
+        );
+        let catalog = Catalog::parse(&linked).unwrap();
+        let evolve = catalog.games[0].card_actions();
+        assert_eq!(
+            evolve.topidle_vote_url.as_deref(),
+            Some("https://topidle.com/jogo/evolve-idle-a1b2c3?votar=1")
+        );
+        assert_eq!(
+            evolve.add_account.url,
+            "https://pmotschmann.github.io/Evolve/"
+        );
+        // Ficha sem vínculo não oferece a ação, mas mantém Adicionar conta.
+        let trimps = catalog.games[1].card_actions();
+        assert_eq!(trimps.topidle_vote_url, None);
+        assert_eq!(trimps.add_account.url, "https://trimps.github.io/");
+    }
+
+    #[test]
+    fn published_catalog_without_links_shows_no_vote_action() {
+        let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
+        for game in &catalog.games {
+            assert_eq!(game.card_actions().topidle_vote_url, None, "{}", game.id);
+        }
+    }
+
+    #[test]
+    fn rejects_catalog_with_invalid_topidle_slug() {
+        for bad in [
+            "../admin",
+            "jogo?playerIdentifier=nick",
+            "https://evil.example/jogo",
+            "Jogo",
+            "",
+        ] {
+            let raw = SERVER_CATALOG_JSON.replacen(
+                r#""topidle_slug": null"#,
+                &format!(r#""topidle_slug": {}"#, serde_json::to_string(bad).unwrap()),
+                1,
+            );
+            let err = Catalog::parse(&raw).unwrap_err();
+            assert!(err.contains("topidle_slug"), "{bad}: {err}");
+        }
     }
 
     #[test]
