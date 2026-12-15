@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::WindowState;
+use crate::login_vault::GameLoginDraft;
 use crate::model::ViewMode;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -88,6 +89,28 @@ pub enum ControlCommand {
     },
     DeleteAccount {
         account_id: String,
+    },
+    /// Abre o cofre de login da conta (mostra usuário e nota, nunca a senha).
+    OpenLoginPanel {
+        account_id: String,
+    },
+    CloseLoginPanel,
+    /// Preenche e envia o formulário do cofre (`username`, `password`, `note`);
+    /// `password` vazio mantém a senha salva. `Debug` mascara os dados do login.
+    SaveGameLogin {
+        account_id: String,
+        #[serde(flatten)]
+        login: GameLoginDraft,
+    },
+    /// Exclui o login da conta, sem o diálogo de confirmação da interface.
+    DeleteGameLogin {
+        account_id: String,
+    },
+    /// Pede a autenticação local para `reveal` ou `copy`; o resultado aparece no `status`.
+    /// A senha nunca volta pelo socket.
+    RequestGameLoginSecret {
+        account_id: String,
+        action: String,
     },
     Window {
         state: String,
@@ -379,6 +402,39 @@ mod tests {
             ControlCommand::VoteOnTopidle { game_id } => assert_eq!(game_id, "trimps"),
             other => panic!("esperava VoteOnTopidle, obtido {other:?}"),
         }
+        let save_login: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"save_game_login","account_id":"abc","username":"jogador","password":"S3nh@-do-socket","note":"nota-do-socket"}"#,
+        )
+        .unwrap();
+        let rendered = format!("{save_login:?}");
+        assert!(!rendered.contains("S3nh@-do-socket") && !rendered.contains("nota-do-socket"));
+        assert!(!rendered.contains("jogador"));
+        match save_login {
+            ControlCommand::SaveGameLogin { account_id, login } => {
+                assert_eq!(account_id, "abc");
+                assert_eq!(login.username, "jogador");
+                assert_eq!(login.password, "S3nh@-do-socket");
+                assert_eq!(login.note, "nota-do-socket");
+            }
+            other => panic!("esperava SaveGameLogin, obtido {other:?}"),
+        }
+        let keep_password: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"save_game_login","account_id":"abc","username":"jogador"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            keep_password,
+            ControlCommand::SaveGameLogin { ref login, .. } if login.password.is_empty()
+        ));
+        let secret: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"request_game_login_secret","account_id":"abc","action":"copy"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            secret,
+            ControlCommand::RequestGameLoginSecret { ref action, .. } if action == "copy"
+        ));
+
         let ranking: ControlCommand =
             serde_json::from_str(r#"{"cmd":"open_topidle_ranking"}"#).unwrap();
         assert!(matches!(ranking, ControlCommand::OpenTopidleRanking));

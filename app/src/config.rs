@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::device_link::{
     default_mac_device_name, sanitize_device_name, validate_hub_url, DEFAULT_HUB_URL,
 };
-use crate::keychain::DEFAULT_KEYCHAIN_SERVICE;
+use crate::keychain::{DEFAULT_KEYCHAIN_SERVICE, DEFAULT_LOGIN_VAULT_SERVICE};
 
 pub const DEFAULT_DB_FILENAME: &str = "idle-hub.sqlite3";
 pub const DEFAULT_GIT_SHA: &str = "unknown";
@@ -114,6 +114,8 @@ pub struct AppConfig {
     pub db_path: PathBuf,
     pub hub_url: String,
     pub keychain_service: String,
+    /// Serviço dos itens do cofre de logins de jogos nas Chaves do macOS.
+    pub login_vault_service: String,
     pub device_name: String,
     pub scheduling_policy: SchedulingPolicy,
     pub prevent_app_nap: bool,
@@ -138,6 +140,7 @@ impl Default for AppConfig {
             db_path,
             hub_url,
             keychain_service: DEFAULT_KEYCHAIN_SERVICE.to_string(),
+            login_vault_service: DEFAULT_LOGIN_VAULT_SERVICE.to_string(),
             device_name: default_mac_device_name(),
             scheduling_policy: SchedulingPolicy::None,
             prevent_app_nap: true,
@@ -191,11 +194,12 @@ impl AppConfig {
                 }
                 "--keychain-service" => {
                     let raw = next_value(&mut iter, "--keychain-service")?;
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-                        return Err("--keychain-service inválido".to_string());
-                    }
-                    config.keychain_service = trimmed.to_string();
+                    config.keychain_service = parse_keychain_service(&raw, "--keychain-service")?;
+                }
+                "--login-vault-service" => {
+                    let raw = next_value(&mut iter, "--login-vault-service")?;
+                    config.login_vault_service =
+                        parse_keychain_service(&raw, "--login-vault-service")?;
                 }
                 "--device-name" => {
                     let raw = next_value(&mut iter, "--device-name")?;
@@ -258,6 +262,7 @@ Opções:
   --db-path <arquivo>                Caminho explícito do banco SQLite local
   --hub-url <url>                    Endereço base do servidor do Idle Hub (padrão: IDLE_HUB_SERVER_URL, IDLE_HUB_DEFAULT_URL de compilação ou http://127.0.0.1:3000)
   --keychain-service <serviço>       Identificador de serviço nas Chaves do macOS (padrão: com.idlehub.macos.device-link)
+  --login-vault-service <serviço>    Serviço do cofre de logins nas Chaves do macOS (padrão: com.idlehub.macos.game-login)
   --device-name <nome>               Nome deste Mac exibido ao vincular
   --scheduling-policy <política>     WKInactiveSchedulingPolicy: none | throttle | suspend (padrão: none)
   --allow-app-nap                    Não cria asserção NSProcessInfo contra App Nap
@@ -308,6 +313,14 @@ where
         .ok_or_else(|| format!("a opção {flag} exige um valor"))
 }
 
+fn parse_keychain_service(raw: &str, flag: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("{flag} inválido"));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn default_state_dir() -> PathBuf {
     if let Ok(home) = env::var("HOME") {
         PathBuf::from(home)
@@ -333,6 +346,7 @@ mod tests {
         assert!(cfg.control_socket.is_none());
         assert_eq!(cfg.reconnect_backoff_ms, vec![2_000, 5_000, 15_000]);
         assert!(!cfg.trust_loopback_tls_for_testing);
+        assert_eq!(cfg.login_vault_service, DEFAULT_LOGIN_VAULT_SERVICE);
     }
 
     #[test]
@@ -397,6 +411,8 @@ mod tests {
             "https://hub.example.com/".into(),
             "--keychain-service".into(),
             "com.idlehub.e2e".into(),
+            "--login-vault-service".into(),
+            "com.idlehub.e2e.login".into(),
             "--device-name".into(),
             "Mac Studio M4".into(),
             "--capture-browser-url-for-testing".into(),
@@ -404,6 +420,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.hub_url, "https://hub.example.com");
         assert_eq!(cfg.keychain_service, "com.idlehub.e2e");
+        assert_eq!(cfg.login_vault_service, "com.idlehub.e2e.login");
         assert_eq!(cfg.device_name, "Mac Studio M4");
         assert!(cfg.capture_browser_url_for_testing);
         assert!(!cfg.skip_activation_for_testing);

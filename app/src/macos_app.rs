@@ -8,23 +8,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSScrollView, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
-    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceDidWakeNotification,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
+    NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSFont, NSFontWeightMedium,
+    NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSScrollView, NSSecureTextField, NSStatusBar, NSStatusItem,
+    NSTextAlignment, NSTextField, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSActivityOptions, NSError, NSHTTPURLResponse, NSInteger,
+    ns_string, MainThreadMarker, NSActivityOptions, NSData, NSError, NSHTTPURLResponse, NSInteger,
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
     NSTimer, NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest,
     NSURLSessionAuthChallengeDisposition, NSURL, NSUUID,
 };
+use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 use objc2_web_kit::{
     WKContentWorld, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationDelegate,
     WKNavigationResponse, WKNavigationResponsePolicy, WKWebView, WKWebViewConfiguration,
@@ -47,11 +49,14 @@ use crate::hub_client::{
     DeviceStatusOutcome, HubApiClient, HubApiError, NsUrlSessionHubClient, StartDeviceLinkRequest,
     StartDeviceLinkResponse,
 };
-use crate::keychain::{DeviceCredentialStore, MacOsKeychainStore, StoredDeviceCredential};
+use crate::keychain::{
+    DeviceCredentialStore, MacOsGameLoginStore, MacOsKeychainStore, StoredDeviceCredential,
+};
 use crate::layout::{
     compute_grid_tile_rects, compute_webview_visibility, select_grid_account_ids, RectF,
     MAX_GRID_TILES,
 };
+use crate::login_vault::{GameLoginDraft, LocalAuthGrant, LoginVault, LoginVaultError};
 use crate::model::{
     AccountProfile, AttentionKind, GameGroupView, NewTabPrefill, SessionEventKind,
     SessionHealthState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
@@ -71,6 +76,13 @@ const NEW_TAB_CARD_WIDTH: f64 = 540.0;
 const NEW_TAB_CARD_HEIGHT: f64 = 420.0;
 const ACTIVATION_CARD_WIDTH: f64 = 560.0;
 const ACTIVATION_CARD_HEIGHT: f64 = 440.0;
+const LOGIN_CARD_WIDTH: f64 = 540.0;
+const LOGIN_CARD_HEIGHT: f64 = 466.0;
+/// Segundos até limpar a senha copiada, se a área de transferência não mudou nesse meio-tempo.
+const COPIED_PASSWORD_CLEAR_SECS: u64 = 60;
+/// Marca de conteúdo sensível respeitada por gerenciadores de área de transferência
+/// (convenção nspasteboard.org): a senha copiada não entra no histórico deles.
+const CONCEALED_PASTEBOARD_TYPE: &str = "org.nspasteboard.ConcealedType";
 const GRID_PADDING: f64 = 8.0;
 const GRID_GAP: f64 = 8.0;
 const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
@@ -138,12 +150,14 @@ enum MainOverlay {
     NewTab,
     History,
     Catalog,
+    /// Cofre de login de uma conta de jogo.
+    Login,
 }
 
 impl MainOverlay {
     /// Painéis de consulta que podem ficar abertos sem nenhuma sessão ativa.
     fn is_info_panel(self) -> bool {
-        matches!(self, Self::History | Self::Catalog)
+        matches!(self, Self::History | Self::Catalog | Self::Login)
     }
 }
 
@@ -179,6 +193,116 @@ struct CatalogControls {
     refresh_button: Retained<NSButton>,
     close_button: Retained<NSButton>,
     scroll_view: Retained<NSScrollView>,
+}
+
+struct LoginControls {
+    overlay: Retained<NSView>,
+    card: Retained<NSBox>,
+    subtitle_label: Retained<NSTextField>,
+    username_field: Retained<NSTextField>,
+    password_field: Retained<NSSecureTextField>,
+    /// Senha em texto só depois da autenticação local; vazio e oculto no resto do tempo.
+    revealed_label: Retained<NSTextField>,
+    note_field: Retained<NSTextField>,
+    feedback_box: Retained<NSBox>,
+    feedback_label: Retained<NSTextField>,
+    reveal_button: Retained<NSButton>,
+    copy_button: Retained<NSButton>,
+    delete_button: Retained<NSButton>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginSecretAction {
+    Reveal,
+    Copy,
+}
+
+impl LoginSecretAction {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reveal" => Ok(Self::Reveal),
+            "copy" => Ok(Self::Copy),
+            other => Err(format!("ação inválida '{other}'; use reveal ou copy")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reveal => "reveal",
+            Self::Copy => "copy",
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Reveal => "revelar",
+            Self::Copy => "copiar",
+        }
+    }
+
+    /// Motivo exibido no diálogo do macOS ("Idle Hub" está tentando ...).
+    fn auth_reason(self, account_name: &str) -> String {
+        format!("{} a senha salva da conta “{account_name}”", self.verb())
+    }
+}
+
+/// Autenticação local em andamento; o `LAContext` precisa viver até a resposta.
+struct PendingLoginAuth {
+    request_id: u64,
+    account_id: Uuid,
+    action: LoginSecretAction,
+    context: Retained<LAContext>,
+}
+
+#[derive(Debug)]
+struct LoginAuthFailure {
+    cancelled: bool,
+    message: String,
+}
+
+impl LoginAuthFailure {
+    fn from_ns_error(error: Option<&NSError>) -> Self {
+        match error {
+            Some(error) => {
+                let code = error.code();
+                Self {
+                    cancelled: [
+                        LAError::UserCancel.0,
+                        LAError::SystemCancel.0,
+                        LAError::AppCancel.0,
+                    ]
+                    .contains(&code),
+                    message: error.localizedDescription().to_string(),
+                }
+            }
+            None => Self {
+                cancelled: false,
+                message: "falha desconhecida".to_string(),
+            },
+        }
+    }
+}
+
+/// Mensagem exibida no painel do cofre. Nunca contém usuário, senha ou nota.
+struct LoginFeedback {
+    message: String,
+    is_error: bool,
+}
+
+impl LoginFeedback {
+    fn info(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_error: false,
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_error: true,
+        }
+    }
 }
 
 /// Link externo entregue ao navegador padrão (`NSWorkspace`).
@@ -238,6 +362,13 @@ enum LinkUiEvent {
     CatalogFetched {
         result: Result<CatalogFetch, HubApiError>,
     },
+    LoginAuthCompleted {
+        request_id: u64,
+        result: Result<(), LoginAuthFailure>,
+    },
+    ClearCopiedPassword {
+        change_count: NSInteger,
+    },
 }
 
 struct ActivationControls {
@@ -277,6 +408,7 @@ struct MenuControls {
 struct RuntimeContext {
     config: AppConfig,
     hub: HubManager,
+    login_vault: LoginVault,
     command_rx: mpsc::Receiver<ControlEnvelope>,
     link_event_tx: mpsc::Sender<LinkUiEvent>,
     link_event_rx: mpsc::Receiver<LinkUiEvent>,
@@ -302,6 +434,13 @@ struct AppDelegateIvars {
     new_tab_controls: OnceCell<NewTabControls>,
     history_controls: OnceCell<HistoryControls>,
     catalog_controls: OnceCell<CatalogControls>,
+    login_controls: OnceCell<LoginControls>,
+    /// Conta exibida no cofre de login.
+    login_account_id: Cell<Option<Uuid>>,
+    login_feedback: RefCell<Option<LoginFeedback>>,
+    login_password_revealed: Cell<bool>,
+    pending_login_auth: RefCell<Option<PendingLoginAuth>>,
+    next_login_auth_id: Cell<u64>,
     catalog_state: RefCell<CatalogUiState>,
     /// Ações da ficha exibida em cada posição (tag dos botões da ficha).
     catalog_cards: RefCell<Vec<CatalogCardActions>>,
@@ -731,16 +870,94 @@ define_class!(
             if let Some(obj) = sender {
                 let tag: isize = unsafe { msg_send![obj, tag] };
                 if tag >= 0 {
-                    if let Some(account_id) = self
+                    let account_id = self
                         .ivars()
                         .sidebar_account_ids
                         .borrow()
                         .get(tag as usize)
-                        .copied()
-                    {
-                        let _ = self.delete_account_profile(account_id);
+                        .copied();
+                    if let Some(account_id) = account_id {
+                        // Conta com login no cofre: o usuário confirma que o login sai junto.
+                        let confirmed = !self.account_has_login(account_id)
+                            || self.confirm_destructive(
+                                "Remover o perfil e o login salvo?",
+                                "Esta conta tem um login guardado no cofre. Remover o perfil também exclui esse login das Chaves deste Mac.",
+                                "Remover",
+                            );
+                        if confirmed {
+                            let _ = self.delete_account_profile(account_id);
+                        }
                     }
                 }
+            }
+        }
+
+        #[unsafe(method(openLoginFromSidebar:))]
+        fn action_open_login_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if tag >= 0 {
+                    let account_id = self
+                        .ivars()
+                        .sidebar_account_ids
+                        .borrow()
+                        .get(tag as usize)
+                        .copied();
+                    if let Some(account_id) = account_id {
+                        let _ = self.open_login_panel(account_id);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(toggleLoginForSelectedAccount:))]
+        fn action_toggle_login_for_selected_account(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
+            if self.ivars().overlay.get() == MainOverlay::Login {
+                self.close_login_panel();
+            } else if let Some(account_id) = self.current_selected_account_id() {
+                let _ = self.open_login_panel(account_id);
+            }
+        }
+
+        #[unsafe(method(saveGameLogin:))]
+        fn action_save_game_login(&self, _sender: Option<&AnyObject>) {
+            let _ = self.save_login_from_panel();
+        }
+
+        #[unsafe(method(closeLoginPanel:))]
+        fn action_close_login_panel(&self, _sender: Option<&AnyObject>) {
+            self.close_login_panel();
+        }
+
+        #[unsafe(method(deleteGameLogin:))]
+        fn action_delete_game_login(&self, _sender: Option<&AnyObject>) {
+            if self.confirm_destructive(
+                "Excluir o login salvo desta conta?",
+                "O usuário, a senha e a nota serão removidos das Chaves deste Mac. O perfil do jogo continua.",
+                "Excluir",
+            ) {
+                let _ = self.delete_login_from_panel();
+            }
+        }
+
+        #[unsafe(method(toggleRevealGameLogin:))]
+        fn action_toggle_reveal_game_login(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().login_password_revealed.get() {
+                self.hide_revealed_password();
+                self.set_login_feedback(None);
+                self.sync_login_panel_controls();
+            } else if let Err(message) = self.request_login_secret(LoginSecretAction::Reveal) {
+                self.set_login_feedback(Some(LoginFeedback::error(message)));
+            }
+        }
+
+        #[unsafe(method(copyGameLoginPassword:))]
+        fn action_copy_game_login_password(&self, _sender: Option<&AnyObject>) {
+            if let Err(message) = self.request_login_secret(LoginSecretAction::Copy) {
+                self.set_login_feedback(Some(LoginFeedback::error(message)));
             }
         }
 
@@ -931,6 +1148,12 @@ impl AppDelegate {
             new_tab_controls: OnceCell::new(),
             history_controls: OnceCell::new(),
             catalog_controls: OnceCell::new(),
+            login_controls: OnceCell::new(),
+            login_account_id: Cell::new(None),
+            login_feedback: RefCell::new(None),
+            login_password_revealed: Cell::new(false),
+            pending_login_auth: RefCell::new(None),
+            next_login_auth_id: Cell::new(1),
             catalog_state: RefCell::new(CatalogUiState::default()),
             catalog_cards: RefCell::new(Vec::new()),
             activation_controls: OnceCell::new(),
@@ -1136,6 +1359,16 @@ impl AppDelegate {
         }
 
         tabs_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let login_item = self.make_menu_item(
+            mtm,
+            "Cofre de login da conta atual",
+            sel!(toggleLoginForSelectedAccount:),
+            "L",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Some(self),
+        );
+        tabs_menu.addItem(&login_item);
 
         let close_tab_item = self.make_menu_item(
             mtm,
@@ -1898,6 +2131,11 @@ impl AppDelegate {
         catalog_controls.overlay.setHidden(true);
         main_area.addSubview(&catalog_controls.overlay);
 
+        // Cofre de login da conta (🔑 na sidebar ou ⌘⇧L)
+        let login_controls = self.build_login_panel(mtm, main_area.bounds());
+        login_controls.overlay.setHidden(true);
+        main_area.addSubview(&login_controls.overlay);
+
         // Painel nativo de Ativação / Vínculo do Mac via navegador padrão (primeiro uso ou revogado)
         let activation_controls = self.build_activation_panel(mtm, main_area.bounds());
         activation_controls.overlay.setHidden(true);
@@ -1932,6 +2170,7 @@ impl AppDelegate {
         let _ = self.ivars().new_tab_controls.set(new_tab_controls);
         let _ = self.ivars().history_controls.set(history_controls);
         let _ = self.ivars().catalog_controls.set(catalog_controls);
+        let _ = self.ivars().login_controls.set(login_controls);
         let _ = self.ivars().activation_controls.set(activation_controls);
         let _ = self.ivars().window.set(window);
     }
@@ -2784,6 +3023,15 @@ impl AppDelegate {
             return;
         }
         match event {
+            LinkUiEvent::LoginAuthCompleted { request_id, result } => {
+                self.handle_login_auth_completed(request_id, result);
+            }
+            LinkUiEvent::ClearCopiedPassword { change_count } => {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                if pasteboard.changeCount() == change_count {
+                    pasteboard.clearContents();
+                }
+            }
             LinkUiEvent::LinkStarted {
                 attempt_id,
                 prepared,
@@ -4059,8 +4307,638 @@ impl AppDelegate {
         match self.ivars().overlay.get() {
             MainOverlay::History => self.rebuild_history_panel(),
             MainOverlay::Catalog => self.rebuild_catalog_panel(),
-            MainOverlay::None | MainOverlay::NewTab => {}
+            MainOverlay::None | MainOverlay::NewTab | MainOverlay::Login => {}
         }
+    }
+
+    fn build_login_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> LoginControls {
+        let overlay = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        overlay.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+
+        let card = make_custom_box(
+            mtm,
+            centered_card_rect(bounds, LOGIN_CARD_WIDTH, LOGIN_CARD_HEIGHT),
+            &NSColor::controlBackgroundColor(),
+            12.0,
+        );
+        card.setBorderWidth(1.0);
+        card.setBorderColor(&NSColor::separatorColor());
+
+        let content_w = LOGIN_CARD_WIDTH - 48.0;
+        let medium_label_font =
+            unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
+
+        let heading = make_label(
+            mtm,
+            "Cofre de login da conta",
+            NSRect::new(NSPoint::new(24.0, 422.0), NSSize::new(content_w, 26.0)),
+            &NSFont::boldSystemFontOfSize(19.0),
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&heading);
+
+        let subtitle_label = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(24.0, 398.0), NSSize::new(content_w, 18.0)),
+            &medium_label_font,
+            &NSColor::secondaryLabelColor(),
+        );
+        subtitle_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        card.addSubview(&subtitle_label);
+
+        let explainer = make_wrapping_label(
+            mtm,
+            "Fica só nas Chaves deste Mac, sem iCloud. O Idle Hub não preenche o jogo: digite os dados no formulário do próprio jogo. Revelar ou copiar a senha pede autenticação.",
+            NSRect::new(NSPoint::new(24.0, 350.0), NSSize::new(content_w, 44.0)),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        card.addSubview(&explainer);
+
+        let username_label = make_label(
+            mtm,
+            "Usuário ou login",
+            NSRect::new(NSPoint::new(24.0, 322.0), NSSize::new(content_w, 18.0)),
+            &medium_label_font,
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&username_label);
+        let username_field = make_input_field(
+            mtm,
+            "Ex.: e-mail ou nome de usuário no jogo",
+            NSRect::new(NSPoint::new(24.0, 290.0), NSSize::new(content_w, 28.0)),
+        );
+        card.addSubview(&username_field);
+
+        let password_label = make_label(
+            mtm,
+            "Senha",
+            NSRect::new(NSPoint::new(24.0, 260.0), NSSize::new(content_w, 18.0)),
+            &medium_label_font,
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&password_label);
+        let password_field = NSSecureTextField::initWithFrame(
+            NSSecureTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(24.0, 228.0), NSSize::new(content_w, 28.0)),
+        );
+        password_field.setEditable(true);
+        password_field.setSelectable(true);
+        password_field.setBezeled(true);
+        password_field.setDrawsBackground(true);
+        password_field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        card.addSubview(&password_field);
+
+        let reveal_button = self.make_button(
+            mtm,
+            "Revelar senha",
+            NSRect::new(NSPoint::new(24.0, 190.0), NSSize::new(124.0, 30.0)),
+            sel!(toggleRevealGameLogin:),
+            -1,
+        );
+        card.addSubview(&reveal_button);
+        let copy_button = self.make_button(
+            mtm,
+            "Copiar senha",
+            NSRect::new(NSPoint::new(152.0, 190.0), NSSize::new(118.0, 30.0)),
+            sel!(copyGameLoginPassword:),
+            -1,
+        );
+        card.addSubview(&copy_button);
+        let revealed_font =
+            unsafe { NSFont::monospacedSystemFontOfSize_weight(13.0, NSFontWeightMedium) };
+        let revealed_label = make_label(
+            mtm,
+            "",
+            NSRect::new(
+                NSPoint::new(280.0, 196.0),
+                NSSize::new(content_w - 256.0, 20.0),
+            ),
+            &revealed_font,
+            &NSColor::labelColor(),
+        );
+        revealed_label.setSelectable(true);
+        revealed_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        revealed_label.setHidden(true);
+        card.addSubview(&revealed_label);
+
+        let note_label = make_label(
+            mtm,
+            "Nota (opcional)",
+            NSRect::new(NSPoint::new(24.0, 160.0), NSSize::new(content_w, 18.0)),
+            &medium_label_font,
+            &NSColor::labelColor(),
+        );
+        card.addSubview(&note_label);
+        let note_field = make_input_field(
+            mtm,
+            "Ex.: servidor, personagem ou dica de recuperação",
+            NSRect::new(NSPoint::new(24.0, 128.0), NSSize::new(content_w, 28.0)),
+        );
+        card.addSubview(&note_field);
+
+        let feedback_box = make_custom_box(
+            mtm,
+            NSRect::new(NSPoint::new(24.0, 66.0), NSSize::new(content_w, 50.0)),
+            &NSColor::controlAccentColor().colorWithAlphaComponent(0.10),
+            8.0,
+        );
+        feedback_box.setBorderWidth(1.0);
+        feedback_box.setHidden(true);
+        let feedback_label = make_wrapping_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(12.0, 6.0), NSSize::new(content_w - 24.0, 38.0)),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::labelColor(),
+        );
+        feedback_box.addSubview(&feedback_label);
+        card.addSubview(&feedback_box);
+
+        let delete_button = self.make_button(
+            mtm,
+            "Excluir login",
+            NSRect::new(NSPoint::new(24.0, 20.0), NSSize::new(118.0, 32.0)),
+            sel!(deleteGameLogin:),
+            -1,
+        );
+        delete_button.setContentTintColor(Some(&NSColor::systemRedColor()));
+        card.addSubview(&delete_button);
+
+        let close_button = self.make_button(
+            mtm,
+            "Fechar",
+            NSRect::new(
+                NSPoint::new(LOGIN_CARD_WIDTH - 240.0, 20.0),
+                NSSize::new(96.0, 32.0),
+            ),
+            sel!(closeLoginPanel:),
+            -1,
+        );
+        close_button.setKeyEquivalent(ns_string!("\u{1b}"));
+        card.addSubview(&close_button);
+
+        let save_button = self.make_button(
+            mtm,
+            "Salvar",
+            NSRect::new(
+                NSPoint::new(LOGIN_CARD_WIDTH - 134.0, 20.0),
+                NSSize::new(110.0, 32.0),
+            ),
+            sel!(saveGameLogin:),
+            -1,
+        );
+        save_button.setKeyEquivalent(ns_string!("\r"));
+        card.addSubview(&save_button);
+
+        unsafe {
+            username_field.setNextKeyView(Some(&password_field));
+            password_field.setNextKeyView(Some(&reveal_button));
+            reveal_button.setNextKeyView(Some(&copy_button));
+            copy_button.setNextKeyView(Some(&note_field));
+            note_field.setNextKeyView(Some(&delete_button));
+            delete_button.setNextKeyView(Some(&close_button));
+            close_button.setNextKeyView(Some(&save_button));
+            save_button.setNextKeyView(Some(&username_field));
+        }
+
+        overlay.addSubview(&card);
+
+        LoginControls {
+            overlay,
+            card,
+            subtitle_label,
+            username_field,
+            password_field,
+            revealed_label,
+            note_field,
+            feedback_box,
+            feedback_label,
+            reveal_button,
+            copy_button,
+            delete_button,
+        }
+    }
+
+    fn account_has_login(&self, account_id: Uuid) -> bool {
+        let guard = self.ivars().context.borrow();
+        guard
+            .as_ref()
+            .is_some_and(|ctx| ctx.login_vault.has_login(account_id))
+    }
+
+    /// Abre o cofre da conta: usuário e nota vêm do Keychain sem ler a senha.
+    fn open_login_panel(&self, account_id: Uuid) -> Result<(), String> {
+        let (account, game_name, details) = {
+            let guard = self.ivars().context.borrow();
+            let ctx = guard.as_ref().expect("RuntimeContext indisponível");
+            let Some(account) = ctx.hub.find_account(account_id).ok().flatten() else {
+                return Err(format!("Conta não encontrada ({account_id})."));
+            };
+            let game_name = ctx
+                .hub
+                .group_name_for_account(account_id)
+                .unwrap_or_else(|_| "Jogo".to_string());
+            (account, game_name, ctx.login_vault.details(account_id))
+        };
+        let Some(controls) = self.ivars().login_controls.get() else {
+            return Err("Painel do cofre indisponível.".to_string());
+        };
+
+        self.reset_login_panel();
+        controls
+            .subtitle_label
+            .setStringValue(&NSString::from_str(&format!(
+                "{game_name} · {}",
+                account.account_name
+            )));
+        let feedback = match details {
+            Ok(Some(details)) => {
+                controls
+                    .username_field
+                    .setStringValue(&NSString::from_str(&details.username));
+                controls.note_field.setStringValue(&NSString::from_str(
+                    details.note.as_deref().unwrap_or_default(),
+                ));
+                None
+            }
+            Ok(None) => None,
+            Err(err) => Some(LoginFeedback::error(format!(
+                "Não foi possível ler o login nas Chaves do macOS: {err}"
+            ))),
+        };
+        self.ivars().login_account_id.set(Some(account_id));
+        self.set_login_feedback(feedback);
+        self.sync_login_panel_controls();
+
+        *self.ivars().sidebar_notice.borrow_mut() = None;
+        self.ivars().overlay.set(MainOverlay::Login);
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        self.focus_active_surface();
+        Ok(())
+    }
+
+    fn close_login_panel(&self) {
+        if self.ivars().overlay.get() == MainOverlay::Login {
+            self.reset_login_panel();
+            self.leave_info_panel();
+        }
+    }
+
+    /// Esquece a conta do painel e apaga do formulário tudo o que foi digitado ou revelado.
+    fn reset_login_panel(&self) {
+        self.cancel_pending_login_auth();
+        self.hide_revealed_password();
+        self.ivars().login_account_id.set(None);
+        self.set_login_feedback(None);
+        if let Some(controls) = self.ivars().login_controls.get() {
+            controls.username_field.setStringValue(ns_string!(""));
+            controls.password_field.setStringValue(ns_string!(""));
+            controls.note_field.setStringValue(ns_string!(""));
+        }
+    }
+
+    fn hide_revealed_password(&self) {
+        self.ivars().login_password_revealed.set(false);
+        if let Some(controls) = self.ivars().login_controls.get() {
+            controls.revealed_label.setStringValue(ns_string!(""));
+            controls.revealed_label.setHidden(true);
+            controls.reveal_button.setTitle(ns_string!("Revelar senha"));
+        }
+    }
+
+    fn cancel_pending_login_auth(&self) {
+        if let Some(pending) = self.ivars().pending_login_auth.borrow_mut().take() {
+            unsafe { pending.context.invalidate() };
+        }
+    }
+
+    fn set_login_feedback(&self, feedback: Option<LoginFeedback>) {
+        if let Some(controls) = self.ivars().login_controls.get() {
+            match &feedback {
+                Some(item) => {
+                    let color = if item.is_error {
+                        NSColor::systemRedColor()
+                    } else {
+                        NSColor::controlAccentColor()
+                    };
+                    controls
+                        .feedback_box
+                        .setFillColor(&color.colorWithAlphaComponent(0.10));
+                    controls
+                        .feedback_box
+                        .setBorderColor(&color.colorWithAlphaComponent(0.45));
+                    controls
+                        .feedback_label
+                        .setStringValue(&NSString::from_str(&item.message));
+                    controls.feedback_box.setHidden(false);
+                }
+                None => {
+                    controls.feedback_label.setStringValue(ns_string!(""));
+                    controls.feedback_box.setHidden(true);
+                }
+            }
+        }
+        *self.ivars().login_feedback.borrow_mut() = feedback;
+    }
+
+    fn sync_login_panel_controls(&self) {
+        let Some(controls) = self.ivars().login_controls.get() else {
+            return;
+        };
+        let has_login = self
+            .ivars()
+            .login_account_id
+            .get()
+            .is_some_and(|id| self.account_has_login(id));
+        controls
+            .password_field
+            .setPlaceholderString(Some(if has_login {
+                ns_string!("Deixe em branco para manter a senha salva")
+            } else {
+                ns_string!("Senha da conta no jogo")
+            }));
+        controls.reveal_button.setEnabled(has_login);
+        controls.copy_button.setEnabled(has_login);
+        controls.delete_button.setEnabled(has_login);
+        controls
+            .reveal_button
+            .setTitle(if self.ivars().login_password_revealed.get() {
+                ns_string!("Ocultar senha")
+            } else {
+                ns_string!("Revelar senha")
+            });
+    }
+
+    /// Envia o formulário do cofre. Senha vazia mantém a senha já salva.
+    fn save_login_from_panel(&self) -> Result<(), String> {
+        let Some(account_id) = self.ivars().login_account_id.get() else {
+            return Err("Abra o cofre de uma conta antes de salvar.".to_string());
+        };
+        let Some(controls) = self.ivars().login_controls.get() else {
+            return Err("Painel do cofre indisponível.".to_string());
+        };
+        let draft = GameLoginDraft {
+            username: controls.username_field.stringValue().to_string(),
+            password: controls.password_field.stringValue().to_string(),
+            note: controls.note_field.stringValue().to_string(),
+        };
+        let result = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard.as_mut().expect("RuntimeContext indisponível");
+            ctx.login_vault.save(account_id, &draft)
+        };
+        drop(draft);
+
+        match result {
+            Ok(details) => {
+                controls.password_field.setStringValue(ns_string!(""));
+                controls
+                    .username_field
+                    .setStringValue(&NSString::from_str(&details.username));
+                controls.note_field.setStringValue(&NSString::from_str(
+                    details.note.as_deref().unwrap_or_default(),
+                ));
+                self.hide_revealed_password();
+                self.set_login_feedback(Some(LoginFeedback::info(
+                    "Login salvo nas Chaves deste Mac.",
+                )));
+                self.sync_login_panel_controls();
+                self.rebuild_sidebar();
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.set_login_feedback(Some(LoginFeedback::error(message.clone())));
+                Err(message)
+            }
+        }
+    }
+
+    fn delete_login_from_panel(&self) -> Result<(), String> {
+        let Some(account_id) = self.ivars().login_account_id.get() else {
+            return Err("Abra o cofre de uma conta antes de excluir.".to_string());
+        };
+        let result = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard.as_mut().expect("RuntimeContext indisponível");
+            ctx.login_vault.delete(account_id)
+        };
+        match result {
+            Ok(()) => {
+                self.reset_login_panel();
+                self.ivars().login_account_id.set(Some(account_id));
+                self.set_login_feedback(Some(LoginFeedback::info(
+                    "Login excluído das Chaves deste Mac.",
+                )));
+                self.sync_login_panel_controls();
+                self.rebuild_sidebar();
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!("Não foi possível excluir o login: {err}");
+                self.set_login_feedback(Some(LoginFeedback::error(message.clone())));
+                Err(message)
+            }
+        }
+    }
+
+    /// Confirmação nativa (`NSAlert`) para ações destrutivas iniciadas pela interface.
+    fn confirm_destructive(&self, message: &str, informative: &str, confirm_title: &str) -> bool {
+        let mtm = MainThreadMarker::from(self);
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str(message));
+        alert.setInformativeText(&NSString::from_str(informative));
+        alert.addButtonWithTitle(&NSString::from_str(confirm_title));
+        alert.addButtonWithTitle(ns_string!("Cancelar"));
+        alert.runModal() == NSAlertFirstButtonReturn
+    }
+
+    /// Pede autenticação local (LocalAuthentication) antes de revelar ou copiar a senha.
+    /// O resultado chega em `LinkUiEvent::LoginAuthCompleted`.
+    fn request_login_secret(&self, action: LoginSecretAction) -> Result<(), String> {
+        let Some(account_id) = self.ivars().login_account_id.get() else {
+            return Err("Abra o cofre de uma conta antes de revelar a senha.".to_string());
+        };
+        if !self.account_has_login(account_id) {
+            return Err(LoginVaultError::NotFound.to_string());
+        }
+        if self.ivars().pending_login_auth.borrow().is_some() {
+            return Err("Já há uma autenticação local em andamento.".to_string());
+        }
+        let (account_name, tx) = {
+            let guard = self.ivars().context.borrow();
+            let ctx = guard.as_ref().expect("RuntimeContext indisponível");
+            let name = ctx
+                .hub
+                .find_account(account_id)
+                .ok()
+                .flatten()
+                .map(|account| account.account_name)
+                .unwrap_or_else(|| "conta".to_string());
+            (name, ctx.link_event_tx.clone())
+        };
+
+        let context = unsafe { LAContext::init(LAContext::alloc()) };
+        if let Err(err) =
+            unsafe { context.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthentication) }
+        {
+            let message = format!(
+                "Autenticação local indisponível neste Mac: {}",
+                err.localizedDescription()
+            );
+            self.set_login_feedback(Some(LoginFeedback::error(message.clone())));
+            return Err(message);
+        }
+
+        let request_id = self.ivars().next_login_auth_id.get();
+        self.ivars().next_login_auth_id.set(request_id + 1);
+        let reason = NSString::from_str(&action.auth_reason(&account_name));
+        let reply = RcBlock::new(move |success: Bool, error: *mut NSError| {
+            let result = if success.as_bool() {
+                Ok(())
+            } else {
+                Err(LoginAuthFailure::from_ns_error(unsafe { error.as_ref() }))
+            };
+            let _ = tx.send(LinkUiEvent::LoginAuthCompleted { request_id, result });
+            wake_main_thread();
+        });
+        unsafe {
+            context.evaluatePolicy_localizedReason_reply(
+                LAPolicy::DeviceOwnerAuthentication,
+                &reason,
+                &reply,
+            );
+        }
+        *self.ivars().pending_login_auth.borrow_mut() = Some(PendingLoginAuth {
+            request_id,
+            account_id,
+            action,
+            context,
+        });
+        self.set_login_feedback(Some(LoginFeedback::info(format!(
+            "Confirme sua identidade para {} a senha.",
+            action.verb()
+        ))));
+        Ok(())
+    }
+
+    fn handle_login_auth_completed(&self, request_id: u64, result: Result<(), LoginAuthFailure>) {
+        let pending = {
+            let mut slot = self.ivars().pending_login_auth.borrow_mut();
+            match slot.as_ref() {
+                Some(pending) if pending.request_id == request_id => slot.take(),
+                _ => None,
+            }
+        };
+        // Pedido cancelado ou substituído (painel fechado, outra conta aberta).
+        let Some(pending) = pending else {
+            return;
+        };
+        if self.ivars().overlay.get() != MainOverlay::Login
+            || self.ivars().login_account_id.get() != Some(pending.account_id)
+        {
+            return;
+        }
+        if let Err(failure) = result {
+            let feedback = if failure.cancelled {
+                LoginFeedback::info("Autenticação cancelada. A senha continua protegida.")
+            } else {
+                LoginFeedback::error(format!("Autenticação local falhou: {}", failure.message))
+            };
+            self.set_login_feedback(Some(feedback));
+            return;
+        }
+
+        let grant = LocalAuthGrant::after_successful_local_authentication();
+        let password = {
+            let guard = self.ivars().context.borrow();
+            let ctx = guard.as_ref().expect("RuntimeContext indisponível");
+            ctx.login_vault.reveal_password(pending.account_id, grant)
+        };
+        let password = match password {
+            Ok(password) => password,
+            Err(err) => {
+                self.set_login_feedback(Some(LoginFeedback::error(format!(
+                    "Não foi possível ler a senha: {err}"
+                ))));
+                return;
+            }
+        };
+
+        match pending.action {
+            LoginSecretAction::Reveal => {
+                if let Some(controls) = self.ivars().login_controls.get() {
+                    controls
+                        .revealed_label
+                        .setStringValue(&NSString::from_str(password.expose()));
+                    controls.revealed_label.setHidden(false);
+                }
+                self.ivars().login_password_revealed.set(true);
+                self.set_login_feedback(Some(LoginFeedback::info(
+                    "Senha visível. Digite-a no formulário do jogo e oculte ao terminar.",
+                )));
+                self.sync_login_panel_controls();
+            }
+            LoginSecretAction::Copy => {
+                let change_count = copy_secret_to_pasteboard(password.expose());
+                let tx = {
+                    let guard = self.ivars().context.borrow();
+                    guard.as_ref().map(|ctx| ctx.link_event_tx.clone())
+                };
+                if let Some(tx) = tx {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(COPIED_PASSWORD_CLEAR_SECS));
+                        let _ = tx.send(LinkUiEvent::ClearCopiedPassword { change_count });
+                        wake_main_thread();
+                    });
+                }
+                self.set_login_feedback(Some(LoginFeedback::info(format!(
+                    "Senha copiada. A área de transferência será limpa em {COPIED_PASSWORD_CLEAR_SECS} s se não for alterada."
+                ))));
+            }
+        }
+    }
+
+    fn login_vault_status_json(&self, groups: &[GameGroupView]) -> Value {
+        let accounts_with_login: Vec<String> = groups
+            .iter()
+            .flat_map(|g| g.accounts.iter())
+            .filter(|account| self.account_has_login(account.id))
+            .map(|account| account.id.to_string())
+            .collect();
+        let feedback = self.ivars().login_feedback.borrow();
+        let pending_action = self
+            .ivars()
+            .pending_login_auth
+            .borrow()
+            .as_ref()
+            .map(|pending| pending.action.as_str());
+        let service = self
+            .ivars()
+            .context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.config.login_vault_service.clone());
+        json!({
+            "keychain_service": service,
+            "showing_panel": self.ivars().overlay.get() == MainOverlay::Login,
+            "panel_account_id": self.ivars().login_account_id.get().map(|id| id.to_string()),
+            "password_revealed": self.ivars().login_password_revealed.get(),
+            "pending_auth_action": pending_action,
+            "feedback": feedback.as_ref().map(|f| f.message.clone()),
+            "feedback_is_error": feedback.as_ref().map(|f| f.is_error),
+            "accounts_with_login": accounts_with_login,
+        })
     }
 
     fn build_catalog_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> CatalogControls {
@@ -4972,6 +5850,22 @@ impl AppDelegate {
 
     fn delete_account_profile(&self, account_id: Uuid) -> Result<AccountProfile, String> {
         let mtm = MainThreadMarker::from(self);
+        // O login do cofre sai antes da conta: se as Chaves do macOS falharem, a conta fica
+        // e nenhum login órfão sobra no Keychain.
+        let vault_result = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard.as_mut().expect("RuntimeContext indisponível");
+            ctx.login_vault.delete(account_id)
+        };
+        if let Err(err) = vault_result {
+            let message = format!(
+                "O perfil não foi removido: falha ao excluir o login salvo desta conta ({err})."
+            );
+            *self.ivars().sidebar_notice.borrow_mut() = Some(message.clone());
+            self.rebuild_sidebar();
+            return Err(message);
+        }
+
         let cancel_actions = self
             .ivars()
             .recovery
@@ -5000,6 +5894,12 @@ impl AppDelegate {
                 }
 
                 *self.ivars().sidebar_notice.borrow_mut() = None;
+                if self.ivars().login_account_id.get() == Some(account_id) {
+                    self.reset_login_panel();
+                    if self.ivars().overlay.get() == MainOverlay::Login {
+                        self.ivars().overlay.set(MainOverlay::None);
+                    }
+                }
                 match deleted.next_selected {
                     Some(_) => {
                         if self.ivars().overlay.get() == MainOverlay::NewTab {
@@ -5073,6 +5973,10 @@ impl AppDelegate {
         } else if self.ivars().overlay.get() == MainOverlay::Catalog {
             if let Some(controls) = self.ivars().catalog_controls.get() {
                 let _ = window.makeFirstResponder(Some(&controls.close_button));
+            }
+        } else if self.ivars().overlay.get() == MainOverlay::Login {
+            if let Some(controls) = self.ivars().login_controls.get() {
+                let _ = window.makeFirstResponder(Some(&controls.username_field));
             }
         } else if let Some(selected_id) = self.current_selected_account_id() {
             if let Some(entry) = self.ivars().webviews.borrow().get(&selected_id) {
@@ -5226,6 +6130,7 @@ impl AppDelegate {
                 (MainOverlay::NewTab, _) => "new_tab",
                 (MainOverlay::History, _) => "history",
                 (MainOverlay::Catalog, _) => "catalog",
+                (MainOverlay::Login, _) => "login_vault",
                 (MainOverlay::None, ViewMode::Focus) => "game",
                 (MainOverlay::None, ViewMode::Grid) => "grid",
             }
@@ -5466,11 +6371,7 @@ impl AppDelegate {
                     }
 
                     let row_w = inner_w - 4.0;
-                    let btn_w = if account.is_active {
-                        row_w - 56.0
-                    } else {
-                        row_w - 54.0
-                    };
+                    let btn_w = row_w - 80.0;
                     let prefix = health_prefix(&health.state, account.is_active);
                     let suffix = if !account.is_active {
                         " (encerrada)".to_string()
@@ -5531,6 +6432,24 @@ impl AppDelegate {
                     select_btn.setToolTip(Some(&NSString::from_str(&acc_tip)));
                     row_box.addSubview(&select_btn);
                     sidebar_focus_buttons.push(select_btn);
+
+                    let has_login = self.account_has_login(account.id);
+                    let login_btn = self.make_button(
+                        mtm,
+                        "🔑",
+                        NSRect::new(NSPoint::new(row_w - 74.0, 5.0), NSSize::new(22.0, 22.0)),
+                        sel!(openLoginFromSidebar:),
+                        acc_idx,
+                    );
+                    login_btn.setBordered(false);
+                    login_btn.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                    login_btn.setAlphaValue(if has_login { 1.0 } else { 0.35 });
+                    login_btn.setToolTip(Some(if has_login {
+                        ns_string!("Login salvo no cofre — consultar, editar ou excluir")
+                    } else {
+                        ns_string!("Guardar o login desta conta no cofre (Chaves do macOS)")
+                    }));
+                    row_box.addSubview(&login_btn);
 
                     if account.is_active {
                         if let Some(slot) = slot_pos {
@@ -5656,6 +6575,7 @@ impl AppDelegate {
         };
         let history = self.ivars().history_controls.get();
         let catalog = self.ivars().catalog_controls.get();
+        let login = self.ivars().login_controls.get();
         let activation_controls = self.ivars().activation_controls.get();
 
         let bounds = main_area.bounds();
@@ -5706,6 +6626,14 @@ impl AppDelegate {
         if let Some(cat) = catalog {
             layout_catalog_panel(cat, bounds);
         }
+        if let Some(login) = login {
+            login.overlay.setFrame(bounds);
+            login.card.setFrame(centered_card_rect(
+                bounds,
+                LOGIN_CARD_WIDTH,
+                LOGIN_CARD_HEIGHT,
+            ));
+        }
 
         let card_x = ((bounds.size.width - NEW_TAB_CARD_WIDTH) * 0.5).max(20.0);
         let card_y = ((bounds.size.height - NEW_TAB_CARD_HEIGHT) * 0.5).max(20.0);
@@ -5730,6 +6658,15 @@ impl AppDelegate {
         let activation_blocking = !self.activation_allows_games();
         let overlay = self.ivars().overlay.get();
         let view_mode = self.ivars().view_mode.get();
+
+        // Fora de vista, o cofre não guarda senha revelada nem autenticação pendente.
+        if overlay != MainOverlay::Login && self.ivars().login_account_id.get().is_some() {
+            self.reset_login_panel();
+        } else if window_state != WindowState::Visible && self.ivars().login_password_revealed.get()
+        {
+            self.hide_revealed_password();
+            self.sync_login_panel_controls();
+        }
 
         let visibility_plan = compute_webview_visibility(
             window_state,
@@ -5770,6 +6707,9 @@ impl AppDelegate {
         if let Some(cat) = catalog {
             cat.overlay.setHidden(shown != Some(MainOverlay::Catalog));
             cat.close_button.setTitle(&back_title);
+        }
+        if let Some(login) = login {
+            login.overlay.setHidden(shown != Some(MainOverlay::Login));
         }
 
         if shown != Some(MainOverlay::None) {
@@ -5937,6 +6877,8 @@ impl AppDelegate {
             "Idle Hub — Histórico de sessões".to_string()
         } else if self.ivars().overlay.get() == MainOverlay::Catalog {
             "Idle Hub — Catálogo de jogos".to_string()
+        } else if self.ivars().overlay.get() == MainOverlay::Login {
+            "Idle Hub — Cofre de login".to_string()
         } else {
             let guard = self.ivars().context.borrow();
             let view_mode = self.ivars().view_mode.get();
@@ -6801,6 +7743,67 @@ impl AppDelegate {
                     "status": self.build_status_json()
                 })));
             }
+            ControlCommand::OpenLoginPanel { account_id } => {
+                let result = parse_account_id(&account_id)
+                    .and_then(|account_id| self.open_login_panel(account_id));
+                let _ = envelope.reply_tx.send(match result {
+                    Ok(()) => ControlResponse::ok(self.build_status_json()),
+                    Err(message) => ControlResponse::err(message),
+                });
+            }
+            ControlCommand::CloseLoginPanel => {
+                self.close_login_panel();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::SaveGameLogin { account_id, login } => {
+                // Mesmo caminho do formulário: abre o cofre, preenche e envia.
+                let result = parse_account_id(&account_id)
+                    .and_then(|account_id| self.open_login_panel(account_id))
+                    .and_then(|()| {
+                        if let Some(controls) = self.ivars().login_controls.get() {
+                            controls
+                                .username_field
+                                .setStringValue(&NSString::from_str(&login.username));
+                            controls
+                                .password_field
+                                .setStringValue(&NSString::from_str(&login.password));
+                            controls
+                                .note_field
+                                .setStringValue(&NSString::from_str(&login.note));
+                        }
+                        self.save_login_from_panel()
+                    });
+                let _ = envelope.reply_tx.send(match result {
+                    Ok(()) => ControlResponse::ok(self.build_status_json()),
+                    Err(message) => ControlResponse::err(message),
+                });
+            }
+            ControlCommand::DeleteGameLogin { account_id } => {
+                let result = parse_account_id(&account_id)
+                    .and_then(|account_id| self.open_login_panel(account_id))
+                    .and_then(|()| self.delete_login_from_panel());
+                let _ = envelope.reply_tx.send(match result {
+                    Ok(()) => ControlResponse::ok(self.build_status_json()),
+                    Err(message) => ControlResponse::err(message),
+                });
+            }
+            ControlCommand::RequestGameLoginSecret { account_id, action } => {
+                let result = LoginSecretAction::parse(&action).and_then(|action| {
+                    let account_id = parse_account_id(&account_id)?;
+                    if self.ivars().overlay.get() != MainOverlay::Login
+                        || self.ivars().login_account_id.get() != Some(account_id)
+                    {
+                        self.open_login_panel(account_id)?;
+                    }
+                    self.request_login_secret(action)
+                });
+                let _ = envelope.reply_tx.send(match result {
+                    Ok(()) => ControlResponse::ok(self.build_status_json()),
+                    Err(message) => ControlResponse::err(message),
+                });
+            }
             ControlCommand::CloseSession { account_id } => {
                 let Ok(uuid) = Uuid::parse_str(&account_id) else {
                     let _ = envelope
@@ -7018,6 +8021,7 @@ impl AppDelegate {
             "showing_history": self.ivars().overlay.get() == MainOverlay::History,
             "showing_catalog": self.ivars().overlay.get() == MainOverlay::Catalog,
             "catalog": self.catalog_status_json(),
+            "login_vault": self.login_vault_status_json(&groups),
             "window_state": self.ivars().window_state.get().as_str(),
             "window_visible": window_visible,
             "window_miniaturized": window_miniaturized,
@@ -7221,6 +8225,35 @@ fn estimate_wrapped_lines(text: &str, width: f64, max_lines: usize) -> usize {
         .count()
         .div_ceil(chars_per_line)
         .clamp(1, max_lines)
+}
+
+fn centered_card_rect(bounds: NSRect, width: f64, height: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            ((bounds.size.width - width) * 0.5).max(20.0),
+            ((bounds.size.height - height) * 0.5).max(20.0),
+        ),
+        NSSize::new(width, height),
+    )
+}
+
+fn parse_account_id(raw: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(raw).map_err(|_| "account_id UUID inválido".to_string())
+}
+
+/// Copia a senha marcada como conteúdo sensível e devolve o `changeCount` resultante,
+/// usado para limpar a área de transferência só se ninguém a alterou depois.
+fn copy_secret_to_pasteboard(secret: &str) -> NSInteger {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    unsafe {
+        pasteboard.setString_forType(&NSString::from_str(secret), NSPasteboardTypeString);
+        pasteboard.setData_forType(
+            Some(&NSData::new()),
+            &NSString::from_str(CONCEALED_PASTEBOARD_TYPE),
+        );
+    }
+    pasteboard.changeCount()
 }
 
 fn make_custom_box(
@@ -7543,6 +8576,18 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
     let store: Arc<dyn DeviceCredentialStore> =
         Arc::new(MacOsKeychainStore::new(config.keychain_service.clone()));
+    let mut login_vault = LoginVault::new(Arc::new(MacOsGameLoginStore::new(
+        config.login_vault_service.clone(),
+    )));
+    let account_ids = hub
+        .sidebar_groups()
+        .map_err(|err| format!("falha ao listar contas: {err}"))?
+        .into_iter()
+        .flat_map(|group| group.accounts.into_iter().map(|account| account.id));
+    if let Err(err) = login_vault.refresh_index(account_ids) {
+        // Sem o índice, a sidebar só não marca as contas com login; o cofre segue utilizável.
+        eprintln!("Aviso: não foi possível consultar o cofre de logins nas Chaves do macOS: {err}");
+    }
     let hub_client: Arc<dyn HubApiClient> = Arc::new(NsUrlSessionHubClient::new());
     let activation = ActivationManager::new(
         store,
@@ -7569,6 +8614,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
     let context = RuntimeContext {
         config,
         hub,
+        login_vault,
         command_rx,
         link_event_tx,
         link_event_rx,

@@ -6,6 +6,7 @@ pub mod hub;
 pub mod hub_client;
 pub mod keychain;
 pub mod layout;
+pub mod login_vault;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
 pub mod model;
