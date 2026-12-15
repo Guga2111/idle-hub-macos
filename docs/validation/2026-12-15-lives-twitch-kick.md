@@ -85,6 +85,8 @@ Amostra preliminar (`top -l 7 -s 2`, média de 6 amostras). **Não representa um
 
 Itens que exigem uma pessoa no Mac (áudio/vídeo reais, conta de jogo ativa e canais ao vivo naquele momento). Preencha a tabela 4.4 ao executar.
 
+> A seção 6 executou sem operador, com estado isolado, a reprodução real lado a lado (4.2: itens 1 a 4 e 6 pelo socket, e a alternância Foco/Grade do item 5), as falhas forçadas e os links inválidos de 4.3 e as medidas de 4.4. Continuam pendentes: ouvir o áudio, clicar no player, conferir os textos na tela, redimensionar a janela, abrir de verdade no navegador, desligar o Wi-Fi e testar um canal com restrição de idade (seção 6.6).
+
 ### 4.1 Preparação
 
 1. Gere o binário: `cd app && cargo build --release --locked`.
@@ -137,3 +139,151 @@ Critério: 30 s após fechar, o WebContent do painel deixou de existir (`ps -p <
 - **Navegação restrita.** O quadro principal só navega em HTTPS no domínio oficial do serviço carregado (`*.twitch.tv` ou `*.kick.com`). Links externos clicados no player são bloqueados com aviso. Subquadros (anúncios, recursos do player) seguem a política de origem do WebKit.
 - **Twitch pop-out.** O endereço `player.twitch.tv/?…&player=popout` é o que a Twitch usa no próprio site. Se a Twitch mudar esse comportamento, o painel indica a falha e **Abrir no navegador** continua funcionando.
 - **Build de depuração.** O binário `debug` aborta ao criar WebViews de jogo por uma verificação de codificação do `objc2` em `NSUUID::from_bytes`. O problema já existia antes desta tarefa e não afeta o `release` usado nas validações e no `.dmg`.
+
+---
+
+## 6. Validação de reprodução e consumo (15/12/2026)
+
+**SHA validado:** `c4172b7` (`main`, com #267, #268 e #269 integradas depois do painel)  
+**Resultado:** nenhuma regressão do painel encontrada. Nenhum código mudou, só este documento.
+
+**Ambiente:**
+
+- Apple M4, 16 GB, macOS 26.6 (`25G72`), na tomada (bateria 96%), binário `release` deste SHA (Rust `1.100.1`).
+- Mac em uso durante a coleta:
+  - outros agentes do Orca, Chrome e **outra instância do `idle-hub`** de outra worktree;
+  - load average ~3,5 e pressão de memória alta (15 GB usados, 4,6–5,2 GB comprimidos, 0,1–0,7 GB livres);
+  - a janela do app ficou visível no Mac usado ao mesmo tempo. Em algumas rodadas alguém clicou nela, e essas medidas foram descartadas ou marcadas abaixo.
+
+### 6.1 Método
+
+Sonda ad hoc (fora do repositório) com o binário `release`. Cada rodada usou:
+
+- `--state-dir` temporário, `--control-socket` e serviços de Chaves próprios;
+- `--skip-activation-for-testing`, `--capture-browser-url-for-testing` e `--window-state visible`;
+- um hub local que responde 404.
+
+Roteiro de cada rodada:
+
+1. Abre **Evolve Idle** (`https://pmotschmann.github.io/Evolve/`, `submit_new_tab`), espera 90 s e mede "só o jogo".
+2. `open_live_panel` + `play_live_channel` com o canal. Capturas **só da janela do app** (`screencapture -l <janela>`) e `pmset -g assertions` aos 20, 45 e 90 s.
+3. Mede 90 s após **Assistir**.
+4. Fecha a janela com a live tocando (`trigger_window_close_button`), mede de novo e reabre (`trigger_dock_reopen`).
+5. `close_live_panel`, mede aos 30 s e aos 90 s após **Fechar**.
+
+Detalhes da coleta:
+
+- **Mesma estabilização em todas as fases:** 90 s após a transição (mais uma leitura aos 30 s após fechar).
+- **Leitura:** `top -l 21 -s 1 -stats pid,cpu,mem,power -pid …`, descartando a 1ª amostra (média de 20). Os PIDs vêm do `status` (`pid`, `web_content_pid`, `live_panel.web_pid`). GPU e Networking são os `com.apple.WebKit.*` iniciados depois do app (`ps -o lstart`).
+- **Antes de cada fase medida**, a janela foi trazida à frente (fechar + reabrir). Uma thread conferia o `status` a cada 1 s e acusava mudança do painel ou do WebContent do jogo sem comando da sonda.
+- **Oclusão da janela** conferida depois no `log show` do WebKit (`PageClientImpl isViewVisible … window occluded`).
+
+Canais (públicos, ao vivo e sem aviso de conteúdo adulto na página, conferidos na hora no navegador):
+
+- Twitch: `https://www.twitch.tv/forever` (Minecraft, ~1,4 mil espectadores);
+- Kick: `https://kick.com/conterstine` (Minecraft).
+
+### 6.2 Mídia real × anúncio × página carregada
+
+| Situação | Como foi identificada |
+| --- | --- |
+| **Anúncio** (Twitch) | Pre-roll nos primeiros ~35 s: a captura de 20 s mostra "Anúncio (0:13)" e "Saiba mais". A medida começou aos 90 s, fora do anúncio. |
+| **Mídia real** (Twitch) | Capturas de 45 s, 90 s e logo após a medida: câmera do streamer + Minecraft. Asserção `com.apple.WebCore: HTMLMediaElement playback` do `idle-hub` ativa a partir de 20 s. Janela sem oclusão em todo o trecho (0 de 68 registros). |
+| **Mídia real** (Kick) | Sem anúncio. Capturas de 20, 45 e 90 s mostram a partida de Minecraft com o overlay do canal. A asserção de reprodução ficou ativa em todas as leituras. |
+| **Página carregada sem mídia** | Rodada em que a janela ficou coberta por outros apps desde **Assistir**: `didFinishNavigation` ("Twitch · forever no painel"), mas o WebKit suspendeu o WebContent do painel 10 s depois (`ProcessThrottler … Suspended`, `window occluded 1`). Player em branco, sem asserção de mídia: **0,0% CPU · 180 MB** no WebContent do painel. |
+
+### 6.3 CPU, memória e energia
+
+Valores por processo: `CPU % · MEM MB · POWER`, média de 20 amostras de 1 s. CPU: 100% = 1 núcleo. POWER é o Energy Impact do `top`, que nesta máquina acompanhou a CPU quase 1:1. Sem `sudo` não há leitura de energia por hardware (`powermetrics`).
+
+**Rodada Twitch:**
+
+| Fase | `idle-hub` | WebContent jogo | WebContent painel | WebKit GPU | WebKit Networking | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| Só o jogo, 90 s após abrir (janela coberta) | 0,51 · 37 · 0,51 | 1,47 · 120 · 1,47 | — | 0,21 · 65 · 0,21 | 0,00 · 10 · 0,00 | **2,19 · 231 · 2,19** |
+| Twitch tocando, 90–110 s (mídia real, janela visível) | 0,38 · 40 · 0,38 | 1,51 · 107 · 1,51 | 2,46 · 357 · 2,46 | 3,93 · 78 · 3,93 | 0,56 · 30 · 0,56 | **8,84 · 612 · 8,84** |
+| Janela fechada com a Twitch tocando (10 amostras) | 0,41 · 39 · 0,42 | 1,44 · 108 · 1,44 | 2,02 · 393 · 2,02 | 3,71 · 84 · 3,71 | 0,63 · 30 · 0,63 | **8,21 · 653 · 8,22** |
+| 30–50 s após **Fechar** | 0,19 · 40 · 0,19 | 1,36 · 143 · 1,36 | encerrado | 0,18 · 76 · 0,18 | 0,07 · 12 · 0,07 | **1,80 · 271 · 1,80** |
+| 90–110 s após **Fechar** | descartada (ver nota) | | encerrado | | | |
+
+Nota: na medida de 90 s após fechar, alguém começou a jogar o Evolve na janela a partir da 5ª amostra (`idle-hub` 6–11%, jogo 5–13%). As capturas seguintes mostram o jogo avançado (Membrane, Organelles, Nucleus) e o cursor sobre um botão. O monitor não acusou mudança de painel nem do WebContent do jogo.
+
+**Rodada Kick (repetida sem interação com o jogo):**
+
+| Fase | `idle-hub` | WebContent jogo | WebContent painel | WebKit GPU | WebKit Networking | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| Só o jogo, 90 s após abrir (janela visível) | 0,22 · 37 · 0,22 | 1,36 · 117 · 1,36 | — | 0,10 · 59 · 0,10 | 0,00 · 10 · 0,00 | **1,68 · 223 · 1,68** |
+| Kick tocando, 90–110 s (mídia real; janela coberta a partir de ~92 s, áudio seguiu) | 1,14 · 39 · 1,14 | 1,42 · 181 · 1,42 | 2,89 · 264 · 2,89 | 6,41 · 97 · 6,41 | 0,76 · 18 · 0,76 | **12,62 · 598 · 12,62** |
+| Janela fechada com a Kick tocando (10 amostras) | 0,52 · 39 · 0,52 | 2,24 · 201 · 2,24 | 3,09 · 296 · 3,09 | 6,50 · 98 · 6,50 | 0,85 · 18 · 0,85 | **13,20 · 651 · 13,20** |
+| 30–50 s após **Fechar** | 0,23 · 39 · 0,23 | 1,43 · 117 · 1,43 | encerrado | 0,22 · 86 · 0,22 | 0,07 · 11 · 0,07 | **1,95 · 253 · 1,95** |
+| 90–110 s após **Fechar** | 0,21 · 39 · 0,21 | 1,23 · 120 · 1,23 | encerrado | 0,21 · 86 · 0,21 | 0,00 · 11 · 0,00 | **1,65 · 256 · 1,65** |
+
+Outras leituras da Kick, fora da tabela:
+
+- **Janela visível (rodada Twitch + Kick, com alguém jogando ao lado):** painel 2,76% · 299 MB, GPU 8,64% · 103 MB, Networking 0,70% · 17 MB. O `idle-hub` (6,25%) e o jogo (7,29%) estavam inflados pela interação.
+- **Rodada descartada:** o player apareceu pausado (▶, "Visit KICK for HD") desde ~50 s, logo depois de a janela ficar coberta. Leitura: painel 0,68%, GPU 0,82%.
+  - Uma reprodução controlada não pausou: janela coberta e depois fechada por 15 s, com a live seguindo até a reabertura (asserção de mídia o tempo todo).
+  - A causa não foi determinada. Um clique no player por quem usava o Mac é compatível com a captura.
+
+**Leitura dos números:**
+
+- **Custo da live:** com mídia real, o painel somou **~6,6 pp de CPU (Twitch) e ~10,9 pp (Kick)** ao conjunto do app, quase tudo no WebKit GPU (decodificação/composição) e no WebContent do painel. A memória somou **~380 MB**.
+- **Jogo:** ficou estável ao lado, com 1,4–1,5% de CPU em todas as fases limpas.
+- **Janela fechada:** com a live tocando, o consumo não cai. O áudio e a decodificação continuam, e a asserção passa de `PreventUserIdleDisplaySleep` para `PreventUserIdleSystemSleep`. É o comportamento do WebKit já previsto em 4.2.6, não um requisito.
+- **Depois de Fechar:** CPU e energia voltam ao patamar de "só o jogo" já aos 30 s (Twitch 1,80 × 2,19; Kick 1,95 e 1,65 × 1,68). A memória do GPU fica 11–27 MB acima da base, como previsto.
+
+### 6.4 Liberação do WebContent e convivência com o jogo
+
+- **Fechar:** o WebContent do painel deixou de existir (`ps -p` vazio) **0,12–0,13 s** após `close_live_panel`, nas 4 vezes medidas (Twitch e Kick em duas rodadas). O `status` voltou a `open=false`, `webview_loaded=false`, `web_pid=null`.
+- **Jogo intacto:** o jogo manteve `web_content_pid` e `webview_instance_id=1` do início ao fim de cada rodada sem interferência:
+  - durante Twitch e Kick;
+  - alternando **Grade → Foco** com a Twitch tocando (o `web_pid` do painel também não mudou);
+  - ao fechar e reabrir a janela.
+- **Fechar a janela durante a live (4.2.6):** a live continua tocando com áudio e o painel volta igual ao reabrir. **Fechar** o painel é o que encerra a reprodução.
+- **Janela coberta ou oculta ao clicar em Assistir:** o WebKit suspende o WebContent do painel até a janela voltar a ficar visível. Assim, o player fica em branco, sem mídia e sem CPU.
+  - Ao reabrir a janela, a reprodução começou sozinha (asserção de mídia presente 30 s depois).
+  - É a política padrão do WebKit para conteúdo não visível; a WebView do painel não usa `inactiveSchedulingPolicy = none`, diferente dos jogos (#260). Como o clique em **Assistir** acontece com a janela à frente, não é regressão.
+- **Rodada descartada:** em uma rodada, com a janela visível no Mac em uso, alguém fechou e reabriu a sessão do jogo (WebContent e Networking novos, sem evento de recuperação) e clicou em **Lives** e **Catálogo**. Essa rodada foi descartada e motivou o monitor de interferência.
+
+### 6.5 Alternativa externa e falhas (4.3)
+
+| Verificação | Resultado |
+| --- | --- |
+| **Abrir no navegador**, Twitch e Kick (`open_live_in_browser`, URL capturada) | "Twitch · forever aberto no navegador padrão." e "Kick · conterstine aberto no navegador padrão." |
+| WebContent do painel encerrado à força (`kill -9` só no PID do painel, 10 s após **Assistir** na Kick) | `playback_failed=true`, `web_pid=0`. A captura mostra em vermelho "Reprodução interna indisponível (o processo do WebKit do painel foi encerrado). Use Abrir no navegador." com **Abrir no navegador** destacado. **Abrir no navegador** em seguida funcionou e o jogo não foi afetado. |
+| Links inválidos (4.3.4) | `http://twitch.tv/x` → "Links HTTP não são permitidos…"; `https://twitch.tv.evil.com/x` e `https://youtube.com/x` → "… não é um endereço oficial…"; `https://twitch.tv/videos/1` → "O link não aponta para um canal…". Nenhuma WebView criada (`webview_loaded=false`). |
+
+### 6.6 Comandos e verificações
+
+| Comando (`app/`, Rust `1.100.1`) | Resultado |
+| --- | --- |
+| `cargo build --release --locked` | Passou. Aviso do ambiente: `rust-objcopy` desta toolchain não acha `libLLVM.dylib` e não remove a depuração. Não afeta o binário nem o CI. |
+| `cargo fmt --check` | Passou |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passou, sem avisos |
+| `cargo test --locked` | Passou: 85 testes |
+
+**Não capturado ou fora do alcance sem operador:**
+
+- **Áudio ouvido:** a reprodução sonora foi inferida pelas asserções `HTMLMediaElement playback` e pela continuidade com a janela fechada, não por alguém ouvindo.
+- **Textos na tela e redimensionamento (4.2.1 e 4.2.5):** não conferidos à mão. O estado foi conferido pelo `status`.
+- **Clique no player:** não foi feito. A Kick tocou sozinha em todas as rodadas válidas.
+- **Interação com o player:** pausar, volume e tela cheia não foram testados.
+- **Abrir no navegador de verdade (4.3.1):** testado em modo de captura. Abrir o navegador padrão tocaria a live no Mac em uso.
+- **Wi-Fi desligado (4.3.2):** não executado, porque derrubaria a rede de quem usava o Mac. A indisponibilidade foi coberta pelo encerramento forçado do WebContent.
+- **Restrição de idade (4.3.3):** não retestada. O comportamento está registrado na seção 3.
+- **Energia por hardware:** não há leitura sem `sudo` (`powermetrics`). POWER é a estimativa do `top`.
+- **"Só o jogo" da rodada Twitch:** medido com a janela coberta, enquanto a fase Twitch foi medida com a janela visível. A base da rodada Kick, com a janela visível, deu valores próximos (1,68 × 2,19).
+
+### 6.7 Passos de release pendentes
+
+O painel está em `main` desde `e70be5b`. O único release publicado, `v0.1.0` (`fcaa90d`, pre-release), é anterior a ele: **nenhum `.dmg` publicado contém o painel de lives**. Para entregá-lo (fica com o orquestrador, fora desta tarefa):
+
+1. **Versão:** definir a versão do próximo release (`app/Cargo.toml` ainda está em `0.1.0`) e gerar o `.dmg` pelo workflow `release-dmg.yml` (tag `v*` ou `workflow_dispatch`).
+2. **Pré-requisitos:** os da [Validação #266, seção 4](./2026-12-14-empacotamento-dmg.md) (Developer ID, notarização e URL HTTPS do hub) continuam valendo.
+3. **Mac limpo:** no `.dmg` notarizado, repetir 4.2 a 4.4 com uma pessoa:
+   - ouvir o áudio e clicar no player;
+   - abrir no navegador padrão real;
+   - desligar o Wi-Fi;
+   - testar um canal com restrição de idade.
+
+   Confirmar ainda que o runtime endurecido (`allow-jit`, `network.client`) não bloqueia a mídia do painel. Esta validação usou o binário solto, não o `.app` assinado.
