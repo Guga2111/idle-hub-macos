@@ -22,7 +22,7 @@ O Idle Hub reúne múltiplas contas independentes do mesmo jogo em perfis isolad
    shasum -a 256 -c Idle-Hub-<versão>-macos-arm64.dmg.sha256
    ```
 3. Dê duplo clique no `.dmg` e arraste **`Idle Hub.app`** para a pasta **`Applications`**.
-4. Abra o **Idle Hub** a partir da pasta `Aplicativos` ou pelo Spotlight. As versões oficiais publicadas no GitHub Releases são assinadas com **Developer ID Application** e **notarizadas pela Apple**.
+4. Abra o **Idle Hub** a partir da pasta `Aplicativos` ou pelo Spotlight. Como o `.dmg` é distribuído de forma open source sem certificado pago Developer ID / notarização da Apple, na primeira execução autorize em **Ajustes do Sistema → Privacidade e Segurança → Abrir Mesmo Assim** (ou execute `xattr -cr "/Applications/Idle Hub.app"`).
 
 Consulte o guia completo da release e a matriz de compatibilidade em [`docs/release/mvp-dmg.md`](docs/release/mvp-dmg.md).
 

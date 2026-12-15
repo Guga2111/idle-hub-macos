@@ -27,7 +27,12 @@ Primeira versão gratuita do **Idle Hub** para macOS: um hub nativo (AppKit + We
 5. Ejete o volume `Idle Hub` e abra o **Idle Hub** pela pasta `Aplicativos` ou pelo Spotlight.
 
 > [!NOTE]
-> As builds oficiais publicadas no GitHub Releases são assinadas com certificado **Developer ID Application**, compiladas com **Hardened Runtime** e **notarizadas pela Apple** (`spctl` aprovado), dispensando contornos manuais de Gatekeeper.
+> Este projeto é **open source** e o `.dmg` é distribuído com assinatura local *ad-hoc* e **Hardened Runtime** (sem certificado pago Apple Developer ID / notarização). Na primeira abertura no macOS, caso o Gatekeeper exiba aviso de desenvolvedor não identificado:
+> - Clique em **OK**, abra **Ajustes do Sistema → Privacidade e Segurança** e clique em **Abrir Mesmo Assim**; **ou**
+> - Execute no Terminal após copiar para `Aplicativos`:
+>   ```sh
+>   xattr -cr "/Applications/Idle Hub.app"
+>   ```
 
 ---
 
