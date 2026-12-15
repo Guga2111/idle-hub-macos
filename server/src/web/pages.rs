@@ -14,8 +14,48 @@ use crate::web::{
     build_clear_session_cookie_header, build_session_cookie_header, ensure_csrf_token,
     extract_client_ip, extract_cookie, extract_user_agent, percent_encode_query_value,
     verify_csrf_token, verify_same_origin, AppState, OptionalPeer, CSP_DEVICE_LINK_HEADER_VALUE,
-    SESSION_COOKIE_NAME,
+    CSRF_COOKIE_NAME, SESSION_COOKIE_NAME,
 };
+
+fn verify_form_submission(
+    route: &str,
+    headers: &HeaderMap,
+    expected_origin: Option<&str>,
+    submitted_csrf: &str,
+) -> bool {
+    let same_origin_ok = verify_same_origin(headers, expected_origin).is_ok();
+    let csrf_ok = verify_csrf_token(headers, submitted_csrf);
+    if !same_origin_ok || !csrf_ok {
+        let cookie_present = extract_cookie(headers, CSRF_COOKIE_NAME).is_some();
+        let cookie_header_present = headers.get(header::COOKIE).is_some();
+        let sec_fetch_site = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        let origin = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        tracing::warn!(
+            route,
+            same_origin_ok,
+            csrf_ok,
+            cookie_header_present,
+            cookie_present,
+            submitted_csrf_len = submitted_csrf.len(),
+            sec_fetch_site,
+            origin,
+            host,
+            "Rejeição CSRF/origem em formulário web"
+        );
+        return false;
+    }
+    true
+}
 
 const STYLE_CSS: &str = include_str!("../../assets/style.css");
 const COPY_JS: &str = include_str!("../../assets/copy.js");
@@ -153,9 +193,12 @@ pub async fn register_submit(
 ) -> Response {
     let safe_next = validate_safe_next_path(form.next.as_deref());
     let (csrf_token, maybe_csrf_cookie) = ensure_csrf_token(&headers, state.cookie_secure);
-    if verify_same_origin(&headers, state.expected_origin.as_deref()).is_err()
-        || !verify_csrf_token(&headers, &form.csrf_token)
-    {
+    if !verify_form_submission(
+        "POST /cadastro",
+        &headers,
+        state.expected_origin.as_deref(),
+        &form.csrf_token,
+    ) {
         let html = templates::render_register_page(
             &form.email,
             &csrf_token,
@@ -250,9 +293,12 @@ pub async fn login_submit(
 ) -> Response {
     let safe_next = validate_safe_next_path(form.next.as_deref());
     let (csrf_token, maybe_csrf_cookie) = ensure_csrf_token(&headers, state.cookie_secure);
-    if verify_same_origin(&headers, state.expected_origin.as_deref()).is_err()
-        || !verify_csrf_token(&headers, &form.csrf_token)
-    {
+    if !verify_form_submission(
+        "POST /login",
+        &headers,
+        state.expected_origin.as_deref(),
+        &form.csrf_token,
+    ) {
         let html = templates::render_login_page(
             &form.email,
             &csrf_token,
@@ -338,9 +384,12 @@ pub async fn recover_submit(
     let logged_in_email = session.as_ref().map(|s| s.email.as_str());
     let (csrf_token, maybe_csrf_cookie) = ensure_csrf_token(&headers, state.cookie_secure);
 
-    if verify_same_origin(&headers, state.expected_origin.as_deref()).is_err()
-        || !verify_csrf_token(&headers, &form.csrf_token)
-    {
+    if !verify_form_submission(
+        "POST /recuperar",
+        &headers,
+        state.expected_origin.as_deref(),
+        &form.csrf_token,
+    ) {
         let html = templates::render_recover_page(
             &form.email,
             &csrf_token,
@@ -505,9 +554,12 @@ pub async fn device_link_submit(
     };
 
     let (csrf_token, maybe_csrf_cookie) = ensure_csrf_token(&headers, state.cookie_secure);
-    if verify_same_origin(&headers, state.expected_origin.as_deref()).is_err()
-        || !verify_csrf_token(&headers, &form.csrf_token)
-    {
+    if !verify_form_submission(
+        "POST /vincular",
+        &headers,
+        state.expected_origin.as_deref(),
+        &form.csrf_token,
+    ) {
         if let Ok(pending) = state
             .auth
             .inspect_pending_device_link(request_id, &validated_state)
@@ -641,9 +693,12 @@ pub async fn revoke_device_submit(
         return Redirect::to("/login").into_response();
     };
 
-    if verify_same_origin(&headers, state.expected_origin.as_deref()).is_err()
-        || !verify_csrf_token(&headers, &form.csrf_token)
-    {
+    if !verify_form_submission(
+        "POST /conta/dispositivos/revogar",
+        &headers,
+        state.expected_origin.as_deref(),
+        &form.csrf_token,
+    ) {
         return (
             StatusCode::FORBIDDEN,
             Html("<h1>Token CSRF inválido para revogar dispositivo.</h1>".to_string()),
@@ -675,9 +730,12 @@ pub async fn logout_submit(
     headers: HeaderMap,
     Form(form): Form<LogoutForm>,
 ) -> Response {
-    if verify_same_origin(&headers, state.expected_origin.as_deref()).is_err()
-        || !verify_csrf_token(&headers, &form.csrf_token)
-    {
+    if !verify_form_submission(
+        "POST /logout",
+        &headers,
+        state.expected_origin.as_deref(),
+        &form.csrf_token,
+    ) {
         return (
             StatusCode::FORBIDDEN,
             Html("<h1>Token CSRF inválido para encerrar sessão.</h1>".to_string()),
