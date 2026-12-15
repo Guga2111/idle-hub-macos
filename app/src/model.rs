@@ -71,6 +71,13 @@ pub struct GameGroupView {
     pub max_concurrent_sessions: usize,
 }
 
+/// Valores iniciais do formulário de nova aba (URL e nome do jogo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTabPrefill {
+    pub url: String,
+    pub game_name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionEventKind {

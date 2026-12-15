@@ -282,6 +282,17 @@ impl ActivationManager {
         &self.configured_hub_url
     }
 
+    /// Serviço do hub para consultas públicas (catálogo): o do vínculo atual,
+    /// ou o configurado enquanto o Mac não estiver vinculado.
+    pub fn service_hub_url(&self) -> &str {
+        match &self.state {
+            ActivationState::Linking { hub_url, .. }
+            | ActivationState::LinkedVerified { hub_url, .. }
+            | ActivationState::LinkedOffline { hub_url, .. } => hub_url,
+            ActivationState::Unlinked | ActivationState::Revoked { .. } => &self.configured_hub_url,
+        }
+    }
+
     pub fn configured_device_name(&self) -> &str {
         &self.configured_device_name
     }
@@ -1540,6 +1551,16 @@ mod tests {
         ) -> Result<(), HubApiError> {
             self.revoke_called.store(true, Ordering::Relaxed);
             Ok(())
+        }
+
+        fn fetch_catalog(
+            &self,
+            _hub_url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<crate::catalog::CatalogFetch, HubApiError> {
+            Err(HubApiError::Unavailable(
+                "catálogo fora do escopo do teste".into(),
+            ))
         }
     }
 

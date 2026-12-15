@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
+use crate::catalog::{Catalog, CatalogSnapshot};
 use crate::model::{
     sanitize_optional_label, AccountProfile, GameGroup, HubError, NewSessionEvent, SessionEvent,
     SessionEventKind, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
@@ -97,6 +98,16 @@ impl HubStorage {
 
                 CREATE INDEX IF NOT EXISTS idx_session_events_account_id
                     ON session_events(account_id, created_at DESC, id DESC);
+
+                -- Última versão do catálogo obtida do serviço do hub (linha única).
+                CREATE TABLE IF NOT EXISTS catalog_snapshot (
+                    id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+                    version TEXT NOT NULL,
+                    etag TEXT,
+                    body TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL,
+                    checked_at INTEGER NOT NULL
+                );
                 ",
             )
             .map_err(|err| HubError::Storage(format!("falha ao inicializar esquema: {err}")))?;
@@ -105,9 +116,9 @@ impl HubStorage {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .map_err(|err| HubError::Storage(format!("falha ao consultar versão: {err}")))?;
-        if user_version < 2 {
+        if user_version < 3 {
             self.conn
-                .execute_batch("PRAGMA user_version = 2;")
+                .execute_batch("PRAGMA user_version = 3;")
                 .map_err(|err| HubError::Storage(format!("falha ao gravar user_version: {err}")))?;
         }
 
@@ -433,6 +444,70 @@ impl HubStorage {
             )
             .map_err(map_db_err)?;
         Ok(())
+    }
+
+    /// Substitui a cópia local pela versão recém-recebida do serviço.
+    pub fn save_catalog_snapshot(
+        &mut self,
+        catalog: &Catalog,
+        etag: Option<&str>,
+        now: i64,
+    ) -> Result<(), HubError> {
+        self.conn
+            .execute(
+                "INSERT INTO catalog_snapshot (id, version, etag, body, fetched_at, checked_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    version = excluded.version,
+                    etag = excluded.etag,
+                    body = excluded.body,
+                    fetched_at = excluded.fetched_at,
+                    checked_at = excluded.checked_at",
+                params![&catalog.version, etag, catalog.to_json(), now],
+            )
+            .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    /// Registra que o serviço confirmou (`304`) que a cópia local é a publicada.
+    pub fn touch_catalog_snapshot(&mut self, now: i64) -> Result<(), HubError> {
+        self.conn
+            .execute(
+                "UPDATE catalog_snapshot SET checked_at = ?1 WHERE id = 1",
+                [now],
+            )
+            .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    pub fn load_catalog_snapshot(&self) -> Result<Option<CatalogSnapshot>, HubError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT etag, body, fetched_at, checked_at FROM catalog_snapshot WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_db_err)?;
+        let Some((etag, body, fetched_at, checked_at)) = row else {
+            return Ok(None);
+        };
+        let catalog = Catalog::parse(&body)
+            .map_err(|err| HubError::Storage(format!("cópia local do catálogo: {err}")))?;
+        Ok(Some(CatalogSnapshot {
+            catalog,
+            etag,
+            fetched_at,
+            checked_at,
+        }))
     }
 
     pub fn record_session_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, HubError> {
@@ -844,10 +919,101 @@ mod tests {
             vec![
                 "account_profiles",
                 "app_state",
+                "catalog_snapshot",
                 "game_groups",
                 "session_events"
             ]
         );
+    }
+
+    #[test]
+    fn persists_last_catalog_version_across_reopen_and_revalidation() {
+        use crate::catalog::tests::SERVER_CATALOG_JSON;
+
+        let dir =
+            std::env::temp_dir().join(format!("idle-hub-catalog-test-{}", Uuid::new_v4().simple()));
+        let db_path = dir.join("idle-hub.sqlite3");
+        let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
+
+        {
+            let mut storage = HubStorage::open(&db_path).unwrap();
+            assert_eq!(storage.load_catalog_snapshot().unwrap(), None);
+            // 304 sem cópia local não cria nada.
+            storage.touch_catalog_snapshot(50).unwrap();
+            assert_eq!(storage.load_catalog_snapshot().unwrap(), None);
+
+            storage
+                .save_catalog_snapshot(&catalog, Some("\"v1\""), 100)
+                .unwrap();
+            storage.touch_catalog_snapshot(400).unwrap();
+        }
+
+        let mut reopened = HubStorage::open(&db_path).unwrap();
+        let snapshot = reopened.load_catalog_snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.catalog, catalog);
+        assert_eq!(snapshot.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(snapshot.fetched_at, 100);
+        assert_eq!(snapshot.checked_at, 400);
+
+        // Uma versão nova substitui a anterior (linha única).
+        let mut newer = catalog.clone();
+        newer.version = "2026-12-20.1".to_string();
+        newer.games.truncate(1);
+        reopened.save_catalog_snapshot(&newer, None, 900).unwrap();
+        let snapshot = reopened.load_catalog_snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.catalog, newer);
+        assert_eq!(snapshot.etag, None);
+        assert_eq!((snapshot.fetched_at, snapshot.checked_at), (900, 900));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_corrupted_catalog_cache_as_storage_error() {
+        let storage = HubStorage::open_in_memory().unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO catalog_snapshot (id, version, etag, body, fetched_at, checked_at)
+                 VALUES (1, 'x', NULL, '{nao e json', 1, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            storage.load_catalog_snapshot(),
+            Err(HubError::Storage(msg)) if msg.contains("catálogo")
+        ));
+    }
+
+    #[test]
+    fn upgrades_existing_v2_database_with_catalog_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "idle-hub-catalog-upgrade-{}",
+            Uuid::new_v4().simple()
+        ));
+        let db_path = dir.join("idle-hub.sqlite3");
+        {
+            let mut storage = HubStorage::open(&db_path).unwrap();
+            let url = validate_game_url("https://trimps.github.io/").unwrap();
+            storage
+                .create_account_session(&url, Some("Trimps"), Some("Conta A"))
+                .unwrap();
+            storage
+                .conn
+                .execute_batch("DROP TABLE catalog_snapshot; PRAGMA user_version = 2;")
+                .unwrap();
+        }
+
+        let storage = HubStorage::open(&db_path).unwrap();
+        let version: i64 = storage
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(storage.list_accounts().unwrap().len(), 1);
+        assert_eq!(storage.load_catalog_snapshot().unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -917,6 +1083,7 @@ mod tests {
                 vec![
                     "account_profiles",
                     "app_state",
+                    "catalog_snapshot",
                     "game_groups",
                     "session_events"
                 ]
