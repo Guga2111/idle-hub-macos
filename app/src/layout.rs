@@ -317,6 +317,7 @@ pub enum ShortcutAction {
     SetFocusView,
     SetGridView,
     ToggleHistoryPanel,
+    ToggleCatalogPanel,
     SelectAccountSlot(usize),
     SelectPreviousAccount,
     SelectNextAccount,
@@ -406,6 +407,12 @@ pub const APP_SHORTCUTS: &[ShortcutBinding] = &[
         key: "y",
         modifiers: ShortcutModifiers::CMD,
         menu_title: "Histórico de sessões",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::ToggleCatalogPanel,
+        key: "k",
+        modifiers: ShortcutModifiers::CMD,
+        menu_title: "Catálogo de jogos",
     },
     ShortcutBinding {
         action: ShortcutAction::SelectAccountSlot(0),
@@ -775,6 +782,10 @@ mod tests {
         assert_eq!(
             find_shortcut_action("y", ShortcutModifiers::CMD),
             Some(ShortcutAction::ToggleHistoryPanel)
+        );
+        assert_eq!(
+            find_shortcut_action("k", ShortcutModifiers::CMD),
+            Some(ShortcutAction::ToggleCatalogPanel)
         );
     }
 }

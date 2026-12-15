@@ -33,6 +33,7 @@ use objc2_web_kit::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::catalog::{format_elapsed_since, CatalogFetch, CatalogFreshness, CompatibilityStatus};
 use crate::config::{AppConfig, SchedulingPolicy, WindowState};
 use crate::control::{ControlCommand, ControlEnvelope, ControlResponse, ControlServer};
 use crate::device_link::{
@@ -50,7 +51,8 @@ use crate::layout::{
     MAX_GRID_TILES,
 };
 use crate::model::{
-    AccountProfile, AttentionKind, GameGroupView, SessionEventKind, SessionHealthState, ViewMode,
+    AccountProfile, AttentionKind, GameGroupView, NewTabPrefill, SessionEventKind,
+    SessionHealthState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::notifications::{MacOsNotificationCenter, NotificationSink};
 use crate::recovery::{
@@ -60,7 +62,7 @@ use crate::recovery::{
 };
 
 const SIDEBAR_WIDTH: f64 = 276.0;
-const SIDEBAR_HEADER_HEIGHT: f64 = 128.0;
+const SIDEBAR_HEADER_HEIGHT: f64 = 162.0;
 const SIDEBAR_FOOTER_HEIGHT: f64 = 72.0;
 const NEW_TAB_CARD_WIDTH: f64 = 540.0;
 const NEW_TAB_CARD_HEIGHT: f64 = 420.0;
@@ -126,6 +128,22 @@ impl FlippedView {
     }
 }
 
+/// Painel que cobre a área do jogo (no máximo um por vez).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainOverlay {
+    None,
+    NewTab,
+    History,
+    Catalog,
+}
+
+impl MainOverlay {
+    /// Painéis de consulta que podem ficar abertos sem nenhuma sessão ativa.
+    fn is_info_panel(self) -> bool {
+        matches!(self, Self::History | Self::Catalog)
+    }
+}
+
 struct ActiveWebView {
     instance_id: u64,
     account_id: Uuid,
@@ -149,6 +167,23 @@ struct HistoryControls {
     notification_banner: Retained<NSBox>,
     notification_label: Retained<NSTextField>,
     scroll_view: Retained<NSScrollView>,
+}
+
+struct CatalogControls {
+    overlay: Retained<NSView>,
+    header_bar: Retained<NSView>,
+    summary_label: Retained<NSTextField>,
+    refresh_button: Retained<NSButton>,
+    close_button: Retained<NSButton>,
+    scroll_view: Retained<NSScrollView>,
+}
+
+/// Estado da atualização do catálogo nesta execução do app.
+#[derive(Default)]
+struct CatalogUiState {
+    refreshing: bool,
+    /// Resultado da última tentativa; `None` antes da primeira resposta.
+    freshness: Option<CatalogFreshness>,
 }
 
 struct GridTileControls {
@@ -191,6 +226,9 @@ enum LinkUiEvent {
         result: Result<(), String>,
         reply_tx: Option<mpsc::Sender<ControlResponse>>,
     },
+    CatalogFetched {
+        result: Result<CatalogFetch, HubApiError>,
+    },
 }
 
 struct ActivationControls {
@@ -212,6 +250,7 @@ struct SidebarControls {
     focus_mode_button: Retained<NSButton>,
     grid_mode_button: Retained<NSButton>,
     history_button: Retained<NSButton>,
+    catalog_button: Retained<NSButton>,
     scroll_view: Retained<NSScrollView>,
     account_status_label: Retained<NSTextField>,
     verify_link_button: Retained<NSButton>,
@@ -222,6 +261,7 @@ struct MenuControls {
     focus_view_item: Retained<NSMenuItem>,
     grid_view_item: Retained<NSMenuItem>,
     history_item: Retained<NSMenuItem>,
+    catalog_item: Retained<NSMenuItem>,
     account_slot_items: Vec<Retained<NSMenuItem>>,
 }
 
@@ -252,6 +292,10 @@ struct AppDelegateIvars {
     grid_tiles: OnceCell<Vec<GridTileControls>>,
     new_tab_controls: OnceCell<NewTabControls>,
     history_controls: OnceCell<HistoryControls>,
+    catalog_controls: OnceCell<CatalogControls>,
+    catalog_state: RefCell<CatalogUiState>,
+    /// Ficha do catálogo exibida em cada posição (tag do botão Adicionar conta).
+    catalog_prefills: RefCell<Vec<NewTabPrefill>>,
     activation_controls: OnceCell<ActivationControls>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
@@ -264,8 +308,7 @@ struct AppDelegateIvars {
     sidebar_group_ids: RefCell<Vec<Uuid>>,
     history_action_account_ids: RefCell<Vec<Uuid>>,
     grid_slot_account_ids: RefCell<Vec<Uuid>>,
-    showing_new_tab: Cell<bool>,
-    showing_history: Cell<bool>,
+    overlay: Cell<MainOverlay>,
     view_mode: Cell<ViewMode>,
     window_state: Cell<WindowState>,
     new_tab_error: RefCell<Option<String>>,
@@ -348,9 +391,7 @@ define_class!(
         fn window_did_resize(&self, _notification: &NSNotification) {
             self.relayout_views();
             self.rebuild_sidebar();
-            if self.ivars().showing_history.get() {
-                self.rebuild_history_panel();
-            }
+            self.rebuild_info_panel();
         }
     }
 
@@ -669,7 +710,7 @@ define_class!(
 
         #[unsafe(method(closeSelectedSession:))]
         fn action_close_selected_session(&self, _sender: Option<&AnyObject>) {
-            if !self.ivars().showing_new_tab.get() && !self.ivars().showing_history.get() {
+            if self.ivars().overlay.get() == MainOverlay::None {
                 if let Some(account_id) = self.current_selected_account_id() {
                     let _ = self.close_account_session(account_id);
                 }
@@ -719,6 +760,38 @@ define_class!(
         #[unsafe(method(closeHistoryPanel:))]
         fn action_close_history_panel(&self, _sender: Option<&AnyObject>) {
             self.close_history_panel();
+        }
+
+        #[unsafe(method(toggleCatalogPanel:))]
+        fn action_toggle_catalog_panel(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
+            if self.ivars().overlay.get() == MainOverlay::Catalog {
+                self.close_catalog_panel();
+            } else {
+                self.open_catalog_panel();
+            }
+        }
+
+        #[unsafe(method(closeCatalogPanel:))]
+        fn action_close_catalog_panel(&self, _sender: Option<&AnyObject>) {
+            self.close_catalog_panel();
+        }
+
+        #[unsafe(method(refreshCatalog:))]
+        fn action_refresh_catalog(&self, _sender: Option<&AnyObject>) {
+            self.spawn_catalog_refresh();
+        }
+
+        #[unsafe(method(addAccountFromCatalog:))]
+        fn action_add_account_from_catalog(&self, sender: Option<&AnyObject>) {
+            if let Some(obj) = sender {
+                let tag: isize = unsafe { msg_send![obj, tag] };
+                if let Ok(index) = usize::try_from(tag) {
+                    self.add_account_from_catalog(index);
+                }
+            }
         }
 
         #[unsafe(method(reevaluateSessionsNow:))]
@@ -804,7 +877,11 @@ impl AppDelegate {
         let initial_window_state = context.config.initial_window_state;
         let skip_activation = context.config.skip_activation_for_testing;
         let initial_view_mode = context.hub.view_mode();
-        let initial_showing_new_tab = context.hub.selected_account_id().is_none();
+        let initial_overlay = if context.hub.selected_account_id().is_none() {
+            MainOverlay::NewTab
+        } else {
+            MainOverlay::None
+        };
         let recovery_config = RecoveryConfig::new(context.config.reconnect_backoff_ms.clone());
 
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
@@ -825,6 +902,9 @@ impl AppDelegate {
             grid_tiles: OnceCell::new(),
             new_tab_controls: OnceCell::new(),
             history_controls: OnceCell::new(),
+            catalog_controls: OnceCell::new(),
+            catalog_state: RefCell::new(CatalogUiState::default()),
+            catalog_prefills: RefCell::new(Vec::new()),
             activation_controls: OnceCell::new(),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
@@ -837,8 +917,7 @@ impl AppDelegate {
             sidebar_group_ids: RefCell::new(Vec::new()),
             history_action_account_ids: RefCell::new(Vec::new()),
             grid_slot_account_ids: RefCell::new(Vec::new()),
-            showing_new_tab: Cell::new(initial_showing_new_tab),
-            showing_history: Cell::new(false),
+            overlay: Cell::new(initial_overlay),
             view_mode: Cell::new(initial_view_mode),
             window_state: Cell::new(initial_window_state),
             new_tab_error: RefCell::new(None),
@@ -896,8 +975,11 @@ impl AppDelegate {
         }
 
         let has_selected = self.current_selected_account_id().is_some();
-        self.ivars().showing_new_tab.set(!has_selected);
-        self.ivars().showing_history.set(false);
+        self.ivars().overlay.set(if has_selected {
+            MainOverlay::None
+        } else {
+            MainOverlay::NewTab
+        });
 
         self.sync_activation_ui();
         self.sync_activity_assertion();
@@ -914,6 +996,9 @@ impl AppDelegate {
         if activation_ready && !self.ivars().skip_activation.get() {
             self.spawn_verify_device_link(None);
         }
+
+        // O catálogo é público: atualiza a cópia local em segundo plano desde o início.
+        self.spawn_catalog_refresh();
 
         if let Some(secs) = config.auto_exit_secs {
             thread::spawn(move || {
@@ -973,6 +1058,15 @@ impl AppDelegate {
             Some(self),
         );
         tabs_menu.addItem(&new_tab_item);
+        let catalog_item = self.make_menu_item(
+            mtm,
+            "Catálogo de jogos",
+            sel!(toggleCatalogPanel:),
+            "k",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        tabs_menu.addItem(&catalog_item);
         tabs_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let prev_account_item = self.make_menu_item(
@@ -1145,6 +1239,7 @@ impl AppDelegate {
             focus_view_item,
             grid_view_item,
             history_item,
+            catalog_item,
             account_slot_items,
         });
     }
@@ -1516,7 +1611,7 @@ impl AppDelegate {
         let title_label = make_label(
             mtm,
             "Idle Hub",
-            NSRect::new(NSPoint::new(16.0, 98.0), NSSize::new(180.0, 22.0)),
+            NSRect::new(NSPoint::new(16.0, 132.0), NSSize::new(180.0, 22.0)),
             &NSFont::boldSystemFontOfSize(15.0),
             &NSColor::labelColor(),
         );
@@ -1525,7 +1620,7 @@ impl AppDelegate {
         let subtitle_label = make_label(
             mtm,
             "0 sessões ativas",
-            NSRect::new(NSPoint::new(16.0, 80.0), NSSize::new(190.0, 16.0)),
+            NSRect::new(NSPoint::new(16.0, 114.0), NSSize::new(190.0, 16.0)),
             &NSFont::systemFontOfSize(11.0),
             &NSColor::secondaryLabelColor(),
         );
@@ -1535,7 +1630,7 @@ impl AppDelegate {
             mtm,
             "+",
             NSRect::new(
-                NSPoint::new(SIDEBAR_WIDTH - 46.0, 86.0),
+                NSPoint::new(SIDEBAR_WIDTH - 46.0, 120.0),
                 NSSize::new(32.0, 28.0),
             ),
             sel!(openNewTab:),
@@ -1549,7 +1644,7 @@ impl AppDelegate {
         let toggle_track = make_custom_box(
             mtm,
             NSRect::new(
-                NSPoint::new(14.0, 44.0),
+                NSPoint::new(14.0, 78.0),
                 NSSize::new(SIDEBAR_WIDTH - 28.0, 28.0),
             ),
             &NSColor::controlBackgroundColor(),
@@ -1586,7 +1681,7 @@ impl AppDelegate {
             mtm,
             "Histórico de sessões",
             NSRect::new(
-                NSPoint::new(14.0, 10.0),
+                NSPoint::new(14.0, 44.0),
                 NSSize::new(SIDEBAR_WIDTH - 28.0, 26.0),
             ),
             sel!(toggleHistoryPanel:),
@@ -1597,6 +1692,23 @@ impl AppDelegate {
             "Ver estado das sessões e histórico local (⌘Y)"
         )));
         header.addSubview(&history_button);
+
+        // Catálogo curado do serviço do hub (⌘K), consultável também sem conexão
+        let catalog_button = self.make_button(
+            mtm,
+            "Catálogo de jogos",
+            NSRect::new(
+                NSPoint::new(14.0, 10.0),
+                NSSize::new(SIDEBAR_WIDTH - 28.0, 26.0),
+            ),
+            sel!(toggleCatalogPanel:),
+            -1,
+        );
+        catalog_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        catalog_button.setToolTip(Some(ns_string!(
+            "Jogos testados no Mac, com URL oficial e compatibilidade (⌘K)"
+        )));
+        header.addSubview(&catalog_button);
 
         let header_sep = NSBox::initWithFrame(
             NSBox::alloc(mtm),
@@ -1753,6 +1865,11 @@ impl AppDelegate {
         history_controls.overlay.setHidden(true);
         main_area.addSubview(&history_controls.overlay);
 
+        // Painel nativo do Catálogo de jogos (⌘K)
+        let catalog_controls = self.build_catalog_panel(mtm, main_area.bounds());
+        catalog_controls.overlay.setHidden(true);
+        main_area.addSubview(&catalog_controls.overlay);
+
         // Painel nativo de Ativação / Vínculo do Mac via navegador padrão (primeiro uso ou revogado)
         let activation_controls = self.build_activation_panel(mtm, main_area.bounds());
         activation_controls.overlay.setHidden(true);
@@ -1763,7 +1880,8 @@ impl AppDelegate {
             add_button.setNextKeyView(Some(&focus_mode_button));
             focus_mode_button.setNextKeyView(Some(&grid_mode_button));
             grid_mode_button.setNextKeyView(Some(&history_button));
-            history_button.setNextKeyView(Some(&add_button));
+            history_button.setNextKeyView(Some(&catalog_button));
+            catalog_button.setNextKeyView(Some(&add_button));
         }
         window.setInitialFirstResponder(Some(&new_tab_controls.url_field));
 
@@ -1773,6 +1891,7 @@ impl AppDelegate {
             focus_mode_button,
             grid_mode_button,
             history_button,
+            catalog_button,
             scroll_view,
             account_status_label,
             verify_link_button,
@@ -1784,6 +1903,7 @@ impl AppDelegate {
         let _ = self.ivars().grid_tiles.set(grid_tiles);
         let _ = self.ivars().new_tab_controls.set(new_tab_controls);
         let _ = self.ivars().history_controls.set(history_controls);
+        let _ = self.ivars().catalog_controls.set(catalog_controls);
         let _ = self.ivars().activation_controls.set(activation_controls);
         let _ = self.ivars().window.set(window);
     }
@@ -2754,8 +2874,7 @@ impl AppDelegate {
                     .borrow_mut()
                     .apply_verification_result(credential, outcome);
                 if new_state.is_revoked() {
-                    self.ivars().showing_new_tab.set(false);
-                    self.ivars().showing_history.set(false);
+                    self.ivars().overlay.set(MainOverlay::None);
                 }
                 self.sync_activation_ui();
                 self.rebuild_sidebar();
@@ -2769,6 +2888,7 @@ impl AppDelegate {
                     let _ = tx.send(ControlResponse::ok(self.build_status_json()));
                 }
             }
+            LinkUiEvent::CatalogFetched { result } => self.apply_catalog_fetch(result),
             LinkUiEvent::UnlinkCompleted { result, reply_tx } => match result {
                 Ok(()) => {
                     // Encerra WebViews ativas em RAM mantendo os perfis salvos no SQLite.
@@ -2777,8 +2897,7 @@ impl AppDelegate {
                         self.destroy_webview(id);
                     }
                     self.ivars().activation.borrow_mut().apply_unlinked();
-                    self.ivars().showing_new_tab.set(false);
-                    self.ivars().showing_history.set(false);
+                    self.ivars().overlay.set(MainOverlay::None);
                     self.sync_activation_ui();
                     self.sync_activity_assertion();
                     self.rebuild_sidebar();
@@ -2832,8 +2951,11 @@ impl AppDelegate {
                 .unwrap_or("Jogo");
             self.create_webview_for_account(mtm, account, game_name, policy);
         }
-        self.ivars().showing_new_tab.set(!has_selected);
-        self.ivars().showing_history.set(false);
+        self.ivars().overlay.set(if has_selected {
+            MainOverlay::None
+        } else {
+            MainOverlay::NewTab
+        });
     }
 
     fn sync_activation_ui(&self) {
@@ -3342,9 +3464,7 @@ impl AppDelegate {
         self.relayout_views();
         self.rebuild_status_menu();
         self.update_window_title();
-        if self.ivars().showing_history.get() {
-            self.rebuild_history_panel();
-        }
+        self.rebuild_info_panel();
     }
 
     fn schedule_retry_timer(&self, account_id: Uuid, token: u64, delay_ms: u64) {
@@ -3546,8 +3666,7 @@ impl AppDelegate {
             self.focus_active_surface();
             return;
         }
-        self.ivars().showing_new_tab.set(false);
-        self.ivars().showing_history.set(true);
+        self.ivars().overlay.set(MainOverlay::History);
         self.set_new_tab_error(None);
         self.sync_view_mode_controls();
         self.rebuild_sidebar();
@@ -3559,15 +3678,10 @@ impl AppDelegate {
     }
 
     fn close_history_panel(&self) {
-        if !self.ivars().showing_history.get() {
+        if self.ivars().overlay.get() != MainOverlay::History {
             return;
         }
-        self.ivars().showing_history.set(false);
-        let has_selected = self.current_selected_account_id().is_some()
-            && !self.ivars().webviews.borrow().is_empty();
-        if !has_selected {
-            self.ivars().showing_new_tab.set(true);
-        }
+        self.leave_info_panel();
         self.sync_view_mode_controls();
         self.rebuild_sidebar();
         self.relayout_views();
@@ -3577,7 +3691,7 @@ impl AppDelegate {
     }
 
     fn toggle_history_panel(&self) {
-        if self.ivars().showing_history.get() {
+        if self.ivars().overlay.get() == MainOverlay::History {
             self.close_history_panel();
         } else {
             self.open_history_panel();
@@ -3894,6 +4008,504 @@ impl AppDelegate {
         *self.ivars().history_action_account_ids.borrow_mut() = action_account_ids;
     }
 
+    /// Fecha um painel de consulta (Histórico ou Catálogo) e volta ao jogo,
+    /// ou à nova aba quando não há sessão aberta.
+    fn leave_info_panel(&self) {
+        let has_selected = self.current_selected_account_id().is_some()
+            && !self.ivars().webviews.borrow().is_empty();
+        self.ivars().overlay.set(if has_selected {
+            MainOverlay::None
+        } else {
+            MainOverlay::NewTab
+        });
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        self.focus_active_surface();
+    }
+
+    /// Reconstrói o painel de consulta visível, se houver (sessões mudaram).
+    fn rebuild_info_panel(&self) {
+        match self.ivars().overlay.get() {
+            MainOverlay::History => self.rebuild_history_panel(),
+            MainOverlay::Catalog => self.rebuild_catalog_panel(),
+            MainOverlay::None | MainOverlay::NewTab => {}
+        }
+    }
+
+    fn build_catalog_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> CatalogControls {
+        let overlay = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        overlay.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        overlay.setWantsLayer(true);
+
+        let header_bar = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        let title_label = make_label(
+            mtm,
+            "Catálogo de jogos",
+            NSRect::new(NSPoint::new(22.0, 34.0), NSSize::new(320.0, 24.0)),
+            &NSFont::boldSystemFontOfSize(18.0),
+            &NSColor::labelColor(),
+        );
+        header_bar.addSubview(&title_label);
+
+        let summary_label = make_label(
+            mtm,
+            "",
+            NSRect::new(NSPoint::new(22.0, 12.0), NSSize::new(320.0, 18.0)),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::secondaryLabelColor(),
+        );
+        summary_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        header_bar.addSubview(&summary_label);
+
+        let refresh_button = self.make_button(
+            mtm,
+            "Atualizar",
+            NSRect::new(NSPoint::new(0.0, 20.0), NSSize::new(96.0, 28.0)),
+            sel!(refreshCatalog:),
+            -1,
+        );
+        refresh_button.setToolTip(Some(ns_string!(
+            "Consultar o serviço do Idle Hub por uma versão mais nova do catálogo"
+        )));
+        header_bar.addSubview(&refresh_button);
+
+        let close_button = self.make_button(
+            mtm,
+            "Voltar ao jogo",
+            NSRect::new(NSPoint::new(0.0, 20.0), NSSize::new(106.0, 28.0)),
+            sel!(closeCatalogPanel:),
+            -1,
+        );
+        close_button.setKeyEquivalent(ns_string!("\u{1b}"));
+        header_bar.addSubview(&close_button);
+
+        let sep = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(bounds.size.width, 1.0)),
+        );
+        sep.setBoxType(NSBoxType::Separator);
+        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header_bar.addSubview(&sep);
+        overlay.addSubview(&header_bar);
+
+        let scroll_view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), bounds);
+        scroll_view.setBorderType(NSBorderType::NoBorder);
+        scroll_view.setHasVerticalScroller(true);
+        scroll_view.setDrawsBackground(false);
+        overlay.addSubview(&scroll_view);
+
+        unsafe {
+            refresh_button.setNextKeyView(Some(&close_button));
+            close_button.setNextKeyView(Some(&refresh_button));
+        }
+
+        let controls = CatalogControls {
+            overlay,
+            header_bar,
+            summary_label,
+            refresh_button,
+            close_button,
+            scroll_view,
+        };
+        layout_catalog_panel(&controls, bounds);
+        controls
+    }
+
+    fn open_catalog_panel(&self) {
+        if !self.activation_allows_games() {
+            self.relayout_views();
+            self.focus_active_surface();
+            return;
+        }
+        self.ivars().overlay.set(MainOverlay::Catalog);
+        self.set_new_tab_error(None);
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.rebuild_catalog_panel();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        self.focus_active_surface();
+        self.spawn_catalog_refresh();
+    }
+
+    fn close_catalog_panel(&self) {
+        if self.ivars().overlay.get() != MainOverlay::Catalog {
+            return;
+        }
+        self.leave_info_panel();
+    }
+
+    /// Consulta o serviço em segundo plano com o `ETag` da cópia local; o
+    /// resultado volta ao thread principal por [`LinkUiEvent::CatalogFetched`].
+    fn spawn_catalog_refresh(&self) {
+        if self.ivars().catalog_state.borrow().refreshing {
+            return;
+        }
+        let (link_event_tx, etag) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            // Cópia local ilegível: pede o catálogo completo para substituí-la.
+            let etag = ctx.hub.catalog_if_none_match().ok().flatten();
+            (ctx.link_event_tx.clone(), etag)
+        };
+        let (hub_client, hub_url) = {
+            let act = self.ivars().activation.borrow();
+            (act.hub_client(), act.service_hub_url().to_string())
+        };
+
+        let spawned = thread::Builder::new()
+            .name("idle-hub-catalog".into())
+            .spawn(move || {
+                let result = hub_client.fetch_catalog(&hub_url, etag.as_deref());
+                let _ = link_event_tx.send(LinkUiEvent::CatalogFetched { result });
+                wake_main_thread();
+            });
+        if spawned.is_ok() {
+            self.ivars().catalog_state.borrow_mut().refreshing = true;
+            if self.ivars().overlay.get() == MainOverlay::Catalog {
+                self.rebuild_catalog_panel();
+            }
+        }
+    }
+
+    fn apply_catalog_fetch(&self, result: Result<CatalogFetch, HubApiError>) {
+        let refresh = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let Some(ctx) = guard.as_mut() else {
+                return;
+            };
+            ctx.hub.apply_catalog_fetch(result, unix_now())
+        };
+        let freshness = match refresh {
+            Ok(refresh) => refresh.freshness,
+            Err(err) => CatalogFreshness::Unavailable {
+                reason: err.to_string(),
+            },
+        };
+        if let CatalogFreshness::Unavailable { reason } = &freshness {
+            eprintln!("[idle-hub] catálogo: usando a cópia local ({reason})");
+        }
+        {
+            let mut state = self.ivars().catalog_state.borrow_mut();
+            state.refreshing = false;
+            state.freshness = Some(freshness);
+        }
+        if self.ivars().overlay.get() == MainOverlay::Catalog {
+            self.rebuild_catalog_panel();
+        }
+    }
+
+    /// **Adicionar conta**: abre o formulário normal de nova aba com a URL
+    /// oficial e o nome do jogo. O envio passa por `HubManager::open_new_tab`,
+    /// que aplica o limite de sessões simultâneas por jogo.
+    fn add_account_from_catalog(&self, index: usize) -> Option<NewTabPrefill> {
+        let prefill = self.ivars().catalog_prefills.borrow().get(index).cloned()?;
+        self.open_new_tab_panel_with(Some(prefill.clone()));
+        Some(prefill)
+    }
+
+    fn rebuild_catalog_panel(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let Some(controls) = self.ivars().catalog_controls.get() else {
+            return;
+        };
+
+        let (snapshot, active_counts) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let snapshot = ctx.hub.catalog_snapshot();
+            let active_counts: Vec<usize> = match &snapshot {
+                Ok(Some(snap)) => snap
+                    .catalog
+                    .games
+                    .iter()
+                    .map(|game| ctx.hub.active_sessions_for_url(&game.url).unwrap_or(0))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            (snapshot, active_counts)
+        };
+        let (refreshing, freshness) = {
+            let state = self.ivars().catalog_state.borrow();
+            (state.refreshing, state.freshness.clone())
+        };
+        let now = unix_now();
+
+        let (snapshot, read_error) = match snapshot {
+            Ok(snapshot) => (snapshot, None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+
+        let summary = match &snapshot {
+            Some(snap) => format!(
+                "Versão {} · {} jogo(s) · recebida {}",
+                snap.catalog.version,
+                snap.catalog.games.len(),
+                format_elapsed_since(snap.fetched_at, now)
+            ),
+            None if refreshing => "Consultando o serviço do Idle Hub…".to_string(),
+            None => "Nenhuma versão do catálogo salva neste Mac".to_string(),
+        };
+        controls
+            .summary_label
+            .setStringValue(&NSString::from_str(&summary));
+        controls.refresh_button.setEnabled(!refreshing);
+        controls
+            .refresh_button
+            .setTitle(&NSString::from_str(if refreshing {
+                "Atualizando…"
+            } else {
+                "Atualizar"
+            }));
+
+        // Indicação discreta: só aparece quando a lista pode estar desatualizada.
+        let notice = match (&read_error, &freshness, &snapshot) {
+            (Some(err), _, _) => Some(format!(
+                "Não foi possível ler a cópia local do catálogo ({err}). Use Atualizar para obtê-lo de novo."
+            )),
+            (None, Some(CatalogFreshness::Unavailable { .. }), Some(snap)) => Some(format!(
+                "Serviço do Idle Hub indisponível. Exibindo a última lista salva neste Mac (confirmada {}); ela pode estar desatualizada.",
+                format_elapsed_since(snap.checked_at, now)
+            )),
+            (None, Some(CatalogFreshness::Unavailable { reason }), None) => Some(format!(
+                "O catálogo ainda não foi obtido e o serviço do Idle Hub está indisponível ({reason}). Tente Atualizar quando a conexão voltar."
+            )),
+            _ => None,
+        };
+
+        let scroll_bounds = controls.scroll_view.bounds();
+        let doc_w = scroll_bounds.size.width.max(520.0);
+        let doc_view = FlippedView::new_with_frame(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, 200.0)),
+        );
+        let pad_x = 18.0;
+        let inner_w = (doc_w - pad_x * 2.0).max(360.0);
+        let mut y = 14.0;
+
+        if let Some(text) = &notice {
+            let notice_label = make_wrapping_label(
+                mtm,
+                &format!("⚠︎ {text}"),
+                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 32.0)),
+                &NSFont::systemFontOfSize(11.5),
+                &NSColor::secondaryLabelColor(),
+            );
+            doc_view.addSubview(&notice_label);
+            y += 42.0;
+        }
+
+        let mut prefills = Vec::new();
+        if let Some(snap) = &snapshot {
+            let name_font = unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightSemibold) };
+            let status_font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
+            let text_w = (inner_w - 190.0).max(220.0);
+            for (index, game) in snap.catalog.games.iter().enumerate() {
+                let notes_lines = estimate_wrapped_lines(&game.compatibility.notes, text_w, 4);
+                let card_h = 100.0 + notes_lines as f64 * 14.0;
+                let card = make_custom_box(
+                    mtm,
+                    NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, card_h)),
+                    &NSColor::controlBackgroundColor(),
+                    8.0,
+                );
+                card.setBorderWidth(1.0);
+                card.setBorderColor(&NSColor::separatorColor());
+                doc_view.addSubview(&card);
+
+                // Conteúdo posicionado na doc view invertida (de cima para baixo).
+                let left = pad_x + 14.0;
+                let mut line_y = y + 10.0;
+                let name_label = make_label(
+                    mtm,
+                    &game.name,
+                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 20.0)),
+                    &name_font,
+                    &NSColor::labelColor(),
+                );
+                name_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                doc_view.addSubview(&name_label);
+                line_y += 22.0;
+
+                let category_label = make_label(
+                    mtm,
+                    &game.category,
+                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 16.0)),
+                    &NSFont::systemFontOfSize(11.5),
+                    &NSColor::secondaryLabelColor(),
+                );
+                doc_view.addSubview(&category_label);
+                line_y += 18.0;
+
+                let url_label = make_label(
+                    mtm,
+                    &game.url,
+                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 16.0)),
+                    &NSFont::systemFontOfSize(11.5),
+                    &NSColor::linkColor(),
+                );
+                url_label.setSelectable(true);
+                url_label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                url_label.setToolTip(Some(ns_string!("URL oficial do jogo")));
+                doc_view.addSubview(&url_label);
+                line_y += 20.0;
+
+                let status_color = match game.compatibility.status {
+                    CompatibilityStatus::Compativel => NSColor::systemGreenColor(),
+                    CompatibilityStatus::ComRestricoes => NSColor::systemOrangeColor(),
+                    CompatibilityStatus::Incompativel => NSColor::systemRedColor(),
+                    CompatibilityStatus::NaoTestado | CompatibilityStatus::Unknown => {
+                        NSColor::secondaryLabelColor()
+                    }
+                };
+                let status_label = make_label(
+                    mtm,
+                    &format!("● {}", game.compatibility.summary()),
+                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 16.0)),
+                    &status_font,
+                    &status_color,
+                );
+                doc_view.addSubview(&status_label);
+                line_y += 18.0;
+
+                if notes_lines > 0 {
+                    let notes_label = make_wrapping_label(
+                        mtm,
+                        &game.compatibility.notes,
+                        NSRect::new(
+                            NSPoint::new(left, line_y),
+                            NSSize::new(text_w, notes_lines as f64 * 14.0 + 2.0),
+                        ),
+                        &NSFont::systemFontOfSize(11.0),
+                        &NSColor::secondaryLabelColor(),
+                    );
+                    notes_label.setToolTip(Some(&NSString::from_str(&game.compatibility.notes)));
+                    doc_view.addSubview(&notes_label);
+                }
+
+                let right = pad_x + inner_w - 156.0;
+                let add_button = self.make_button(
+                    mtm,
+                    "Adicionar conta",
+                    NSRect::new(NSPoint::new(right, y + 12.0), NSSize::new(142.0, 28.0)),
+                    sel!(addAccountFromCatalog:),
+                    index as isize,
+                );
+                add_button.setToolTip(Some(&NSString::from_str(&format!(
+                    "Abrir uma nova aba de {} com a URL oficial",
+                    game.name
+                ))));
+                doc_view.addSubview(&add_button);
+
+                let active = active_counts.get(index).copied().unwrap_or(0);
+                let at_limit = active >= MAX_CONCURRENT_SESSIONS_PER_GAME;
+                let usage_text = if at_limit {
+                    format!("{active}/{MAX_CONCURRENT_SESSIONS_PER_GAME} ativas · limite atingido")
+                } else {
+                    format!("{active}/{MAX_CONCURRENT_SESSIONS_PER_GAME} sessões ativas")
+                };
+                let usage_color = if at_limit {
+                    NSColor::systemOrangeColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                };
+                let usage_label = make_label(
+                    mtm,
+                    &usage_text,
+                    NSRect::new(
+                        NSPoint::new(right - 30.0, y + 46.0),
+                        NSSize::new(172.0, 16.0),
+                    ),
+                    &NSFont::systemFontOfSize(11.0),
+                    &usage_color,
+                );
+                usage_label.setAlignment(NSTextAlignment::Right);
+                doc_view.addSubview(&usage_label);
+
+                prefills.push(game.new_tab_prefill());
+                y += card_h + 10.0;
+            }
+        } else if read_error.is_none() && notice.is_none() {
+            let empty_label = make_label(
+                mtm,
+                if refreshing {
+                    "Buscando o catálogo no serviço do Idle Hub…"
+                } else {
+                    "Nenhum catálogo disponível ainda. Use Atualizar."
+                },
+                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
+                &NSFont::systemFontOfSize(12.0),
+                &NSColor::secondaryLabelColor(),
+            );
+            doc_view.addSubview(&empty_label);
+            y += 30.0;
+        }
+
+        let final_h = (y + 12.0).max(scroll_bounds.size.height);
+        doc_view.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(doc_w, final_h),
+        ));
+        controls.scroll_view.setDocumentView(Some(&doc_view));
+        *self.ivars().catalog_prefills.borrow_mut() = prefills;
+    }
+
+    fn catalog_status_json(&self) -> Value {
+        let snapshot = {
+            let guard = self.ivars().context.borrow();
+            guard.as_ref().map(|ctx| ctx.hub.catalog_snapshot())
+        };
+        let state = self.ivars().catalog_state.borrow();
+        let freshness = match &state.freshness {
+            None => json!(null),
+            Some(CatalogFreshness::Current) => json!("current"),
+            Some(CatalogFreshness::Unavailable { .. }) => json!("unavailable"),
+        };
+        let unavailable_reason = match &state.freshness {
+            Some(CatalogFreshness::Unavailable { reason }) => Some(reason.clone()),
+            _ => None,
+        };
+        let (snapshot_json, read_error) = match snapshot {
+            Some(Ok(Some(snap))) => (
+                json!({
+                    "version": snap.catalog.version,
+                    "etag": snap.etag,
+                    "fetched_at": snap.fetched_at,
+                    "checked_at": snap.checked_at,
+                    "games": snap.catalog.games.iter().map(|g| json!({
+                        "id": g.id,
+                        "name": g.name,
+                        "category": g.category,
+                        "url": g.url,
+                        "compatibility": g.compatibility.status,
+                    })).collect::<Vec<_>>(),
+                }),
+                None,
+            ),
+            Some(Ok(None)) | None => (json!(null), None),
+            Some(Err(err)) => (json!(null), Some(err.to_string())),
+        };
+        json!({
+            "refreshing": state.refreshing,
+            "freshness": freshness,
+            "unavailable_reason": unavailable_reason,
+            "snapshot": snapshot_json,
+            "read_error": read_error,
+            "service_hub_url": self.ivars().activation.borrow().service_hub_url(),
+        })
+    }
+
     fn quit_app_cleanly(&self, defer_terminate: bool) -> usize {
         let closed_count = self.teardown_all_sessions();
         if defer_terminate {
@@ -3931,8 +4543,7 @@ impl AppDelegate {
         self.ivars().view_mode.set(updated);
         if leave_new_tab_if_sessions_exist && !self.ivars().webviews.borrow().is_empty() {
             self.set_new_tab_error(None);
-            self.ivars().showing_new_tab.set(false);
-            self.ivars().showing_history.set(false);
+            self.ivars().overlay.set(MainOverlay::None);
         }
 
         self.sync_view_mode_controls();
@@ -3989,8 +4600,7 @@ impl AppDelegate {
             *self.ivars().sidebar_notice.borrow_mut() = None;
             self.set_new_tab_error(None);
             self.create_webview_for_account(mtm, &account, &game_name, policy);
-            self.ivars().showing_new_tab.set(false);
-            self.ivars().showing_history.set(false);
+            self.ivars().overlay.set(MainOverlay::None);
             self.sync_activity_assertion();
             self.sync_view_mode_controls();
             self.rebuild_sidebar();
@@ -4029,8 +4639,7 @@ impl AppDelegate {
             *self.ivars().sidebar_notice.borrow_mut() = None;
             self.set_new_tab_error(None);
             self.create_webview_for_account(mtm, &account, &game_name, policy);
-            self.ivars().showing_new_tab.set(false);
-            self.ivars().showing_history.set(false);
+            self.ivars().overlay.set(MainOverlay::None);
             self.sync_activity_assertion();
             self.sync_view_mode_controls();
             self.rebuild_sidebar();
@@ -4045,24 +4654,32 @@ impl AppDelegate {
     }
 
     fn open_new_tab_panel(&self, prefill_group_id: Option<Uuid>) {
-        if !self.activation_allows_games() {
-            self.relayout_views();
-            self.focus_active_surface();
-            return;
-        }
         let prefill = prefill_group_id.and_then(|gid| {
             let guard = self.ivars().context.borrow();
             guard
                 .as_ref()
                 .and_then(|ctx| ctx.hub.group_prefill(gid).ok().flatten())
         });
+        self.open_new_tab_panel_with(prefill);
+    }
+
+    /// Fluxo normal de nova aba, opcionalmente com URL e jogo já preenchidos
+    /// (conta extra de um grupo ou **Adicionar conta** no catálogo).
+    fn open_new_tab_panel_with(&self, prefill: Option<NewTabPrefill>) {
+        if !self.activation_allows_games() {
+            self.relayout_views();
+            self.focus_active_surface();
+            return;
+        }
 
         if let Some(controls) = self.ivars().new_tab_controls.get() {
-            if let Some((group, url)) = prefill {
-                controls.url_field.setStringValue(&NSString::from_str(&url));
+            if let Some(prefill) = prefill {
+                controls
+                    .url_field
+                    .setStringValue(&NSString::from_str(&prefill.url));
                 controls
                     .game_name_field
-                    .setStringValue(&NSString::from_str(&group.name));
+                    .setStringValue(&NSString::from_str(&prefill.game_name));
                 controls.account_name_field.setStringValue(ns_string!(""));
             } else {
                 controls.url_field.setStringValue(ns_string!(""));
@@ -4075,8 +4692,7 @@ impl AppDelegate {
 
         self.set_new_tab_error(None);
         *self.ivars().sidebar_notice.borrow_mut() = None;
-        self.ivars().showing_history.set(false);
-        self.ivars().showing_new_tab.set(true);
+        self.ivars().overlay.set(MainOverlay::NewTab);
         self.sync_view_mode_controls();
         self.relayout_views();
         self.rebuild_sidebar();
@@ -4089,7 +4705,7 @@ impl AppDelegate {
         if let Some(selected_id) = self.current_selected_account_id() {
             if self.ivars().webviews.borrow().contains_key(&selected_id) {
                 self.set_new_tab_error(None);
-                self.ivars().showing_new_tab.set(false);
+                self.ivars().overlay.set(MainOverlay::None);
                 self.relayout_views();
                 self.rebuild_sidebar();
                 self.rebuild_status_menu();
@@ -4145,8 +4761,7 @@ impl AppDelegate {
                 self.set_new_tab_error(None);
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 self.create_webview_for_account(mtm, &account, &group.name, policy);
-                self.ivars().showing_new_tab.set(false);
-                self.ivars().showing_history.set(false);
+                self.ivars().overlay.set(MainOverlay::None);
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
@@ -4188,8 +4803,7 @@ impl AppDelegate {
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 self.set_new_tab_error(None);
                 self.create_webview_for_account(mtm, &account, &game_name, policy);
-                self.ivars().showing_new_tab.set(false);
-                self.ivars().showing_history.set(false);
+                self.ivars().overlay.set(MainOverlay::None);
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
@@ -4228,10 +4842,12 @@ impl AppDelegate {
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 match closed.next_selected {
                     Some(_) => {
-                        self.ivars().showing_new_tab.set(false);
+                        if self.ivars().overlay.get() == MainOverlay::NewTab {
+                            self.ivars().overlay.set(MainOverlay::None);
+                        }
                     }
                     None => {
-                        if !self.ivars().showing_history.get() {
+                        if !self.ivars().overlay.get().is_info_panel() {
                             self.open_new_tab_panel(None);
                         }
                     }
@@ -4239,9 +4855,7 @@ impl AppDelegate {
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
-                if self.ivars().showing_history.get() {
-                    self.rebuild_history_panel();
-                }
+                self.rebuild_info_panel();
                 self.relayout_views();
                 self.rebuild_status_menu();
                 self.update_window_title();
@@ -4284,10 +4898,12 @@ impl AppDelegate {
                 *self.ivars().sidebar_notice.borrow_mut() = None;
                 match deleted.next_selected {
                     Some(_) => {
-                        self.ivars().showing_new_tab.set(false);
+                        if self.ivars().overlay.get() == MainOverlay::NewTab {
+                            self.ivars().overlay.set(MainOverlay::None);
+                        }
                     }
                     None => {
-                        if !self.ivars().showing_history.get() {
+                        if !self.ivars().overlay.get().is_info_panel() {
                             self.open_new_tab_panel(None);
                         }
                     }
@@ -4295,9 +4911,7 @@ impl AppDelegate {
                 self.sync_activity_assertion();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
-                if self.ivars().showing_history.get() {
-                    self.rebuild_history_panel();
-                }
+                self.rebuild_info_panel();
                 self.relayout_views();
                 self.rebuild_status_menu();
                 self.update_window_title();
@@ -4338,12 +4952,22 @@ impl AppDelegate {
             if let Some(controls) = self.ivars().activation_controls.get() {
                 let _ = window.makeFirstResponder(Some(&controls.hub_url_field));
             }
-        } else if self.ivars().showing_new_tab.get() {
+        } else if self.ivars().overlay.get() == MainOverlay::NewTab {
             if let Some(controls) = self.ivars().new_tab_controls.get() {
-                let _ = window.makeFirstResponder(Some(&controls.url_field));
+                // Vindo do catálogo, URL e jogo já estão preenchidos: foco no nome da conta.
+                let field = if controls.url_field.stringValue().length() > 0 {
+                    &controls.account_name_field
+                } else {
+                    &controls.url_field
+                };
+                let _ = window.makeFirstResponder(Some(field));
             }
-        } else if self.ivars().showing_history.get() {
+        } else if self.ivars().overlay.get() == MainOverlay::History {
             if let Some(controls) = self.ivars().history_controls.get() {
+                let _ = window.makeFirstResponder(Some(&controls.close_button));
+            }
+        } else if self.ivars().overlay.get() == MainOverlay::Catalog {
+            if let Some(controls) = self.ivars().catalog_controls.get() {
                 let _ = window.makeFirstResponder(Some(&controls.close_button));
             }
         } else if let Some(selected_id) = self.current_selected_account_id() {
@@ -4357,7 +4981,8 @@ impl AppDelegate {
 
     fn sync_view_mode_controls(&self) {
         let mode = self.ivars().view_mode.get();
-        let showing_history = self.ivars().showing_history.get();
+        let showing_history = self.ivars().overlay.get() == MainOverlay::History;
+        let showing_catalog = self.ivars().overlay.get() == MainOverlay::Catalog;
         let (attention_count, reconnecting_count) = {
             let rec = self.ivars().recovery.borrow();
             (rec.attention_count(), rec.reconnecting_count())
@@ -4418,6 +5043,17 @@ impl AppDelegate {
                     .history_button
                     .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
             }
+            if showing_catalog {
+                sidebar.catalog_button.setFont(Some(&active_font));
+                sidebar
+                    .catalog_button
+                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
+            } else {
+                sidebar.catalog_button.setFont(Some(&inactive_font));
+                sidebar
+                    .catalog_button
+                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
         }
 
         if let Some(menus) = self.ivars().menu_controls.get() {
@@ -4432,6 +5068,11 @@ impl AppDelegate {
                 NSControlStateValueOff
             });
             menus.history_item.setState(if showing_history {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            menus.catalog_item.setState(if showing_catalog {
                 NSControlStateValueOn
             } else {
                 NSControlStateValueOff
@@ -4476,14 +5117,13 @@ impl AppDelegate {
     fn current_main_view_mode_str(&self) -> &'static str {
         if !self.activation_allows_games() {
             "activation"
-        } else if self.ivars().showing_new_tab.get() {
-            "new_tab"
-        } else if self.ivars().showing_history.get() {
-            "history"
         } else {
-            match self.ivars().view_mode.get() {
-                ViewMode::Focus => "game",
-                ViewMode::Grid => "grid",
+            match (self.ivars().overlay.get(), self.ivars().view_mode.get()) {
+                (MainOverlay::NewTab, _) => "new_tab",
+                (MainOverlay::History, _) => "history",
+                (MainOverlay::Catalog, _) => "catalog",
+                (MainOverlay::None, ViewMode::Focus) => "game",
+                (MainOverlay::None, ViewMode::Grid) => "grid",
             }
         }
     }
@@ -4528,8 +5168,7 @@ impl AppDelegate {
         let mut sidebar_focus_buttons: Vec<Retained<NSButton>> = Vec::new();
 
         let grid_slots = select_grid_account_ids(&active_accounts, selected_id);
-        let is_grid = !self.ivars().showing_new_tab.get()
-            && !self.ivars().showing_history.get()
+        let is_grid = self.ivars().overlay.get() == MainOverlay::None
             && self.ivars().view_mode.get() == ViewMode::Grid;
 
         let scroll_bounds = sidebar.scroll_view.bounds();
@@ -4593,12 +5232,11 @@ impl AppDelegate {
             doc_view.addSubview(&empty_label);
             y += 124.0;
         } else {
-            let active_view_account =
-                if self.ivars().showing_new_tab.get() || self.ivars().showing_history.get() {
-                    None
-                } else {
-                    selected_id
-                };
+            let active_view_account = if self.ivars().overlay.get() == MainOverlay::None {
+                selected_id
+            } else {
+                None
+            };
 
             let group_font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightSemibold) };
             let badge_font =
@@ -4874,8 +5512,11 @@ impl AppDelegate {
             sidebar
                 .grid_mode_button
                 .setNextKeyView(Some(&sidebar.history_button));
+            sidebar
+                .history_button
+                .setNextKeyView(Some(&sidebar.catalog_button));
             if let Some(first_btn) = sidebar_focus_buttons.first() {
-                sidebar.history_button.setNextKeyView(Some(first_btn));
+                sidebar.catalog_button.setNextKeyView(Some(first_btn));
                 for pair in sidebar_focus_buttons.windows(2) {
                     pair[0].setNextKeyView(Some(&pair[1]));
                 }
@@ -4884,7 +5525,7 @@ impl AppDelegate {
                 }
             } else {
                 sidebar
-                    .history_button
+                    .catalog_button
                     .setNextKeyView(Some(&sidebar.add_button));
             }
         }
@@ -4910,6 +5551,7 @@ impl AppDelegate {
             return;
         };
         let history = self.ivars().history_controls.get();
+        let catalog = self.ivars().catalog_controls.get();
         let activation_controls = self.ivars().activation_controls.get();
 
         let bounds = main_area.bounds();
@@ -4957,6 +5599,10 @@ impl AppDelegate {
             ));
         }
 
+        if let Some(cat) = catalog {
+            layout_catalog_panel(cat, bounds);
+        }
+
         let card_x = ((bounds.size.width - NEW_TAB_CARD_WIDTH) * 0.5).max(20.0);
         let card_y = ((bounds.size.height - NEW_TAB_CARD_HEIGHT) * 0.5).max(20.0);
         new_tab.card.setFrame(NSRect::new(
@@ -4978,13 +5624,12 @@ impl AppDelegate {
 
         let window_state = self.ivars().window_state.get();
         let activation_blocking = !self.activation_allows_games();
-        let showing_new_tab = self.ivars().showing_new_tab.get();
-        let showing_history = self.ivars().showing_history.get();
+        let overlay = self.ivars().overlay.get();
         let view_mode = self.ivars().view_mode.get();
 
         let visibility_plan = compute_webview_visibility(
             window_state,
-            activation_blocking || showing_new_tab || showing_history,
+            activation_blocking || overlay != MainOverlay::None,
             view_mode,
             &active_accounts,
             selected_id,
@@ -4997,71 +5642,44 @@ impl AppDelegate {
         let has_active_game = !webviews.is_empty();
         new_tab.cancel_button.setHidden(!has_active_game);
 
-        if activation_blocking {
-            if let Some(act) = activation_controls {
-                act.overlay.setHidden(false);
-            }
-            new_tab.overlay.setHidden(true);
-            if let Some(hist) = history {
-                hist.overlay.setHidden(true);
-            }
-            game_container.setHidden(true);
-            grid_backdrop.setHidden(true);
-            for tile in grid_tiles {
-                tile.container.setHidden(true);
-            }
-            for entry in webviews.values() {
-                entry.webview.setHidden(true);
-            }
-            return;
-        }
-
+        // Ativação pendente cobre tudo; senão, no máximo um painel cobre o jogo.
+        let shown = if activation_blocking {
+            None
+        } else {
+            Some(overlay)
+        };
         if let Some(act) = activation_controls {
-            act.overlay.setHidden(true);
+            act.overlay.setHidden(!activation_blocking);
         }
-
-        if showing_new_tab {
-            new_tab.overlay.setHidden(false);
-            if let Some(hist) = history {
-                hist.overlay.setHidden(true);
-            }
-            game_container.setHidden(true);
-            grid_backdrop.setHidden(true);
-            for tile in grid_tiles {
-                tile.container.setHidden(true);
-            }
-            for entry in webviews.values() {
-                entry.webview.setHidden(true);
-            }
-            return;
-        }
-
-        if showing_history {
-            new_tab.overlay.setHidden(true);
-            if let Some(hist) = history {
-                hist.overlay.setHidden(false);
-                hist.close_button
-                    .setTitle(&NSString::from_str(if has_active_game {
-                        "Voltar ao jogo"
-                    } else {
-                        "Nova aba"
-                    }));
-            }
-            game_container.setHidden(true);
-            grid_backdrop.setHidden(true);
-            for tile in grid_tiles {
-                tile.container.setHidden(true);
-            }
-            for entry in webviews.values() {
-                entry.webview.setHidden(true);
-            }
-            return;
-        }
-
-        new_tab.overlay.setHidden(true);
+        let back_title = NSString::from_str(if has_active_game {
+            "Voltar ao jogo"
+        } else {
+            "Nova aba"
+        });
+        new_tab
+            .overlay
+            .setHidden(shown != Some(MainOverlay::NewTab));
         if let Some(hist) = history {
-            hist.overlay.setHidden(true);
+            hist.overlay.setHidden(shown != Some(MainOverlay::History));
+            hist.close_button.setTitle(&back_title);
         }
+        if let Some(cat) = catalog {
+            cat.overlay.setHidden(shown != Some(MainOverlay::Catalog));
+            cat.close_button.setTitle(&back_title);
+        }
+
+        if shown != Some(MainOverlay::None) {
+            game_container.setHidden(true);
+            grid_backdrop.setHidden(true);
+            for tile in grid_tiles {
+                tile.container.setHidden(true);
+            }
+            for entry in webviews.values() {
+                entry.webview.setHidden(true);
+            }
+            return;
+        }
+
         game_container.setHidden(false);
 
         match view_mode {
@@ -5209,10 +5827,12 @@ impl AppDelegate {
             } else {
                 "Idle Hub — Vincular Mac".to_string()
             }
-        } else if self.ivars().showing_new_tab.get() {
+        } else if self.ivars().overlay.get() == MainOverlay::NewTab {
             "Idle Hub — Nova aba".to_string()
-        } else if self.ivars().showing_history.get() {
+        } else if self.ivars().overlay.get() == MainOverlay::History {
             "Idle Hub — Histórico de sessões".to_string()
+        } else if self.ivars().overlay.get() == MainOverlay::Catalog {
+            "Idle Hub — Catálogo de jogos".to_string()
         } else {
             let guard = self.ivars().context.borrow();
             let view_mode = self.ivars().view_mode.get();
@@ -5523,6 +6143,18 @@ impl AppDelegate {
             if matches_view(&sb.history_button) {
                 return "sidebar_history_button".to_string();
             }
+            if matches_view(&sb.catalog_button) {
+                return "sidebar_catalog_button".to_string();
+            }
+        }
+
+        if let Some(cat) = self.ivars().catalog_controls.get() {
+            if matches_view(&cat.close_button) {
+                return "catalog_close_button".to_string();
+            }
+            if matches_view(&cat.refresh_button) {
+                return "catalog_refresh_button".to_string();
+            }
         }
 
         if let Some(hist) = self.ivars().history_controls.get() {
@@ -5716,6 +6348,70 @@ impl AppDelegate {
                     .reply_tx
                     .send(ControlResponse::ok(self.build_status_json()));
             }
+            ControlCommand::OpenCatalogPanel => {
+                self.open_catalog_panel();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::CloseCatalogPanel => {
+                self.close_catalog_panel();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::RefreshCatalog => {
+                self.spawn_catalog_refresh();
+                let _ = envelope
+                    .reply_tx
+                    .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::AddAccountFromCatalog {
+                game_id,
+                account_name,
+                submit,
+            } => {
+                if self.ivars().overlay.get() != MainOverlay::Catalog {
+                    self.open_catalog_panel();
+                }
+                let index = {
+                    let guard = self.ivars().context.borrow();
+                    guard
+                        .as_ref()
+                        .and_then(|ctx| ctx.hub.catalog_snapshot().ok().flatten())
+                        .and_then(|snap| snap.catalog.games.iter().position(|g| g.id == game_id))
+                };
+                let Some(prefill) = index.and_then(|idx| self.add_account_from_catalog(idx)) else {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(format!(
+                        "jogo '{game_id}' não está no catálogo exibido"
+                    )));
+                    return;
+                };
+                if !submit {
+                    let _ = envelope
+                        .reply_tx
+                        .send(ControlResponse::ok(self.build_status_json()));
+                    return;
+                }
+                if let Some(controls) = self.ivars().new_tab_controls.get() {
+                    controls
+                        .account_name_field
+                        .setStringValue(&NSString::from_str(account_name.as_deref().unwrap_or("")));
+                }
+                match self.submit_current_new_tab_form() {
+                    Ok((group, account)) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                            "prefill": { "url": prefill.url, "game_name": prefill.game_name },
+                            "group": group,
+                            "account": account,
+                            "status": self.build_status_json(),
+                        })));
+                    }
+                    Err(message) => {
+                        let _ = envelope.reply_tx.send(ControlResponse::err(message));
+                    }
+                }
+            }
             ControlCommand::RetrySession { account_id } => {
                 let Ok(uuid) = Uuid::parse_str(&account_id) else {
                     let _ = envelope
@@ -5820,7 +6516,7 @@ impl AppDelegate {
                 game_name,
                 account_name,
             } => {
-                if !self.ivars().showing_new_tab.get() {
+                if self.ivars().overlay.get() != MainOverlay::NewTab {
                     self.open_new_tab_panel(None);
                 }
                 if let Some(controls) = self.ivars().new_tab_controls.get() {
@@ -6192,7 +6888,9 @@ impl AppDelegate {
             "attention_count": recovery.attention_count(),
             "reconnecting_count": recovery.reconnecting_count(),
             "cancelled_retries_count": recovery.cancelled_retries_count(),
-            "showing_history": self.ivars().showing_history.get(),
+            "showing_history": self.ivars().overlay.get() == MainOverlay::History,
+            "showing_catalog": self.ivars().overlay.get() == MainOverlay::Catalog,
+            "catalog": self.catalog_status_json(),
             "window_state": self.ivars().window_state.get().as_str(),
             "window_visible": window_visible,
             "window_miniaturized": window_miniaturized,
@@ -6345,6 +7043,47 @@ fn macos_keycode_for_key(key: &str) -> u16 {
         "\t" => 48,
         _ => 0,
     }
+}
+
+/// Posiciona o painel do catálogo na área principal (criação e redimensionamento).
+fn layout_catalog_panel(controls: &CatalogControls, bounds: NSRect) {
+    let w = bounds.size.width.max(480.0);
+    let h = bounds.size.height.max(300.0);
+    let header_h = 68.0;
+    controls.overlay.setFrame(bounds);
+    controls.header_bar.setFrame(NSRect::new(
+        NSPoint::new(0.0, h - header_h),
+        NSSize::new(w, header_h),
+    ));
+    controls.summary_label.setFrame(NSRect::new(
+        NSPoint::new(22.0, 12.0),
+        NSSize::new((w - 290.0).max(200.0), 18.0),
+    ));
+    controls.refresh_button.setFrame(NSRect::new(
+        NSPoint::new(w - 254.0, 20.0),
+        NSSize::new(104.0, 28.0),
+    ));
+    controls.close_button.setFrame(NSRect::new(
+        NSPoint::new(w - 144.0, 20.0),
+        NSSize::new(126.0, 28.0),
+    ));
+    controls.scroll_view.setFrame(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(w, (h - header_h).max(120.0)),
+    ));
+}
+
+/// Estimativa de linhas de um texto com quebra automática (fonte de 11 pt),
+/// para reservar a altura da ficha antes de montar a lista.
+fn estimate_wrapped_lines(text: &str, width: f64, max_lines: usize) -> usize {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let chars_per_line = (width / 6.0).floor().max(20.0) as usize;
+    text.chars()
+        .count()
+        .div_ceil(chars_per_line)
+        .clamp(1, max_lines)
 }
 
 fn make_custom_box(

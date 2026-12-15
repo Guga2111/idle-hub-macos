@@ -23,6 +23,17 @@ pub enum ControlCommand {
     CancelNewTab,
     OpenHistoryPanel,
     CloseHistoryPanel,
+    OpenCatalogPanel,
+    CloseCatalogPanel,
+    RefreshCatalog,
+    /// Aciona **Adicionar conta** na ficha `game_id`; com `submit`, envia o
+    /// formulário de nova aba preenchido (opcionalmente com `account_name`).
+    AddAccountFromCatalog {
+        game_id: String,
+        account_name: Option<String>,
+        #[serde(default)]
+        submit: bool,
+    },
     RetrySession {
         account_id: String,
     },
@@ -333,6 +344,29 @@ mod tests {
         let close_hist: ControlCommand =
             serde_json::from_str(r#"{"cmd":"close_history_panel"}"#).unwrap();
         assert!(matches!(close_hist, ControlCommand::CloseHistoryPanel));
+
+        let open_catalog: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"open_catalog_panel"}"#).unwrap();
+        assert!(matches!(open_catalog, ControlCommand::OpenCatalogPanel));
+        let refresh_catalog: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"refresh_catalog"}"#).unwrap();
+        assert!(matches!(refresh_catalog, ControlCommand::RefreshCatalog));
+        let add_from_catalog: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"add_account_from_catalog","game_id":"trimps","account_name":"Farm"}"#,
+        )
+        .unwrap();
+        match add_from_catalog {
+            ControlCommand::AddAccountFromCatalog {
+                game_id,
+                account_name,
+                submit,
+            } => {
+                assert_eq!(game_id, "trimps");
+                assert_eq!(account_name.as_deref(), Some("Farm"));
+                assert!(!submit);
+            }
+            other => panic!("esperava AddAccountFromCatalog, obtido {other:?}"),
+        }
 
         let wake: ControlCommand = serde_json::from_str(r#"{"cmd":"trigger_wake"}"#).unwrap();
         assert!(matches!(wake, ControlCommand::TriggerWake));

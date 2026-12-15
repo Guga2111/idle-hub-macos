@@ -3,10 +3,12 @@ use std::path::Path;
 
 use uuid::Uuid;
 
+use crate::catalog::{CatalogFetch, CatalogFreshness, CatalogRefresh, CatalogSnapshot};
+use crate::hub_client::HubApiError;
 use crate::layout::select_grid_account_ids;
 use crate::model::{
-    AccountProfile, GameGroup, GameGroupView, HubError, NewSessionEvent, SessionEvent, ViewMode,
-    MAX_CONCURRENT_SESSIONS_PER_GAME,
+    AccountProfile, GameGroup, GameGroupView, HubError, NewSessionEvent, NewTabPrefill,
+    SessionEvent, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::storage::HubStorage;
 use crate::url_policy::validate_game_url;
@@ -199,7 +201,7 @@ impl HubManager {
         self.storage.list_session_events(account_id, limit)
     }
 
-    pub fn group_prefill(&self, group_id: Uuid) -> Result<Option<(GameGroup, String)>, HubError> {
+    pub fn group_prefill(&self, group_id: Uuid) -> Result<Option<NewTabPrefill>, HubError> {
         let Some(group) = self.storage.find_group(group_id)? else {
             return Ok(None);
         };
@@ -209,7 +211,61 @@ impl HubManager {
             .find(|acc| acc.group_id == group_id)
             .map(|acc| acc.url)
             .unwrap_or_else(|| format!("https://{}/", group.group_key));
-        Ok(Some((group, url)))
+        Ok(Some(NewTabPrefill {
+            url,
+            game_name: group.name,
+        }))
+    }
+
+    /// Última versão do catálogo guardada localmente (consultável sem o serviço).
+    pub fn catalog_snapshot(&self) -> Result<Option<CatalogSnapshot>, HubError> {
+        self.storage.load_catalog_snapshot()
+    }
+
+    /// `ETag` para revalidar a cópia local (`If-None-Match`), se houver cópia.
+    pub fn catalog_if_none_match(&self) -> Result<Option<String>, HubError> {
+        Ok(self.catalog_snapshot()?.and_then(|snapshot| snapshot.etag))
+    }
+
+    /// Aplica o resultado de uma consulta ao serviço: guarda a versão nova,
+    /// registra a revalidação (`304`) ou, se o serviço falhou, mantém a última
+    /// lista armazenada e informa que ela pode estar desatualizada.
+    pub fn apply_catalog_fetch(
+        &mut self,
+        result: Result<CatalogFetch, HubApiError>,
+        now: i64,
+    ) -> Result<CatalogRefresh, HubError> {
+        let freshness = match result {
+            Ok(CatalogFetch::Updated { catalog, etag }) => {
+                self.storage
+                    .save_catalog_snapshot(&catalog, etag.as_deref(), now)?;
+                CatalogFreshness::Current
+            }
+            Ok(CatalogFetch::NotModified) if self.catalog_snapshot()?.is_some() => {
+                self.storage.touch_catalog_snapshot(now)?;
+                CatalogFreshness::Current
+            }
+            Ok(CatalogFetch::NotModified) => CatalogFreshness::Unavailable {
+                reason: "o serviço respondeu 304 sem cópia local do catálogo".to_string(),
+            },
+            Err(err) => CatalogFreshness::Unavailable {
+                reason: err.to_string(),
+            },
+        };
+        Ok(CatalogRefresh {
+            snapshot: self.catalog_snapshot()?,
+            freshness,
+        })
+    }
+
+    /// Sessões ativas do jogo (mesma origem) de uma URL, para a ficha do catálogo.
+    pub fn active_sessions_for_url(&self, raw_url: &str) -> Result<usize, HubError> {
+        let group_key = validate_game_url(raw_url)?.group_key;
+        Ok(self
+            .sidebar_groups()?
+            .into_iter()
+            .find(|view| view.group.group_key == group_key)
+            .map_or(0, |view| view.active_count))
     }
 
     pub fn selected_account_id(&self) -> Option<Uuid> {
@@ -575,9 +631,9 @@ mod tests {
         assert_eq!(a3.account_name, "Conta 3");
         assert_eq!(a4.account_name, "Conta 4");
 
-        let (prefill_group, prefill_url) = hub.group_prefill(group.id).unwrap().unwrap();
-        assert_eq!(prefill_group.id, group.id);
-        assert_eq!(prefill_url, "https://trimps.github.io/");
+        let prefill = hub.group_prefill(group.id).unwrap().unwrap();
+        assert_eq!(prefill.game_name, group.name);
+        assert_eq!(prefill.url, "https://trimps.github.io/");
 
         // Remover Conta 2 libera vaga e próximo nome padrão reutiliza "Conta 2" sem colisão.
         hub.delete_account(a2.id).unwrap();
@@ -762,5 +818,252 @@ mod tests {
         assert_eq!(hub.view_mode(), ViewMode::Grid);
         assert!(hub.select_adjacent_account(true).unwrap().is_none());
         assert!(hub.select_account_by_slot(0).unwrap().is_none());
+    }
+
+    mod catalog_flow {
+        use std::sync::Mutex;
+
+        use super::*;
+        use crate::catalog::tests::SERVER_CATALOG_JSON;
+        use crate::catalog::{Catalog, CatalogGame};
+        use crate::hub_client::{
+            DeviceStatusOutcome, ExchangeDeviceLinkRequest, ExchangeDeviceLinkResponse,
+            HubApiClient, StartDeviceLinkRequest, StartDeviceLinkResponse,
+        };
+
+        fn catalog_game(id: &str) -> CatalogGame {
+            Catalog::parse(SERVER_CATALOG_JSON)
+                .unwrap()
+                .games
+                .into_iter()
+                .find(|game| game.id == id)
+                .unwrap()
+        }
+
+        /// Caminho que o app percorre em **Adicionar conta**: formulário de nova
+        /// aba preenchido pela ficha e enviado sem alterações.
+        fn add_account_from_catalog(
+            hub: &mut HubManager,
+            game: &CatalogGame,
+            account_name: Option<&str>,
+        ) -> Result<(GameGroup, AccountProfile), HubError> {
+            let prefill = game.new_tab_prefill();
+            hub.open_new_tab(&prefill.url, Some(&prefill.game_name), account_name)
+        }
+
+        #[test]
+        fn adding_accounts_from_catalog_respects_the_per_game_limit() {
+            let mut hub = HubManager::open_in_memory().unwrap();
+            let evolve = catalog_game("evolve-idle");
+            let trimps = catalog_game("trimps");
+
+            // Uma conta aberta antes pela aba manual (outro caminho, mesma origem) conta no limite.
+            let (manual_group, _) = hub
+                .open_new_tab(
+                    "https://pmotschmann.github.io/Evolve/?save=2",
+                    Some("Evolve"),
+                    Some("Manual"),
+                )
+                .unwrap();
+
+            let mut from_catalog = Vec::new();
+            for _ in 0..3 {
+                let (group, account) = add_account_from_catalog(&mut hub, &evolve, None).unwrap();
+                assert_eq!(group.id, manual_group.id);
+                assert_eq!(account.url, "https://pmotschmann.github.io/Evolve/");
+                from_catalog.push(account);
+            }
+            assert_eq!(hub.active_sessions_for_url(&evolve.url).unwrap(), 4);
+            let names: Vec<&str> = from_catalog
+                .iter()
+                .map(|acc| acc.account_name.as_str())
+                .collect();
+            assert_eq!(names, ["Conta 1", "Conta 2", "Conta 3"]);
+
+            // 5ª sessão simultânea do mesmo jogo: mesma regra e mesma mensagem da aba manual.
+            let err = add_account_from_catalog(&mut hub, &evolve, Some("Extra")).unwrap_err();
+            let manual_err = hub
+                .open_new_tab("https://pmotschmann.github.io/Evolve/", None, Some("Extra"))
+                .unwrap_err();
+            assert_eq!(err, manual_err);
+            assert!(matches!(
+                err,
+                HubError::GameSessionLimitReached {
+                    active_count: 4,
+                    limit: MAX_CONCURRENT_SESSIONS_PER_GAME,
+                    ..
+                }
+            ));
+            assert_eq!(
+                err.to_string(),
+                "Limite de 4 sessões simultâneas atingido para \"Evolve\" (4/4 ativas). Encerre uma sessão deste jogo antes de abrir outra."
+            );
+            assert_eq!(hub.active_accounts().unwrap().len(), 4);
+
+            // O limite é por jogo: outro jogo do catálogo continua disponível.
+            let (trimps_group, _) = add_account_from_catalog(&mut hub, &trimps, None).unwrap();
+            assert_eq!(trimps_group.name, "Trimps");
+            assert_eq!(hub.active_sessions_for_url(&trimps.url).unwrap(), 1);
+
+            // Encerrar uma sessão libera a vaga para uma nova conta pelo catálogo.
+            hub.close_session(from_catalog[0].id).unwrap();
+            assert_eq!(hub.active_sessions_for_url(&evolve.url).unwrap(), 3);
+            let (_, extra) = add_account_from_catalog(&mut hub, &evolve, Some("Extra")).unwrap();
+            assert_eq!(extra.account_name, "Extra");
+            assert_eq!(hub.active_sessions_for_url(&evolve.url).unwrap(), 4);
+        }
+
+        /// Serviço do hub simulado: registra o `If-None-Match` e devolve respostas roteirizadas.
+        struct ScriptedCatalogService {
+            replies: Mutex<Vec<Result<CatalogFetch, HubApiError>>>,
+            seen_if_none_match: Mutex<Vec<Option<String>>>,
+        }
+
+        impl ScriptedCatalogService {
+            fn new(replies: Vec<Result<CatalogFetch, HubApiError>>) -> Self {
+                Self {
+                    replies: Mutex::new(replies.into_iter().rev().collect()),
+                    seen_if_none_match: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl HubApiClient for ScriptedCatalogService {
+            fn start_device_link(
+                &self,
+                _: &str,
+                _: &StartDeviceLinkRequest,
+            ) -> Result<StartDeviceLinkResponse, HubApiError> {
+                unreachable!()
+            }
+            fn exchange_device_link(
+                &self,
+                _: &str,
+                _: &ExchangeDeviceLinkRequest,
+            ) -> Result<ExchangeDeviceLinkResponse, HubApiError> {
+                unreachable!()
+            }
+            fn check_device_status(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<DeviceStatusOutcome, HubApiError> {
+                unreachable!()
+            }
+            fn revoke_self_device(&self, _: &str, _: &str) -> Result<(), HubApiError> {
+                unreachable!()
+            }
+            fn fetch_catalog(
+                &self,
+                _hub_url: &str,
+                if_none_match: Option<&str>,
+            ) -> Result<CatalogFetch, HubApiError> {
+                self.seen_if_none_match
+                    .lock()
+                    .unwrap()
+                    .push(if_none_match.map(str::to_string));
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .expect("resposta roteirizada")
+            }
+        }
+
+        /// Mesma sequência do app: lê o ETag local, consulta o serviço e aplica o resultado.
+        fn refresh(
+            hub: &mut HubManager,
+            service: &dyn HubApiClient,
+            now: i64,
+        ) -> crate::catalog::CatalogRefresh {
+            let etag = hub.catalog_if_none_match().unwrap();
+            let result = service.fetch_catalog("https://hub.example.com", etag.as_deref());
+            hub.apply_catalog_fetch(result, now).unwrap()
+        }
+
+        fn unavailable() -> Result<CatalogFetch, HubApiError> {
+            Err(HubApiError::Unavailable("connection refused".to_string()))
+        }
+
+        #[test]
+        fn keeps_last_catalog_available_while_the_service_is_down() {
+            let (dir, db) = temp_db_path("catalog");
+            let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
+
+            {
+                let mut hub = HubManager::open(&db).unwrap();
+                let service = ScriptedCatalogService::new(vec![
+                    unavailable(),
+                    Ok(CatalogFetch::Updated {
+                        catalog: catalog.clone(),
+                        etag: Some("\"v1\"".to_string()),
+                    }),
+                    Ok(CatalogFetch::NotModified),
+                ]);
+
+                // Primeiro uso sem serviço: nada para exibir, com o motivo.
+                let first = refresh(&mut hub, &service, 10);
+                assert_eq!(first.snapshot, None);
+                assert!(matches!(
+                    first.freshness,
+                    CatalogFreshness::Unavailable { ref reason } if reason.contains("connection refused")
+                ));
+
+                let updated = refresh(&mut hub, &service, 20);
+                assert_eq!(updated.freshness, CatalogFreshness::Current);
+                assert_eq!(updated.snapshot.as_ref().unwrap().catalog, catalog);
+
+                // Revalidação com o ETag guardado: 304 mantém a lista e marca a confirmação.
+                let revalidated = refresh(&mut hub, &service, 30);
+                assert_eq!(revalidated.freshness, CatalogFreshness::Current);
+                let snapshot = revalidated.snapshot.unwrap();
+                assert_eq!((snapshot.fetched_at, snapshot.checked_at), (20, 30));
+
+                assert_eq!(
+                    *service.seen_if_none_match.lock().unwrap(),
+                    vec![None, None, Some("\"v1\"".to_string())]
+                );
+            }
+
+            // App reaberto com o serviço fora do ar: a última lista continua consultável.
+            let mut hub = HubManager::open(&db).unwrap();
+            let service = ScriptedCatalogService::new(vec![
+                unavailable(),
+                Err(HubApiError::Unavailable(
+                    "catálogo JSON inválido: portal cativo".to_string(),
+                )),
+            ]);
+            for now in [40, 50] {
+                let offline = refresh(&mut hub, &service, now);
+                assert!(matches!(
+                    offline.freshness,
+                    CatalogFreshness::Unavailable { .. }
+                ));
+                let snapshot = offline.snapshot.expect("última lista armazenada");
+                assert_eq!(snapshot.catalog, catalog);
+                assert_eq!(snapshot.etag.as_deref(), Some("\"v1\""));
+                assert_eq!(snapshot.checked_at, 30);
+            }
+            assert_eq!(hub.catalog_snapshot().unwrap().unwrap().catalog, catalog);
+
+            // A ficha também abre conta com o serviço fora do ar (a criação é local).
+            let evolve = catalog_game("evolve-idle");
+            add_account_from_catalog(&mut hub, &evolve, None).unwrap();
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn not_modified_without_local_copy_is_reported_as_unavailable() {
+            let mut hub = HubManager::open_in_memory().unwrap();
+            let refresh = hub
+                .apply_catalog_fetch(Ok(CatalogFetch::NotModified), 1)
+                .unwrap();
+            assert_eq!(refresh.snapshot, None);
+            assert!(matches!(
+                refresh.freshness,
+                CatalogFreshness::Unavailable { .. }
+            ));
+        }
     }
 }

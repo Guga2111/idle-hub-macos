@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::catalog::CatalogFetch;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StartDeviceLinkRequest {
     pub code_challenge: String,
@@ -114,6 +116,14 @@ pub trait HubApiClient: Send + Sync {
     ) -> Result<DeviceStatusOutcome, HubApiError>;
 
     fn revoke_self_device(&self, hub_url: &str, device_token: &str) -> Result<(), HubApiError>;
+
+    /// Consulta pública (sem credencial) de `GET /api/v1/catalog`. Com
+    /// `if_none_match`, o serviço responde `304` se a cópia local ainda for a publicada.
+    fn fetch_catalog(
+        &self,
+        hub_url: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<CatalogFetch, HubApiError>;
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,16 +240,24 @@ mod macos_http {
     use objc2::{msg_send, ClassType};
     use objc2_foundation::{
         ns_string, NSData, NSError, NSHTTPURLResponse, NSInteger, NSMutableURLRequest, NSString,
-        NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURL,
+        NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
+        NSURLSessionConfiguration, NSURL,
     };
 
     use super::*;
+    use crate::catalog::classify_catalog_response;
 
     const REQUEST_TIMEOUT_SECS: f64 = 6.0;
     const RESOURCE_TIMEOUT_SECS: f64 = 10.0;
 
     #[derive(Debug, Default, Clone)]
     pub struct NsUrlSessionHubClient;
+
+    struct HttpReply {
+        status: u16,
+        body: String,
+        etag: Option<String>,
+    }
 
     impl NsUrlSessionHubClient {
         pub fn new() -> Self {
@@ -252,7 +270,8 @@ mod macos_http {
             url_str: &str,
             bearer_token: Option<&str>,
             json_body: Option<&[u8]>,
-        ) -> Result<(u16, String), HubApiError> {
+            if_none_match: Option<&str>,
+        ) -> Result<HttpReply, HubApiError> {
             let ns_url_str = NSString::from_str(url_str);
             let Some(ns_url) = NSURL::URLWithString(&ns_url_str) else {
                 return Err(HubApiError::Unavailable(format!(
@@ -277,6 +296,16 @@ mod macos_http {
                 req.setValue_forHTTPHeaderField(Some(&auth_val), ns_string!("Authorization"));
             }
 
+            if let Some(tag) = if_none_match {
+                // A revalidação é feita por nós com o ETag guardado no SQLite;
+                // o cache HTTP do sistema não deve responder no lugar do serviço.
+                req.setCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
+                req.setValue_forHTTPHeaderField(
+                    Some(&NSString::from_str(tag)),
+                    ns_string!("If-None-Match"),
+                );
+            }
+
             if let Some(body) = json_body {
                 req.setValue_forHTTPHeaderField(
                     Some(ns_string!("application/json; charset=utf-8")),
@@ -291,7 +320,7 @@ mod macos_http {
             session_cfg.setTimeoutIntervalForResource(RESOURCE_TIMEOUT_SECS);
             let session = NSURLSession::sessionWithConfiguration(&session_cfg);
 
-            let (tx, rx) = mpsc::channel::<Result<(u16, String), HubApiError>>();
+            let (tx, rx) = mpsc::channel::<Result<HttpReply, HubApiError>>();
             let handler = RcBlock::new(
                 move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
                     let result = if !error.is_null() {
@@ -315,6 +344,9 @@ mod macos_http {
                         } else {
                             let status_code: NSInteger = unsafe { msg_send![resp_ref, statusCode] };
                             let status_u16 = u16::try_from(status_code).unwrap_or(500);
+                            let etag: Option<Retained<NSString>> = unsafe {
+                                msg_send![resp_ref, valueForHTTPHeaderField: ns_string!("ETag")]
+                            };
                             let body_text = if data.is_null() {
                                 String::new()
                             } else {
@@ -322,7 +354,11 @@ mod macos_http {
                                 let bytes = data_ref.to_vec();
                                 String::from_utf8_lossy(&bytes).into_owned()
                             };
-                            Ok((status_u16, body_text))
+                            Ok(HttpReply {
+                                status: status_u16,
+                                body: body_text,
+                                etag: etag.map(|tag| tag.to_string()),
+                            })
                         }
                     };
                     let _ = tx.send(result);
@@ -355,7 +391,11 @@ mod macos_http {
             let body = serde_json::to_vec(req).map_err(|err| {
                 HubApiError::Unavailable(format!("falha ao serializar requisição: {err}"))
             })?;
-            let (status, resp_body) = self.send_request("POST", &endpoint, None, Some(&body))?;
+            let HttpReply {
+                status,
+                body: resp_body,
+                ..
+            } = self.send_request("POST", &endpoint, None, Some(&body), None)?;
             if status == 201 || status == 200 {
                 serde_json::from_str(&resp_body).map_err(|err| {
                     HubApiError::Unavailable(format!("resposta inválida ao iniciar vínculo: {err}"))
@@ -377,7 +417,11 @@ mod macos_http {
             let body = serde_json::to_vec(req).map_err(|err| {
                 HubApiError::Unavailable(format!("falha ao serializar troca de código: {err}"))
             })?;
-            let (status, resp_body) = self.send_request("POST", &endpoint, None, Some(&body))?;
+            let HttpReply {
+                status,
+                body: resp_body,
+                ..
+            } = self.send_request("POST", &endpoint, None, Some(&body), None)?;
             if status == 200 {
                 serde_json::from_str(&resp_body).map_err(|err| {
                     HubApiError::Unavailable(format!(
@@ -395,20 +439,36 @@ mod macos_http {
             device_token: &str,
         ) -> Result<DeviceStatusOutcome, HubApiError> {
             let endpoint = format!("{}/api/v1/devices/me", hub_url.trim_end_matches('/'));
-            let (status, resp_body) =
-                self.send_request("GET", &endpoint, Some(device_token), None)?;
+            let HttpReply {
+                status,
+                body: resp_body,
+                ..
+            } = self.send_request("GET", &endpoint, Some(device_token), None, None)?;
             classify_device_me_response(status, &resp_body)
         }
 
         fn revoke_self_device(&self, hub_url: &str, device_token: &str) -> Result<(), HubApiError> {
             let endpoint = format!("{}/api/v1/devices/me/revoke", hub_url.trim_end_matches('/'));
-            let (status, resp_body) =
-                self.send_request("POST", &endpoint, Some(device_token), None)?;
+            let HttpReply {
+                status,
+                body: resp_body,
+                ..
+            } = self.send_request("POST", &endpoint, Some(device_token), None, None)?;
             if status == 200 || status == 401 {
                 Ok(())
             } else {
                 Err(parse_api_rejection(status, &resp_body))
             }
+        }
+
+        fn fetch_catalog(
+            &self,
+            hub_url: &str,
+            if_none_match: Option<&str>,
+        ) -> Result<CatalogFetch, HubApiError> {
+            let endpoint = format!("{}/api/v1/catalog", hub_url.trim_end_matches('/'));
+            let reply = self.send_request("GET", &endpoint, None, None, if_none_match)?;
+            classify_catalog_response(reply.status, &reply.body, reply.etag.as_deref())
         }
     }
 }
