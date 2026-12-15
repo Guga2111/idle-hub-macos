@@ -18,6 +18,7 @@ use cookie::{Cookie, SameSite};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::catalog::PublishedCatalog;
 use crate::crypto::{constant_time_eq, generate_opaque_token};
 use crate::service::AuthService;
 
@@ -35,6 +36,7 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub expected_origin: Option<Arc<str>>,
+    pub catalog: Arc<PublishedCatalog>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -62,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
             get(pages::device_link_page).post(pages::device_link_submit),
         )
         .route("/logout", post(pages::logout_submit))
+        .route("/api/v1/catalog", get(api::catalog))
         .route("/api/v1/auth/register", post(api::register))
         .route("/api/v1/auth/login", post(api::login))
         .route("/api/v1/auth/recover", post(api::recover))

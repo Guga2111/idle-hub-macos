@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod config;
 pub mod crypto;
 pub mod db;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use axum::Router;
 use sqlx::PgPool;
 
+use crate::catalog::PublishedCatalog;
 use crate::config::ServerConfig;
 use crate::crypto::CryptoService;
 use crate::rate_limit::RateLimiter;
@@ -23,6 +25,7 @@ pub fn build_app(pool: PgPool, config: &ServerConfig) -> Result<Router, String> 
         CryptoService::new(&config.crypto)
             .map_err(|err| format!("falha ao inicializar serviço criptográfico: {err}"))?,
     );
+    let catalog = Arc::new(PublishedCatalog::embedded()?);
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limits.clone()));
     let auth = AuthService::new(
         pool,
@@ -40,6 +43,7 @@ pub fn build_app(pool: PgPool, config: &ServerConfig) -> Result<Router, String> 
         cookie_secure: config.cookie_secure,
         trust_proxy: config.trust_proxy,
         expected_origin: config.expected_origin().map(Arc::from),
+        catalog,
     };
 
     Ok(web::build_router(state))
