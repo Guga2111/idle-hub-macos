@@ -71,7 +71,7 @@ Detalhes completos em [`docs/release/mvp-dmg.md`](docs/release/mvp-dmg.md).
 | `deploy/` | `docker-compose.yml`, `.env.example` e modelo de proxy reverso Nginx para a VPS. |
 | `scripts/` | Automação de deploy do servidor (`scripts/deploy.sh`) e empacotamento macOS `.app`/`.dmg` (`scripts/package-dmg.sh`). |
 | `.github/workflows/` | CI unificado (`ci.yml`), deploy manual na VPS (`deploy.yml`) e build/assinatura/notarização/release do `.dmg` (`release-dmg.yml`). |
-| `docs/` | Desenho do produto (`docs/plans/`), notas de release (`docs/release/`), runbooks operacionais (`docs/runbooks/`) e relatórios de validação (`docs/validation/`). |
+| `docs/` | Desenho do produto (`docs/plans/`), mockups e capturas de interface (`docs/design/`), notas de release (`docs/release/`), runbooks operacionais (`docs/runbooks/`) e relatórios de validação (`docs/validation/`). |
 
 ---
 
