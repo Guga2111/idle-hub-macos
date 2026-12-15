@@ -69,6 +69,8 @@ Entraram só os jogos com evidência documentada em `docs/validation/` e em `doc
 
 Os dois jogos ficam com `topidle_slug: null` até a #268. Jogos futuros sem teste no Mac devem entrar como `nao_testado`.
 
+**Atualização (#268, versão `2026-12-15.2`):** entrou `foliary` como `nao_testado`, com `topidle_slug` `foliary-a-colonia-ganha-vida-ba190b`. A fonte e o link estão na [validação da votação no TopIdle, seção 6](2026-12-15-topidle-votacao.md#6-foliary-com-votação-no-topidle-segunda-entrega-da-268).
+
 ### Como atualizar o catálogo
 
 1. Editar `server/assets/catalog.json` e incrementar `version`.

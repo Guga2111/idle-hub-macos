@@ -280,11 +280,27 @@ mod tests {
         let published = PublishedCatalog::embedded().expect("catálogo embutido deve ser válido");
         let catalog = published.catalog();
         let ids: Vec<&str> = catalog.games.iter().map(|g| g.id.as_str()).collect();
-        assert_eq!(ids, ["evolve-idle", "trimps"]);
+        assert_eq!(ids, ["evolve-idle", "trimps", "foliary"]);
         for game in &catalog.games {
             assert!(game.url.starts_with("https://"));
-            assert!(game.topidle_slug.is_none());
         }
+
+        // Vínculos TopIdle só com identificador conferido no ranking (#268).
+        let linked: Vec<(&str, &str)> = catalog
+            .games
+            .iter()
+            .filter_map(|g| Some((g.id.as_str(), g.topidle_slug.as_deref()?)))
+            .collect();
+        assert_eq!(linked, [("foliary", "foliary-a-colonia-ganha-vida-ba190b")]);
+
+        // Sem teste no hub, o status não pode afirmar compatibilidade.
+        let foliary = catalog.games.iter().find(|g| g.id == "foliary").unwrap();
+        assert_eq!(foliary.url, "https://foliary.com.br/");
+        assert_eq!(
+            foliary.compatibility.status,
+            CompatibilityStatus::NaoTestado
+        );
+        assert!(foliary.compatibility.tested_at.is_none());
     }
 
     #[test]

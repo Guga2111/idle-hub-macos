@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-15.1",
+  "version": "2026-12-15.2",
   "games": [
     {
       "id": "evolve-idle",
@@ -24,6 +24,18 @@
         "notes": "4 sessões simultâneas em perfis isolados, grade 2×2 e restauração após fechar e reabrir o app. Validações #261 e #262 (Apple Silicon, macOS 26.6)."
       },
       "topidle_slug": null
+    },
+    {
+      "id": "foliary",
+      "name": "Foliary",
+      "category": "Estratégia",
+      "url": "https://foliary.com.br/",
+      "compatibility": {
+        "status": "nao_testado",
+        "tested_at": null,
+        "notes": "Ainda sem teste no hub. Jogo de navegador listado no ranking mensal do TopIdle (ficha verificada)."
+      },
+      "topidle_slug": "foliary-a-colonia-ganha-vida-ba190b"
     }
   ]
 }
