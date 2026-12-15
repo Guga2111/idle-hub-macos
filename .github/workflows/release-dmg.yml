@@ -454,9 +454,9 @@ jobs:
           PRERELEASE: ${{ needs.build-sign-notarize.outputs.prerelease }}
         run: |
           TITLE="Idle Hub v${VERSION} (macOS Apple Silicon)"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${DMG_FILENAME}" "${DMG_FILENAME}.sha256" --clobber
-            gh release edit "${TAG}" --title "${TITLE}" --notes-file release-notes.md
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" "${DMG_FILENAME}" "${DMG_FILENAME}.sha256" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --notes-file release-notes.md
           else
             EXTRA_ARGS=()
             if [[ "${PRERELEASE}" == "true" ]]; then
@@ -468,6 +468,7 @@ jobs:
               EXTRA_ARGS+=(--target "${GITHUB_SHA}")
             fi
             gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               "${DMG_FILENAME}" \
               "${DMG_FILENAME}.sha256" \
               --title "${TITLE}" \
