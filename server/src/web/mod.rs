@@ -94,7 +94,7 @@ async fn apply_security_headers(request: Request, next: Next) -> Response {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     let csp_name = HeaderName::from_static("content-security-policy");
     if !headers.contains_key(&csp_name) {
@@ -266,8 +266,12 @@ pub fn verify_same_origin(
     headers: &HeaderMap,
     expected_origin: Option<&str>,
 ) -> Result<(), StatusCode> {
-    if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if fetch_site.eq_ignore_ascii_case("cross-site") {
+    let fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if let Some(site) = fetch_site {
+        if site.eq_ignore_ascii_case("cross-site") {
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -275,6 +279,12 @@ pub fn verify_same_origin(
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let origin_trimmed = origin.trim();
         if origin_trimmed.eq_ignore_ascii_case("null") {
+            // Navegadores baseados em Chromium enviam `Origin: null` junto com
+            // `Sec-Fetch-Site: same-origin` em POSTs de formulário sob políticas
+            // restritivas de referrer/privacidade.
+            if fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("same-origin")) {
+                return Ok(());
+            }
             return Err(StatusCode::FORBIDDEN);
         }
 
@@ -369,6 +379,24 @@ mod tests {
         assert_eq!(
             verify_same_origin(&ok_origin, Some("http://127.0.0.1:3000")),
             Ok(())
+        );
+
+        let mut null_origin_same_site = HeaderMap::new();
+        null_origin_same_site.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        null_origin_same_site.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert_eq!(
+            verify_same_origin(&null_origin_same_site, Some("https://idlehub.example.com")),
+            Ok(())
+        );
+
+        let mut null_origin_without_same_site = HeaderMap::new();
+        null_origin_without_same_site.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert_eq!(
+            verify_same_origin(
+                &null_origin_without_same_site,
+                Some("https://idlehub.example.com")
+            ),
+            Err(StatusCode::FORBIDDEN)
         );
     }
 }

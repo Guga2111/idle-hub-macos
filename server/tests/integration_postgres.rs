@@ -213,7 +213,7 @@ async fn healthz_and_security_headers() {
     assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
     assert_eq!(
         resp.headers().get("referrer-policy").unwrap(),
-        "no-referrer"
+        "same-origin"
     );
     assert!(resp
         .headers()
