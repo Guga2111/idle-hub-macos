@@ -44,13 +44,13 @@ done
 
 # Versões anotadas: áreas clicáveis numeradas, atalhos e legenda de estados (+364 pt de legenda; altura extra para a legenda inteira).
 add "a1-foco-expandida-larga-anotada-escuro.png" 1636 860 "s=foco&sb=expandida&$LARGA&t=escuro&anno=1"
-add "a2-grade-4-expandida-larga-anotada-claro.png" 1636 960 "s=grade&n=4&sb=expandida&$LARGA&t=claro&anno=1"
+add "a2-grade-4-expandida-larga-anotada-claro.png" 1636 1040 "s=grade&n=4&sb=expandida&$LARGA&t=claro&anno=1"
 add "a3-foco-compacta-estreita-anotada-claro.png" 1256 600 "s=foco&sb=compacta&sel=ev3&hover=ev1&$ESTREITA&t=claro&anno=1"
 add "a4-foco-recolhida-larga-anotada-escuro.png" 1636 860 "s=foco&sb=recolhida&$LARGA&t=escuro&anno=1"
 add "a5-vazio-larga-anotada-claro.png" 1636 860 "s=vazio&sb=expandida&$LARGA&t=claro&anno=1"
 
 # Barra lateral: antes e depois, e anatomia com medidas.
-add "b1-sidebar-antes-depois.png" 1240 880 "s=antes-depois"
+add "b1-sidebar-antes-depois.png" 1240 640 "s=antes-depois"
 add "b2-sidebar-anatomia-claro.png" 840 700 "s=anatomia&sel=ev1&t=claro"
 add "b3-sidebar-anatomia-escuro.png" 840 700 "s=anatomia&sel=ev1&t=escuro"
 

@@ -83,6 +83,7 @@ const NOTES = {
   focusbtn: "⤢ Focar este quadro (vai para Foco).",
   tileram: "RAM da conta no cabeçalho, quando o quadro tem ≥ 300 pt (#279).",
   tilestate: "Estado da sessão dentro do quadro, com a ação direta.",
+  vault: "Abrir cofre: só abre o cofre de login já salvo desta conta. Revelar ou copiar a senha continua pedindo autenticação local; o preenchimento no jogo é manual.",
   "rail-group": "Jogo no trilho: monograma + contador; clique seleciona o grupo.",
   "rail-acc": "Conta no trilho (30 pt): número = ⌘N, ponto = estado; a dica mostra nome e RAM.",
   "rail-add": "+ no trilho: nova aba de jogo — ⌘T (o mesmo destino do + da barra de ferramentas).",
@@ -97,7 +98,7 @@ if (EMPTY) {
 const ORDER = [
   "toggle", "popup", "title", "seg", "catalog", "history", "lives", "newtab", "section", "group", "groupadd", "row", "dot",
   "keycap", "close", "footer", "compact", "rail-group", "rail-acc", "rail-add", "rail-expand", "banner", "game", "tile",
-  "tileram", "focusbtn", "tilestate", "emptycta", "emptyrow",
+  "tileram", "focusbtn", "tilestate", "vault", "emptycta", "emptyrow",
 ];
 
 // ---------- Utilidades de DOM ----------
@@ -280,7 +281,8 @@ function focusStage() {
     stage.append(b);
   } else if (kind === "login") {
     const b = mark(h("div", "banner bad"), "banner");
-    b.innerHTML = `<span class="dot bad"></span><span class="grow">${esc(SEL.name)} precisa entrar de novo</span><span class="push">${ICON.key.replace("<svg", '<svg width="12" height="12"')} Preencher do cofre</span>`;
+    b.innerHTML = `<span class="dot bad"></span><span class="grow">${esc(SEL.name)} precisa entrar de novo</span><span class="push">${ICON.key.replace("<svg", '<svg width="12" height="12"')} Abrir cofre</span>`;
+    mark(b.querySelector(".push"), "vault");
     stage.append(b);
   }
   return stage;
@@ -328,8 +330,9 @@ function gridStage(contentW, contentH) {
       pill.innerHTML =
         a.st === "warn"
           ? `<span class="grow">Reconectando — 2 de 3</span><span class="push">Tentar agora</span>`
-          : `<span class="grow">Precisa de login</span><span class="push">Preencher do cofre</span>`;
+          : `<span class="grow">Precisa de login</span><span class="push">Abrir cofre</span>`;
       mark(pill, "tilestate");
+      if (a.st === "bad") mark(pill.querySelector(".push"), "vault");
       g.append(pill);
     }
     tile.append(g);
@@ -443,9 +446,10 @@ function addTooltip(win) {
 function beforeAfter() {
   const wrap = h("div", "ba");
   const f1 = h("figure");
-  f1.innerHTML = `<figcaption>Atual — captura enviada</figcaption><img class="cap" src="../atual/00-referencia-sidebar-usuario.png" width="294" height="837">`;
+  // Só capturas geradas com perfis de teste (atual/), nunca a captura de referência do usuário.
+  f1.innerHTML = `<figcaption>Atual — Grade, 860 × 540, 4 contas</figcaption><div class="cap" style="width:277px;height:540px;overflow:hidden;position:relative"><img src="../atual/06-grade-4-estreita.png" width="860" height="540" style="position:absolute;left:0;top:0"></div>`;
   const f2 = h("figure");
-  f2.innerHTML = `<figcaption>Atual — 860 × 540, 4 contas</figcaption><div class="cap" style="width:277px;height:540px;overflow:hidden;position:relative"><img src="../atual/04-foco-4-contas-estreita.png" width="860" height="540" style="position:absolute;left:0;top:0"></div>`;
+  f2.innerHTML = `<figcaption>Atual — Foco, 860 × 540, 4 contas</figcaption><div class="cap" style="width:277px;height:540px;overflow:hidden;position:relative"><img src="../atual/04-foco-4-contas-estreita.png" width="860" height="540" style="position:absolute;left:0;top:0"></div>`;
   const f3 = h("figure");
   f3.innerHTML = `<figcaption>Proposta — mesma janela, barra de 220 pt</figcaption>`;
   const win = h("div", "window");
@@ -460,7 +464,7 @@ function beforeAfter() {
     <li><b>Cabeçalho do jogo</b>: domínio sai da linha (vai para a dica e o título); monograma, nome, contador 0/4 e + ficam numa linha de 30 pt alinhada à grade de 8 pt.</li>
     <li><b>Botão + do grupo</b> renderizava como quadrado vazio sobre a borda; passa a ícone de 20 pt que só aparece no hover e some em 4/4.</li>
     <li><b>Linha da conta</b>: 32 → 28 pt, texto centrado verticalmente; ponto, nome, ⌘N e × cabem em 204 pt sem o × ser cortado pela barra de rolagem.</li>
-    <li><b>Chave do cofre</b> sai da linha (fica na faixa de login e no menu da conta), liberando ~22 pt para o nome.</li>
+    <li><b>Chave do cofre</b> sai da linha (vira <b>Abrir cofre</b> na faixa de login e no menu da conta), liberando ~22 pt para o nome. O botão só abre o cofre existente: revelar ou copiar pede autenticação local e o preenchimento no jogo é manual.</li>
     <li><b>Seleção</b>: placa elevada dentro da margem de 8 pt em vez de faixa azul que vaza a borda direita.</li>
     <li><b>Rodapé</b>: 72 pt com uma linha → 52 pt com a conta selecionada, estado, tempo e RAM (#279), e o botão de compactar.</li>
     <li><b>Largura</b>: 276 pt fixos (32% da janela mínima) → 244 pt (220 pt abaixo de 1000 pt), trilho de 56 pt ou oculta.</li>

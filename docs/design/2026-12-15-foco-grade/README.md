@@ -28,11 +28,10 @@ Na proposta, a área do jogo continua tendo prioridade: em Foco ela ocupa tudo a
 
 ## 2. Capturas do app atual (`atual/`)
 
-Geradas pelo [`ferramentas/capturar_app_atual.py`](ferramentas/capturar_app_atual.py) com o binário real `idle-hub` (`cargo build --release --locked` no SHA acima). O estado ficou isolado: `--state-dir` temporário, serviços de Keychain exclusivos de teste (`com.idlehub.macos.redesign272-test*`), servidor do hub inalcançável (`127.0.0.1:9`) e `--skip-activation-for-testing`. Os jogos são reais, com nomes longos: **Evolve Idle — Universo de teste com nome longo** (4 contas) e **Trimps** (2 contas). Tema do sistema: escuro. O binário recusa argumentos desconhecidos, como `-AppleInterfaceStyle`, então capturar o tema claro exigiria mudar a aparência global do Mac. Por isso as capturas claras existem só na proposta.
+Geradas pelo [`ferramentas/capturar_app_atual.py`](ferramentas/capturar_app_atual.py) com o binário real `idle-hub` (`cargo build --release --locked` no SHA acima). O estado ficou isolado: `--state-dir` temporário, serviços de Keychain exclusivos de teste (`com.idlehub.macos.redesign272-test*`), servidor do hub inalcançável (`127.0.0.1:9`) e `--skip-activation-for-testing`. Os jogos são reais, com nomes longos: **Evolve Idle — Universo de teste com nome longo** (4 contas) e **Trimps** (2 contas). Tema do sistema: escuro. A captura da sidebar enviada pelo usuário serviu só como referência de trabalho. Ela não está versionada nem entra em nenhuma montagem: todas as imagens de `atual/` vêm dos perfis de teste. O binário recusa argumentos desconhecidos, como `-AppleInterfaceStyle`, então capturar o tema claro exigiria mudar a aparência global do Mac. Por isso as capturas claras existem só na proposta.
 
 | Arquivo | Estado | Janela |
 | --- | --- | --- |
-| [`00-referencia-sidebar-usuario.png`](atual/00-referencia-sidebar-usuario.png) | Captura enviada pelo usuário (1 conta, Foco) | recorte 294 × 837 |
 | [`01-vazio-larga.png`](atual/01-vazio-larga.png) | Vazio | 1240 × 780 |
 | [`02-vazio-estreita.png`](atual/02-vazio-estreita.png) | Vazio | 860 × 540 (mínimo) |
 | [`03-foco-4-contas-larga.png`](atual/03-foco-4-contas-larga.png) | Foco, 4 contas, nomes longos | 1240 × 780 |
@@ -86,7 +85,7 @@ Todos os estados existem em claro e escuro. “Larga” = 1240 × 780 pt; “est
 | 05 | Foco | oculta (0) | larga | seletor de conta na barra, botão de reabrir | [png](proposta/05-foco-recolhida-larga-claro.png) | [png](proposta/05-foco-recolhida-larga-escuro.png) |
 | 06 | Foco | expandida (220) | estreita | **nome mais longo selecionado + ⌘1 + × juntos**, hover em outra linha | [png](proposta/06-foco-expandida-estreita-nome-longo-claro.png) | [png](proposta/06-foco-expandida-estreita-nome-longo-escuro.png) |
 | 07 | Foco | compacta | estreita | faixa “Reconectando — tentativa 2 de 3” | [png](proposta/07-foco-compacta-estreita-reconectando-claro.png) | [png](proposta/07-foco-compacta-estreita-reconectando-escuro.png) |
-| 08 | Foco | oculta | estreita | faixa “precisa entrar de novo” + cofre | [png](proposta/08-foco-recolhida-estreita-login-claro.png) | [png](proposta/08-foco-recolhida-estreita-login-escuro.png) |
+| 08 | Foco | oculta | estreita | faixa “precisa entrar de novo” + **Abrir cofre** | [png](proposta/08-foco-recolhida-estreita-login-claro.png) | [png](proposta/08-foco-recolhida-estreita-login-escuro.png) |
 | 09 | Grade 2 | expandida | larga | escopo do grupo selecionado (Trimps) | [png](proposta/09-grade-2-expandida-larga-claro.png) | [png](proposta/09-grade-2-expandida-larga-escuro.png) |
 | 10 | Grade 2 | compacta | estreita | lado a lado com nome longo | [png](proposta/10-grade-2-compacta-estreita-claro.png) | [png](proposta/10-grade-2-compacta-estreita-escuro.png) |
 | 11 | Grade 4 | expandida | larga | 2×2, nome longo, RAM no cabeçalho, estados no quadro | [png](proposta/11-grade-4-expandida-larga-claro.png) | [png](proposta/11-grade-4-expandida-larga-escuro.png) |
@@ -105,7 +104,7 @@ Todos os estados existem em claro e escuro. “Larga” = 1240 × 780 pt; “est
 
 ### 3.3 Sidebar: antes/depois e anatomia
 
-- [`b1-sidebar-antes-depois.png`](proposta/b1-sidebar-antes-depois.png): a captura enviada, a captura a 860 pt e a proposta a 220 pt, lado a lado, com as 9 mudanças.
+- [`b1-sidebar-antes-depois.png`](proposta/b1-sidebar-antes-depois.png): a sidebar atual em Grade e em Foco a 860 pt (recortes de [`06`](atual/06-grade-4-estreita.png) e [`04`](atual/04-foco-4-contas-estreita.png), só perfis de teste) ao lado da proposta a 220 pt, com as 9 mudanças.
 - [`b2-sidebar-anatomia-claro.png`](proposta/b2-sidebar-anatomia-claro.png) / [`b3-sidebar-anatomia-escuro.png`](proposta/b3-sidebar-anatomia-escuro.png): ampliação 2x com cotas medidas do próprio layout. Na janela mínima, a linha selecionada com o nome mais longo fica com **nome 118 + ⌘N 26 + × 18 pt**, sem corte.
 
 ---
@@ -137,8 +136,10 @@ Todos os estados existem em claro e escuro. “Larga” = 1240 × 780 pt; “est
 | --- | --- | --- | --- |
 | Ativa | círculo verde cheio | — | — |
 | Reconectando | anel âmbar com centro | `2/3` | faixa âmbar “Reconectando … tentativa 2 de 3 em 5 s” + **Tentar agora** |
-| Precisa de login / atenção | círculo vermelho cheio | `Login` | faixa vermelha + **Preencher do cofre** |
+| Precisa de login / atenção | círculo vermelho cheio | `Login` | faixa vermelha + **Abrir cofre** |
 | Encerrada | anel cinza vazado, nome em cinza | — | (fora da Grade) |
+
+**Abrir cofre** só abre o cofre de login **já existente** da conta (`OpenLoginPanel`, que mostra usuário e nota, nunca a senha). Revelar ou copiar a senha continua exigindo autenticação local. O botão não preenche nada no jogo: o login no jogo continua manual.
 
 A forma do ponto também muda (cheio, anel com centro, vazado), então o estado não depende só da cor. A faixa aparece só quando há ação a tomar e cobre 30 pt do topo do jogo, nunca a lateral.
 
