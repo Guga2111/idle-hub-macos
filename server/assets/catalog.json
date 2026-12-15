@@ -1,0 +1,29 @@
+{
+  "version": "2026-12-15.1",
+  "games": [
+    {
+      "id": "evolve-idle",
+      "name": "Evolve Idle",
+      "category": "Incremental",
+      "url": "https://pmotschmann.github.io/Evolve/",
+      "compatibility": {
+        "status": "compativel",
+        "tested_at": "2026-12-13",
+        "notes": "4 sessões simultâneas em perfis isolados com saves independentes, progresso em segundo plano na barra de menus (Web Worker) e restauração após reinício. Validações #260, #261 e #262 (Apple Silicon, macOS 26.6)."
+      },
+      "topidle_slug": null
+    },
+    {
+      "id": "trimps",
+      "name": "Trimps",
+      "category": "Incremental",
+      "url": "https://trimps.github.io/",
+      "compatibility": {
+        "status": "compativel",
+        "tested_at": "2026-12-13",
+        "notes": "4 sessões simultâneas em perfis isolados, grade 2×2 e restauração após fechar e reabrir o app. Validações #261 e #262 (Apple Silicon, macOS 26.6)."
+      },
+      "topidle_slug": null
+    }
+  ]
+}

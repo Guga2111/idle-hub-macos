@@ -274,6 +274,102 @@ async fn healthz_and_security_headers() {
 }
 
 #[tokio::test]
+async fn catalog_is_public_json_and_revalidates_with_etag() {
+    let Some(app) = TestApp::start(RateLimitConfig::default(), false, false).await else {
+        return;
+    };
+    let client = no_redirect_client();
+    let catalog_url = format!("{}/api/v1/catalog", app.base_url);
+
+    // Sem cookie nem credencial: o catálogo é público.
+    let resp = client.get(&catalog_url).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let headers = resp.headers().clone();
+    assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    assert_eq!(headers.get("cache-control").unwrap(), "public, max-age=300");
+    assert!(headers.get("pragma").is_none());
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    let etag = headers
+        .get("etag")
+        .expect("catálogo deve publicar ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 66);
+
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["version"].as_str().is_some_and(|v| !v.is_empty()));
+    let games = body["games"].as_array().expect("games deve ser lista");
+    assert!(!games.is_empty());
+    for game in games {
+        let mut fields: Vec<&str> = game
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "category",
+                "compatibility",
+                "id",
+                "name",
+                "topidle_slug",
+                "url"
+            ]
+        );
+        assert!(game["url"].as_str().unwrap().starts_with("https://"));
+        assert!(game["compatibility"]["status"].is_string());
+    }
+    let evolve = games
+        .iter()
+        .find(|g| g["id"] == "evolve-idle")
+        .expect("Evolve Idle deve constar no catálogo inicial");
+    assert_eq!(evolve["name"], "Evolve Idle");
+    assert_eq!(evolve["url"], "https://pmotschmann.github.io/Evolve/");
+    assert_eq!(evolve["compatibility"]["status"], "compativel");
+    assert_eq!(evolve["compatibility"]["tested_at"], "2026-12-13");
+    assert!(evolve["topidle_slug"].is_null());
+
+    // Mesma versão publicada: 304 sem corpo, mantendo ETag e Cache-Control.
+    for if_none_match in [etag.clone(), format!("W/{etag}"), format!("\"x\", {etag}")] {
+        let not_modified = client
+            .get(&catalog_url)
+            .header("if-none-match", &if_none_match)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers().get("etag").unwrap(), etag.as_str());
+        assert_eq!(
+            not_modified.headers().get("cache-control").unwrap(),
+            "public, max-age=300"
+        );
+        assert!(not_modified.bytes().await.unwrap().is_empty());
+    }
+
+    // ETag de outra versão: corpo completo novamente.
+    let changed = client
+        .get(&catalog_url)
+        .header("if-none-match", "\"versao-antiga\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(changed.headers().get("etag").unwrap(), etag.as_str());
+    let changed_body: Value = changed.json().await.unwrap();
+    assert_eq!(changed_body, body);
+
+    // Somente leitura.
+    let post = client.post(&catalog_url).send().await.unwrap();
+    assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    app.teardown().await;
+}
+
+#[tokio::test]
 async fn html_register_login_session_account_and_logout_flow() {
     let Some(app) = TestApp::start(RateLimitConfig::default(), false, false).await else {
         return;

@@ -182,6 +182,50 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Cache curto para clientes e proxies; após expirar, o cliente revalida com
+/// `If-None-Match` e recebe `304` enquanto o catálogo publicado não mudar.
+const CATALOG_CACHE_CONTROL: &str = "public, max-age=300";
+
+/// Catálogo curado público e somente leitura (sem autenticação).
+pub async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let published = &state.catalog;
+    let etag = HeaderValue::from_str(published.etag())
+        .expect("ETag do catálogo contém apenas hex ASCII entre aspas");
+    let cache_headers = [
+        (header::ETAG, etag),
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(CATALOG_CACHE_CONTROL),
+        ),
+    ];
+
+    if if_none_match_matches(&headers, published.etag()) {
+        return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
+    }
+
+    (
+        StatusCode::OK,
+        cache_headers,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        published.body(),
+    )
+        .into_response()
+}
+
+/// `If-None-Match` usa comparação fraca (RFC 9110 §13.1.2): `W/"x"` casa com `"x"`.
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
 pub async fn register(
     State(state): State<AppState>,
     peer: OptionalPeer,
@@ -615,4 +659,47 @@ fn auth_error_to_json(err: AuthError) -> Response {
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ETAG: &str = "\"abc123\"";
+
+    fn with_if_none_match(values: &[&'static str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(header::IF_NONE_MATCH, HeaderValue::from_static(value));
+        }
+        headers
+    }
+
+    #[test]
+    fn if_none_match_uses_weak_comparison_lists_and_wildcard() {
+        assert!(if_none_match_matches(&with_if_none_match(&[ETAG]), ETAG));
+        assert!(if_none_match_matches(
+            &with_if_none_match(&["W/\"abc123\""]),
+            ETAG
+        ));
+        assert!(if_none_match_matches(
+            &with_if_none_match(&["\"old\", \"abc123\""]),
+            ETAG
+        ));
+        assert!(if_none_match_matches(
+            &with_if_none_match(&["\"old\"", "\"abc123\""]),
+            ETAG
+        ));
+        assert!(if_none_match_matches(&with_if_none_match(&["*"]), ETAG));
+
+        assert!(!if_none_match_matches(&HeaderMap::new(), ETAG));
+        assert!(!if_none_match_matches(
+            &with_if_none_match(&["\"old\""]),
+            ETAG
+        ));
+        assert!(!if_none_match_matches(
+            &with_if_none_match(&["abc123"]),
+            ETAG
+        ));
+    }
 }
