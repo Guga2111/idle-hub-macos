@@ -44,7 +44,7 @@ Consulte o guia completo da release e a matriz de compatibilidade em [`docs/rele
 - **Foco e Grade sem recarregar:** alterne entre foco (`⌘⌥1`) e grade de até 4 quadros (`⌘⌥2` / `⌘G`) mantendo todas as sessões vivas.
 - **Barra de menus e economia de energia:** fechar a janela (`⌘W`) ou minimizar (`⌘M`) mantém as sessões rodando em segundo plano enquanto oculta a renderização de tela para reduzir CPU e energia. **Sair (`⌘Q`)** encerra todas as sessões de forma limpa.
 - **Reconexão automática, histórico e notificações:** recupera quedas de rede e travamentos de `WebContent` com backoff espaçado no mesmo perfil, grava histórico local em SQLite (`⌘Y`), reavalia sessões ao acordar da suspensão e notifica pelo macOS (`UNUserNotificationCenter`) quando tentativas se esgotam ou é preciso fazer login novamente.
-- **Catálogo de jogos (`⌘K`):** lista curada publicada pelo serviço do hub, com nome, categoria, URL oficial e compatibilidade testada. **Adicionar conta** abre a nova aba com a URL oficial e respeita o limite por jogo. A última versão fica no SQLite local e continua consultável sem conexão.
+- **Catálogo de jogos (`⌘K`):** lista curada publicada pelo serviço do hub, com nome, categoria, URL oficial e compatibilidade testada. **Adicionar conta** abre a nova aba com a URL oficial e respeita o limite por jogo. A última versão fica no SQLite local e continua consultável sem conexão. Fichas com vínculo ao TopIdle oferecem **Votar no TopIdle**, que abre no navegador padrão o link oficial de votação do jogo (só o identificador do jogo, sem dados da conta), e o catálogo traz o **ranking mensal do TopIdle**.
 
 ---
 

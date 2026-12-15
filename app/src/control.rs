@@ -34,6 +34,12 @@ pub enum ControlCommand {
         #[serde(default)]
         submit: bool,
     },
+    /// Aciona **Votar no TopIdle** na ficha `game_id` (com
+    /// `--capture-browser-url-for-testing`, só registra o link).
+    VoteOnTopidle {
+        game_id: String,
+    },
+    OpenTopidleRanking,
     RetrySession {
         account_id: String,
     },
@@ -367,6 +373,15 @@ mod tests {
             }
             other => panic!("esperava AddAccountFromCatalog, obtido {other:?}"),
         }
+        let vote: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"vote_on_topidle","game_id":"trimps"}"#).unwrap();
+        match vote {
+            ControlCommand::VoteOnTopidle { game_id } => assert_eq!(game_id, "trimps"),
+            other => panic!("esperava VoteOnTopidle, obtido {other:?}"),
+        }
+        let ranking: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"open_topidle_ranking"}"#).unwrap();
+        assert!(matches!(ranking, ControlCommand::OpenTopidleRanking));
 
         let wake: ControlCommand = serde_json::from_str(r#"{"cmd":"trigger_wake"}"#).unwrap();
         assert!(matches!(wake, ControlCommand::TriggerWake));

@@ -1,0 +1,288 @@
+//! Links públicos do TopIdle (#268): votação por jogo e ranking mensal.
+//!
+//! Formato oficial documentado em <https://topidle.com/integracao.html>:
+//! `https://topidle.com/jogo/<id-do-jogo>?votar=1`, em que `votar=1` inicia o
+//! voto ao abrir a página e o usuário só confirma no próprio TopIdle.
+//!
+//! O TopIdle aceita também `playerIdentifier` (ID, nick ou código do jogador).
+//! O hub **nunca** o envia: o link identifica apenas o jogo, sem dado de conta
+//! de jogo, perfil, dispositivo ou usuário do hub. [`validate_topidle_link`] é
+//! a guarda aplicada antes de entregar qualquer link ao navegador padrão, e só
+//! aceita os dois formatos públicos acima, sem parâmetros extras.
+
+use std::fmt;
+
+use url::Url;
+
+/// Host oficial do TopIdle (sem `www`, como nos links da documentação).
+pub const TOPIDLE_HOST: &str = "topidle.com";
+
+/// Ranking mensal completo dos jogos idle no TopIdle.
+pub const TOPIDLE_RANKING_URL: &str = "https://topidle.com/jogos-idle-lancados";
+
+const RANKING_PATH: &str = "/jogos-idle-lancados";
+const GAME_PATH_PREFIX: &str = "/jogo/";
+const VOTE_QUERY: &str = "votar=1";
+
+/// Mesmo limite do servidor (`server/src/catalog.rs`).
+pub const MAX_TOPIDLE_SLUG_CHARS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopIdleLinkError {
+    InvalidSlug(String),
+    Malformed,
+    NotHttps,
+    NotOfficialHost,
+    UnexpectedPort,
+    EmbeddedCredentials,
+    UnexpectedPath,
+    UnexpectedQuery,
+    UnexpectedFragment,
+}
+
+impl fmt::Display for TopIdleLinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSlug(slug) => write!(
+                f,
+                "identificador TopIdle '{slug}' deve ter até {MAX_TOPIDLE_SLUG_CHARS} caracteres a-z, 0-9, - e começar/terminar com letra ou dígito"
+            ),
+            Self::Malformed => write!(f, "link do TopIdle malformado"),
+            Self::NotHttps => write!(f, "link do TopIdle precisa usar https://"),
+            Self::NotOfficialHost => write!(f, "link fora do host oficial {TOPIDLE_HOST}"),
+            Self::UnexpectedPort => write!(f, "link do TopIdle não pode indicar porta"),
+            Self::EmbeddedCredentials => {
+                write!(f, "link do TopIdle não pode conter usuário ou senha")
+            }
+            Self::UnexpectedPath => write!(
+                f,
+                "link do TopIdle deve ser a página de um jogo ou o ranking mensal"
+            ),
+            Self::UnexpectedQuery => write!(
+                f,
+                "link do TopIdle só pode conter votar=1 (nenhum dado de conta ou usuário)"
+            ),
+            Self::UnexpectedFragment => write!(f, "link do TopIdle não pode conter fragmento"),
+        }
+    }
+}
+
+impl std::error::Error for TopIdleLinkError {}
+
+/// Identificador do jogo no TopIdle: slug ASCII minúsculo (`a-z`, `0-9`, `-`),
+/// como `sigma-project-poke-idle-57a09b`. Mesma regra do servidor.
+pub fn validate_topidle_slug(slug: &str) -> Result<(), TopIdleLinkError> {
+    let valid_chars = slug
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let valid_edges = slug
+        .bytes()
+        .next()
+        .zip(slug.bytes().last())
+        .is_some_and(|(first, last)| first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric());
+    if valid_chars && valid_edges && slug.len() <= MAX_TOPIDLE_SLUG_CHARS {
+        Ok(())
+    } else {
+        Err(TopIdleLinkError::InvalidSlug(slug.to_string()))
+    }
+}
+
+/// Link oficial de votação do jogo `slug`: só o identificador do jogo.
+pub fn topidle_vote_url(slug: &str) -> Result<String, TopIdleLinkError> {
+    validate_topidle_slug(slug)?;
+    validate_topidle_link(&format!(
+        "https://{TOPIDLE_HOST}{GAME_PATH_PREFIX}{slug}?{VOTE_QUERY}"
+    ))
+}
+
+/// Guarda antes do navegador padrão: aceita somente
+/// `https://topidle.com/jogo/<slug>?votar=1` e
+/// `https://topidle.com/jogos-idle-lancados`, e devolve a forma canônica.
+pub fn validate_topidle_link(raw: &str) -> Result<String, TopIdleLinkError> {
+    if raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err(TopIdleLinkError::Malformed);
+    }
+    let url = Url::parse(raw).map_err(|_| TopIdleLinkError::Malformed)?;
+    if url.scheme() != "https" {
+        return Err(TopIdleLinkError::NotHttps);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(TopIdleLinkError::EmbeddedCredentials);
+    }
+    if url.host_str() != Some(TOPIDLE_HOST) {
+        return Err(TopIdleLinkError::NotOfficialHost);
+    }
+    if url.port().is_some() {
+        return Err(TopIdleLinkError::UnexpectedPort);
+    }
+    if url.fragment().is_some() {
+        return Err(TopIdleLinkError::UnexpectedFragment);
+    }
+    let path = url.path();
+    let expected_query = if path == RANKING_PATH {
+        None
+    } else if let Some(slug) = path.strip_prefix(GAME_PATH_PREFIX) {
+        validate_topidle_slug(slug).map_err(|_| TopIdleLinkError::UnexpectedPath)?;
+        Some(VOTE_QUERY)
+    } else {
+        return Err(TopIdleLinkError::UnexpectedPath);
+    };
+    if url.query() != expected_query {
+        return Err(TopIdleLinkError::UnexpectedQuery);
+    }
+    Ok(url.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_official_vote_url_for_each_game() {
+        assert_eq!(
+            topidle_vote_url("sigma-project-poke-idle-57a09b").unwrap(),
+            "https://topidle.com/jogo/sigma-project-poke-idle-57a09b?votar=1"
+        );
+        assert_eq!(
+            topidle_vote_url("idledex").unwrap(),
+            "https://topidle.com/jogo/idledex?votar=1"
+        );
+        // Cada jogo recebe o próprio link (nada é compartilhado entre fichas).
+        assert_ne!(
+            topidle_vote_url("pokeafk-445391").unwrap(),
+            topidle_vote_url("idledex").unwrap()
+        );
+    }
+
+    #[test]
+    fn vote_url_carries_only_the_game_identifier() {
+        let url = Url::parse(&topidle_vote_url("pokeafk-445391").unwrap()).unwrap();
+        let params: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params, vec![("votar".to_string(), "1".to_string())]);
+        assert_eq!(url.path(), "/jogo/pokeafk-445391");
+        assert!(url.username().is_empty() && url.password().is_none());
+        assert!(url.fragment().is_none());
+    }
+
+    #[test]
+    fn rejects_slugs_that_could_change_the_link() {
+        for bad in [
+            "",
+            "-jogo",
+            "jogo-",
+            "Jogo",
+            "jogo/../admin",
+            "jogo?votar=1&playerIdentifier=nick",
+            "jogo#x",
+            "jogo%2f",
+            "jogo novo",
+            "jogo.1",
+            "jogó",
+            &"a".repeat(MAX_TOPIDLE_SLUG_CHARS + 1),
+        ] {
+            assert!(
+                matches!(topidle_vote_url(bad), Err(TopIdleLinkError::InvalidSlug(_))),
+                "slug '{bad}' deveria ser rejeitado"
+            );
+        }
+        assert!(topidle_vote_url(&"a".repeat(MAX_TOPIDLE_SLUG_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn accepts_only_the_official_ranking_and_vote_links() {
+        assert_eq!(
+            validate_topidle_link(TOPIDLE_RANKING_URL).unwrap(),
+            TOPIDLE_RANKING_URL
+        );
+        // Forma canônica: esquema e host normalizados pelo parser.
+        assert_eq!(
+            validate_topidle_link("HTTPS://TopIdle.com/jogo/idledex?votar=1").unwrap(),
+            "https://topidle.com/jogo/idledex?votar=1"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_scheme_and_host() {
+        let cases = [
+            (
+                "http://topidle.com/jogo/idledex?votar=1",
+                TopIdleLinkError::NotHttps,
+            ),
+            ("javascript:alert(1)", TopIdleLinkError::NotHttps),
+            ("file:///jogo/idledex", TopIdleLinkError::NotHttps),
+            (
+                "https://www.topidle.com/jogo/idledex?votar=1",
+                TopIdleLinkError::NotOfficialHost,
+            ),
+            (
+                "https://topidle.com.evil.example/jogo/idledex?votar=1",
+                TopIdleLinkError::NotOfficialHost,
+            ),
+            (
+                "https://evil.example/jogo/idledex?votar=1",
+                TopIdleLinkError::NotOfficialHost,
+            ),
+            (
+                "https://topidle.com@evil.example/jogo/idledex?votar=1",
+                TopIdleLinkError::EmbeddedCredentials,
+            ),
+            (
+                "https://user:pass@topidle.com/jogo/idledex?votar=1",
+                TopIdleLinkError::EmbeddedCredentials,
+            ),
+            (
+                "https://topidle.com:8443/jogo/idledex?votar=1",
+                TopIdleLinkError::UnexpectedPort,
+            ),
+            ("topidle.com/jogo/idledex", TopIdleLinkError::Malformed),
+            (
+                " https://topidle.com/jogos-idle-lancados",
+                TopIdleLinkError::Malformed,
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(validate_topidle_link(raw), Err(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_account_or_user_data_in_the_link() {
+        for raw in [
+            "https://topidle.com/jogo/idledex?votar=1&playerIdentifier=nick",
+            "https://topidle.com/jogo/idledex?playerIdentifier=nick&votar=1",
+            "https://topidle.com/jogo/idledex?votar=1&email=a%40b.com",
+            "https://topidle.com/jogo/idledex?votar=1&device=mac",
+            "https://topidle.com/jogo/idledex?votar=2",
+            "https://topidle.com/jogo/idledex",
+            "https://topidle.com/jogos-idle-lancados?votar=1",
+            "https://topidle.com/jogos-idle-lancados?account=123",
+        ] {
+            assert_eq!(
+                validate_topidle_link(raw),
+                Err(TopIdleLinkError::UnexpectedQuery),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            validate_topidle_link("https://topidle.com/jogo/idledex?votar=1#perfil"),
+            Err(TopIdleLinkError::UnexpectedFragment)
+        );
+        for raw in [
+            "https://topidle.com/",
+            "https://topidle.com/jogo/",
+            "https://topidle.com/jogo/idledex/perfil?votar=1",
+            "https://topidle.com/jogo/IdleDex?votar=1",
+            "https://topidle.com/integracao.html",
+            "https://topidle.com/conta/123",
+        ] {
+            assert_eq!(
+                validate_topidle_link(raw),
+                Err(TopIdleLinkError::UnexpectedPath),
+                "{raw}"
+            );
+        }
+    }
+}
