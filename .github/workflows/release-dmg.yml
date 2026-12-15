@@ -386,7 +386,7 @@ jobs:
             printf '| **SHA-256** | `%s` |\n' "${DMG_SHA256}"
             printf '| **Assinatura** | %s |\n' "${SIGN_LABEL}"
             printf '| **Servidor padrão embutido** | `%s` |\n\n' "${DEFAULT_HUB_URL}"
-            printf '---\n\n'
+            printf '%s\n\n' '---'
             cat docs/release/mvp-dmg.md
           } > dist/release-notes.md
 
