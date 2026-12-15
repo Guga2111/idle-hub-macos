@@ -86,6 +86,8 @@ Resultado em 15/12/2026: **20 verificações passaram**. O script usa segredos a
 
 Precisa de alguém no Mac para Touch ID ou senha. Não foi executado nesta entrega. Use dados de teste, nunca um login real.
 
+> A revalidação da seção 5 cobriu sem operador o que não depende de aprovar o prompt: 3.1 (exceto o Acesso às Chaves visual), o pedido e o cancelamento de 3.2, 3.3 pelo socket e 3.4. Continuam pendentes a aprovação com Touch ID ou senha, a colagem, a limpeza após 60 s, o gerenciador de área de transferência, os diálogos `NSAlert` e 3.5.
+
 **Preparação:** app deste PR (`.dmg` ou `cargo build --release`), Mac vinculado e duas contas abertas de um jogo (ex.: Evolve Idle). Credencial de teste: usuário `teste.cofre`, senha `Cofre-Teste-269!`, nota `nota de teste`.
 
 ### 3.1 Salvar, consultar e editar
@@ -129,3 +131,54 @@ Precisa de alguém no Mac para Touch ID ou senha. Não foi executado nesta entre
 - **Builds sem Developer ID:** a lista de acesso do item é ligada à assinatura do binário. Depois de instalar uma versão ad-hoc nova, o macOS pode perguntar "Idle Hub quer usar informações confidenciais…" ao revelar ou copiar. Ler usuário e nota não dispara esse diálogo.
 - A senha passa pela memória do processo como `String` comum enquanto é exibida ou copiada, sem zeragem explícita.
 - O cofre fica só no Mac. Não há exportação, sincronização ou recuperação: perder o Keychain de login significa perder os logins.
+
+---
+
+## 5. Revalidação do cofre (15/12/2026)
+
+**SHA validado:** `efa699d` (`main`, com #267, #268 e #270 mergeadas depois do cofre)  
+**Ambiente:** macOS 26.6, Apple Silicon, sessão gráfica com Keychain de login desbloqueado, Rust `1.100.1`  
+**Resultado:** nenhuma regressão encontrada. Nenhum código mudou, só este documento.
+
+Credenciais descartáveis e aleatórias por execução. Cada processo usou estado (`--state-dir`) e socket próprios, serviços de Chaves exclusivos e um hub local que só registra as requisições. Ao final, `security dump-keychain | grep -c` pelos serviços de teste deu `0`: nenhum item de teste sobrou.
+
+### 5.1 Comandos
+
+| Comando (`app/`) | Resultado |
+| --- | --- |
+| `cargo build --release --locked` | Passou |
+| `python3 scripts/validate_login_vault.py --bin target/release/idle-hub --out <tmp>/cofre.json` | **20/20 verificações passaram**, sem avisos |
+| `cargo fmt --check` | Passou |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passou, sem avisos |
+| `CI_REQUIRE_MACOS_KEYCHAIN=1 cargo test --locked` | Passou: 85 testes, sem pular os dois testes reais de Keychain |
+
+### 5.2 Alcance: backend real e backend de teste
+
+| Etapa | Backend real (Security.framework + binário `idle-hub`) | Backend de teste (em memória) |
+| --- | --- | --- |
+| Salvar | `validate_login_vault.py` (item criado) e `keychain::tests` | `login_vault::tests` |
+| Consultar usuário e nota sem a senha | `keychain::tests` (`details` sem ler a senha). Na sonda 5.3, os atributos do item trazem o usuário e não a senha, e reabrir o cofre lê o item sem erro | `login_vault::tests` |
+| Editar mantendo ou trocando a senha | `keychain::tests` (confere a senha antes e depois). No script, editar sem senha é aceito e login novo sem senha é recusado | `login_vault::tests` |
+| Ler a senha | `keychain::tests` (`password`, chamada direta ao store, sem `LAContext`) | `reveal_password` com `LocalAuthGrant` |
+| Revelar e copiar pelo app | Sonda 5.3: o pedido chega ao `LAContext` real e é cancelado **sem aprovação**. A aprovação e a cópia efetiva continuam no roteiro manual | — |
+| Excluir login e excluir a conta | `validate_login_vault.py` (item some, conta mantida ou removida junto) | `login_vault::tests` (idempotente) |
+| Sem segredos no SQLite, nos logs e no hub | Script e sonda: estado, stdout e stderr, requisições ao hub e `log show` | `vault_cycle_leaves_no_secret_in_sqlite_files` (SQLite real em arquivo) |
+
+### 5.3 Sonda de consulta e autenticação local (sem operador)
+
+Sonda ad hoc, fora do repositório, que reaproveita as classes de `scripts/validate_login_vault.py` no binário release. Ela imprime só flags e contagens, nunca a área de transferência ou a senha. Ninguém aprovou o prompt, e ele não foi contornado: o app o cancelou ao fechar o painel ou trocar de conta.
+
+- **Consultar:** `security find-generic-password -s <serviço> -a <conta>`, sem `-w`, encontrou o item em `~/Library/Keychains/login.keychain-db`, o Keychain local e não o iCloud. O item tem `desc` "Login de jogo guardado localmente pelo Idle Hub", o usuário em `gena` e nenhuma senha nos atributos. Reabrir o cofre pelo socket leu o item sem erro.
+- **Copiar:** `request_game_login_secret` com `copy` foi aceito. O `status` mostrou `pending_auth_action: "copy"`, `password_revealed: false` e "Confirme sua identidade para copiar a senha.". O diálogo do macOS apareceu.
+  - Um segundo pedido foi recusado: "Já há uma autenticação local em andamento.".
+  - `close_login_panel` zerou o pedido pendente, a senha revelada e o aviso.
+  - A área de transferência não continha nenhum segredo nem antes nem depois.
+- **Revelar:** o pedido ficou pendente com `reveal`. Abrir o cofre de outra conta cancelou o pedido, sem revelar nada.
+- **Pedidos inválidos:** a ação `export` foi recusada ("use reveal ou copy"). Em conta sem login, a resposta foi "Nenhum login salvo para esta conta.".
+- **Segredos:** nenhum segredo no `status` completo, nos arquivos de estado, em stdout ou stderr, na requisição ao hub ou no `log show` do processo.
+
+### 5.4 Dependências que continuam pendentes
+
+- **Autenticação física:** aprovar com Touch ID ou senha do Mac, ver a senha revelada, colar a senha copiada, conferir a limpeza após 60 s e o `ConcealedType` num gerenciador de área de transferência (3.2, itens 2 a 4).
+- **Interface com operador:** confirmações `NSAlert` de **Excluir login** e de **⌫** com login salvo (3.3), Acesso às Chaves visual (3.1.5), teclado e VoiceOver (3.5). Pelo socket, a exclusão não passa pelo diálogo.
+- **`.dmg` publicado:** o único release, `v0.1.0` (`fcaa90d`), é anterior ao cofre (`dab386b`). Assim, nenhum `.dmg` publicado contém o cofre, e o diálogo de acesso ao Keychain de builds sem Developer ID (seção 4) só pode ser conferido num release futuro.
