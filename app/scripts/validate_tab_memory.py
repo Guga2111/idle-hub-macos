@@ -10,7 +10,8 @@ Cenário A — quatro sessões do mesmo jogo:
   * 256 MiB alocados em uma aba aparecem só na leitura dela;
   * a RAM aparece no cabeçalho dos quadros (≥ 300 pt), no rodapé da conta selecionada e no valor
     acessível e na dica das contas (lista e trilho), em janela larga e estreita;
-  * o total do app conta cada processo uma vez e separa rede/GPU e o próprio app das abas;
+  * a memória medida do app conta cada processo medido uma vez e separa rede/GPU e o próprio
+    app das abas;
   * fechar uma aba remove a leitura dela.
 
 Cenário B — outro grupo, encerramento e troca de processo:
@@ -140,7 +141,7 @@ def check_tab_readings(st: dict[str, Any], ids: list[str], where: str) -> dict[s
     check(app_mem["tabs_bytes"] == tab_sum, f"{where}: total das abas {app_mem['tabs_bytes']} ≠ soma {tab_sum}")
     check(app_mem["total_bytes"] == app_mem["app_bytes"] + app_mem["tabs_bytes"] + app_mem["live_panel_bytes"] + app_mem["shared_services_bytes"], f"{where}: total {app_mem}")
     check(app_mem["app_bytes"] > 0 and app_mem["shared_services_bytes"] > 0, f"{where}: app ou serviços sem medição {app_mem}")
-    check(st["sidebar"]["total_tooltip"] and "Memória total do Idle Hub" in st["sidebar"]["total_tooltip"], f"{where}: dica do total {st['sidebar']['total_tooltip']!r}")
+    check(st["sidebar"]["total_tooltip"] and st["sidebar"]["total_tooltip"].startswith("Memória medida do Idle Hub: ") and "soma dos processos medidos" in st["sidebar"]["total_tooltip"], f"{where}: dica do total {st['sidebar']['total_tooltip']!r}")
     return out
 
 

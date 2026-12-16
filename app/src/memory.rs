@@ -12,6 +12,9 @@
 //! total do app conta o processo uma vez. Os serviços comuns a todas as abas (`Networking` e
 //! `GPU`) nunca entram na leitura de uma aba, só no total do app ([`AppMemory`]).
 //!
+//! O total é a soma dos processos **medidos**, não do app inteiro: aba ou serviço cujo PID o
+//! WebKit não informa não aparece nele, e o resumo diz o que ficou de fora.
+//!
 //! **Falhas:** sem associação (WebKit sem a informação, aba sem processo depois de um
 //! encerramento) ou sem medição (o sistema recusou), a leitura é [`TabMemory::Unavailable`] e a
 //! interface mostra “RAM —”. Nada aqui exige privilégio: o processo é do mesmo usuário.
@@ -126,7 +129,7 @@ impl TabMemory {
     }
 }
 
-/// Memória total do app, com os processos compartilhados contados uma vez.
+/// Memória medida do app: soma dos processos com PID conhecido e medição, cada um uma vez.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AppMemory {
     /// Processo do Idle Hub (interface, hub e SQLite).
@@ -140,6 +143,10 @@ pub struct AppMemory {
     pub total_bytes: u64,
     /// Processos conhecidos que não puderam ser medidos (ficam fora do total).
     pub unmeasured: usize,
+    /// Abas sem processo associado (WebKit sem a SPI ou aba sem processo): fora do total.
+    pub unassociated_tabs: usize,
+    /// O WebKit informou algum serviço compartilhado (rede ou GPU).
+    pub shared_services_reported: bool,
 }
 
 /// Resultado de uma amostra.
@@ -224,6 +231,12 @@ pub fn attribute(input: &SampleInput, footprint: impl Fn(i32) -> Option<u64>) ->
     app.total_bytes =
         app.app_bytes + app.tabs_bytes + app.live_panel_bytes + app.shared_services_bytes;
     app.unmeasured = unmeasured.len();
+    app.unassociated_tabs = input
+        .tabs
+        .iter()
+        .filter(|(_, lookup)| lookup.pid().is_none())
+        .count();
+    app.shared_services_reported = !input.shared_services.is_empty();
     MemorySnapshot {
         tabs,
         app,
@@ -323,17 +336,31 @@ pub fn detail(reading: Option<&TabMemory>) -> String {
     }
 }
 
-/// Resumo do total do app (dica e ajuda acessível do total da barra lateral).
+/// Resumo da memória medida do app (dica e ajuda acessível do total da barra lateral). Diz
+/// que é a soma dos processos medidos e o que ficou de fora.
 pub fn app_summary(app: &AppMemory) -> String {
+    let services = if app.shared_services_reported {
+        format!(
+            "serviços compartilhados (rede e GPU, quando informados) {}",
+            format_mib(app.shared_services_bytes)
+        )
+    } else {
+        "rede e GPU não informados pelo WebKit".to_string()
+    };
     let mut text = format!(
-        "Memória total do Idle Hub: {} — abas {}, serviços compartilhados (rede e GPU) {}, app {}",
+        "Memória medida do Idle Hub: {} — soma dos processos medidos: abas {}, {services}, app {}",
         format_mib(app.total_bytes),
         format_mib(app.tabs_bytes),
-        format_mib(app.shared_services_bytes),
         format_mib(app.app_bytes),
     );
     if app.live_panel_bytes > 0 {
         text.push_str(&format!(", lives {}", format_mib(app.live_panel_bytes)));
+    }
+    if app.unassociated_tabs > 0 {
+        text.push_str(&format!(
+            "; {} aba(s) sem processo associado ficaram fora",
+            app.unassociated_tabs
+        ));
     }
     if app.unmeasured > 0 {
         text.push_str(&format!(
@@ -524,7 +551,46 @@ mod tests {
             snap.app.unmeasured, 1,
             "o PID 999 conta uma vez como sem medição"
         );
+        assert_eq!(snap.app.unassociated_tabs, 2);
         assert_eq!(snap.app.total_bytes, 380 * MB);
+        let summary = app_summary(&snap.app);
+        assert!(
+            summary.starts_with("Memória medida do Idle Hub: 380 MiB — soma dos processos medidos")
+        );
+        assert!(summary.contains("2 aba(s) sem processo associado ficaram fora"));
+        assert!(summary.contains("1 processo(s) sem medição ficaram fora"));
+    }
+
+    #[test]
+    fn webkit_without_selectors_says_what_the_sum_leaves_out() {
+        // WebKit sem as SPIs: nenhuma aba nem serviço tem PID; só o app é medido.
+        let tabs = ids(2);
+        let input = SampleInput {
+            app_pid: 1,
+            tabs: tabs
+                .iter()
+                .map(|id| (*id, ProcessLookup::Unsupported))
+                .collect(),
+            live_panel: None,
+            shared_services: vec![],
+        };
+        let snap = attribute(&input, sizes);
+        assert!(snap.tabs.values().all(|r| matches!(
+            r,
+            TabMemory::Unavailable {
+                reason: UnavailableReason::Unsupported
+            }
+        )));
+        assert_eq!(snap.app.total_bytes, 80 * MB);
+        assert_eq!(snap.app.unmeasured, 0, "sem PID não é falha de medição");
+        assert_eq!(snap.app.unassociated_tabs, 2);
+        assert!(!snap.app.shared_services_reported);
+        assert_eq!(
+            app_summary(&snap.app),
+            "Memória medida do Idle Hub: 80 MiB — soma dos processos medidos: abas 0 MiB, \
+             rede e GPU não informados pelo WebKit, app 80 MiB; \
+             2 aba(s) sem processo associado ficaram fora"
+        );
     }
 
     #[test]

@@ -14,11 +14,11 @@ Cada aba de jogo ativa mostra a memória física do processo WebContent que a re
 
 | Onde | O que aparece |
 | --- | --- |
-| Rodapé da barra lateral expandida (conta selecionada) | 2ª linha “estado · RAM 412 MiB · jogo”. O jogo trunca primeiro; o estado encurta antes da RAM (#273 § 8.7). Dica: origem do valor e total do app. |
+| Rodapé da barra lateral expandida (conta selecionada) | 2ª linha “estado · RAM 412 MiB · jogo”. O jogo trunca primeiro; o estado encurta antes da RAM (#273 § 8.7). Dica: origem do valor e memória medida do app. |
 | Cabeçalho do quadro da Grade | “RAM 412 MiB” junto ao ⤢ em quadros com ≥ 300 pt. Sem espaço para etiqueta de estado e RAM, a RAM sai primeiro. |
 | Linhas da lista e contas do trilho | Valor acessível (“ativa, atalho Comando 1, memória 412 MiB”) e dica (“… · RAM 412 MiB” + origem). |
-| Total “n ativas” da barra lateral | Dica e ajuda acessível: “Memória total do Idle Hub: … — abas …, serviços compartilhados (rede e GPU) …, app …”. |
-| Socket de controle (`status.memory`) | Leituras por aba, total do app e custo da amostragem. |
+| Total “n ativas” da barra lateral | Dica e ajuda acessível: “Memória medida do Idle Hub: … — soma dos processos medidos: abas …, serviços compartilhados (rede e GPU, quando informados) …, app …”, com o que ficou de fora (§ 2). |
+| Socket de controle (`status.memory`) | Leituras por aba, memória medida do app (com `unmeasured`, `unassociated_tabs` e `shared_services_reported`) e custo da amostragem. |
 
 Leituras especiais:
 
@@ -38,7 +38,10 @@ Leituras especiais:
 - painel de lives: o WebContent que não é de nenhuma aba entra só no total;
 - rede e GPU: entram no total como serviços compartilhados, nunca na leitura de uma aba;
 - app: o próprio processo entra no total;
-- o total soma cada processo uma vez, e processos sem medição ficam de fora e são contados.
+- o total soma cada processo **medido** uma vez. Por isso o resumo diz “Memória medida do Idle Hub … soma dos processos medidos”, não “total”, e informa o que ficou de fora:
+  - “n aba(s) sem processo associado ficaram fora”: aba sem PID, seja porque o WebKit não tem o seletor, seja porque a aba está sem processo;
+  - “n processo(s) sem medição ficaram fora”: PID conhecido, mas o sistema recusou a medição;
+  - “rede e GPU não informados pelo WebKit”: nenhum serviço compartilhado tem PID. Se só um dos dois for informado, o resumo diz “rede e GPU, quando informados”, porque a ausência de um deles não é detectável.
 
 **Amostragem.** A amostra roda a cada 5 s, com tolerância de 1 s, no laço principal. Só ali as WebViews podem ser lidas. Ela só lê PIDs e faz uma chamada de sistema por processo, sem recarregar ou tocar as páginas. A RAM é atualizada no lugar:
 
@@ -90,7 +93,7 @@ As outras abas variaram só o que o jogo variou sozinho no intervalo.
 - [grade 860, barra compacta](2026-12-16-memoria-por-aba/grade-4-estreita-compacta.png)
 - [Foco com o rodapé](2026-12-16-memoria-por-aba/foco-rodape-larga.png)
 
-**Total do app** (exemplo da execução): “Memória total do Idle Hub: 809 MiB — abas 677 MiB, serviços compartilhados (rede e GPU) 87 MiB, app 45 MiB”. O script confere que `tabs_bytes` é a soma das abas e que o total é a soma das quatro partes.
+**Memória medida do app** (exemplo da execução): “Memória medida do Idle Hub: 808 MiB — soma dos processos medidos: abas 676 MiB, serviços compartilhados (rede e GPU, quando informados) 87 MiB, app 45 MiB”. O script confere o início do texto, que `tabs_bytes` é a soma das abas e que o total é a soma das quatro partes. O caso sem associação (WebKit sem os seletores: nenhuma aba nem serviço com PID, só o app medido) está nos testes unitários (`webkit_without_selectors_says_what_the_sum_leaves_out`).
 
 **Fechar uma aba.** Depois de `close_session`, o status não tem mais a leitura da aba fechada, já na resposta. A linha dela (“Encerrada”) não tem RAM na dica nem no valor acessível, e as outras três continuam com as próprias leituras.
 
@@ -122,7 +125,7 @@ Com a Grade e a barra expandida, o script leu a árvore de acessibilidade real d
 AXButton | Farm 1 | ativa, atalho Comando 1, memória 91 MiB | Farm 1 — Ativa · ⌘1 · RAM 91 MiB / RAM 91 MiB — memória física do processo WebContent 44275, só desta aba
 AXGroup  | Quadro 2: Farm 2 | ativa, memória 91 MiB, selecionado |
 AXButton | Farm 2, Evolve | ativa, atalho ⌘2, memória 91 MiB | Farm 2 — Evolve · Ativa · ⌘2. Duplo clique para focar / RAM 91 MiB — …
-AXStaticText (total) | ajuda: Memória total do Idle Hub: 299 MiB — abas 182 MiB, serviços compartilhados (rede e GPU) 75 MiB, app 43 MiB
+AXStaticText (total) | ajuda: Memória medida do Idle Hub: 299 MiB — soma dos processos medidos: abas 179 MiB, serviços compartilhados (rede e GPU, quando informados) 77 MiB, app 43 MiB
 ```
 
 Com a barra compacta: `AXButton | Farm 1, Evolve | ativa, memória 107 MiB`. A seleção continua no fim do valor (“…, selecionada” e “…, selecionado”), como as suítes #275 e #276 esperam. A ordem de leitura com o VoiceOver ligado não foi conferida de ouvido nesta execução.
@@ -148,7 +151,7 @@ Em `app/`, Rust 1.100.1:
 ```sh
 cargo fmt --check                                   # ok
 cargo clippy --all-targets --locked -- -D warnings  # ok
-cargo test --locked                                 # 104 passed (9 novos em memory.rs; layout com a peça RAM)
+cargo test --locked                                 # 105 passed (10 novos em memory.rs; layout com a peça RAM)
 cargo build --release --locked                      # ok
 python3 scripts/validate_tab_memory.py --bin target/release/idle-hub ...       # passou (3 cenários)
 python3 scripts/validate_focus_grid_frames.py --bin target/release/idle-hub ...  # passou (#276, sem regressão)
@@ -159,7 +162,7 @@ No Mac local, o `cargo build --release` avisa que o `rust-objcopy` do toolchain 
 
 ## 6. Limitações
 
-- **SPIs do WebKit.** `_webProcessIdentifier`, `_networkProcessIdentifier` e `_gpuProcessIdentifier` são privadas. O app confere cada uma em tempo de execução. Se uma versão futura tirar alguma, a aba mostra “RAM —” com o motivo, e o total fica sem aquele serviço. A verificação em execução foi só no macOS 26.6. A CI (macos-15) roda os testes unitários, não a interface. No macOS 14, versão mínima do app, a leitura não foi verificada; o caminho de fallback é o mesmo.
+- **SPIs do WebKit e macOS 14.** `_webProcessIdentifier`, `_networkProcessIdentifier` e `_gpuProcessIdentifier` são privadas. O app confere cada uma com `respondsToSelector:` antes de chamar. Sem o seletor, a aba mostra “RAM —” (“o WebKit desta versão do macOS não informa o processo da aba”), e o resumo diz que ela e os serviços ficaram fora da soma medida. A verificação em execução foi só no macOS 26.6. A CI (macos-15) roda só os testes unitários, não a interface. **O macOS 14, versão mínima do app, não foi validado em execução:** a presença dos seletores ali não foi conferida, e o comportamento esperado sem eles é o fallback acima, coberto por teste unitário.
 - **Processo compartilhado.** Não foi reproduzido no app real. Cada sessão tem o próprio `WKWebsiteDataStore`, o painel de lives também, e o WebKit não divide WebContent entre stores diferentes. A atribuição e os rótulos estão cobertos por testes unitários (`memory.rs`), e a interface usa as mesmas funções de texto.
 - **O que a leitura da aba não inclui.** Rede e GPU servem todas as abas e não são divididos entre elas. Ficam só no total, e a dica deixa isso explícito. Outros processos auxiliares que a WebView não informa ficam fora do total.
 - **Grandeza.** `phys_footprint` é a memória suja do processo, incluindo a comprimida, como no Monitor de Atividade. Não é RSS. Memória de GPU compartilhada não entra.
