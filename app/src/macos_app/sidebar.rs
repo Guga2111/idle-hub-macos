@@ -11,11 +11,14 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSBox, NSButton, NSControlSize, NSFont, NSFontWeightBold, NSFontWeightMedium,
-    NSFontWeightRegular, NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSPopUpButton, NSScrollView, NSScroller, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
+    NSAccessibility, NSApplication, NSBox, NSButton, NSControlSize, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
+    NSScrollView, NSScroller, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -133,13 +136,6 @@ impl SidebarData {
             .map(|idx| format!("⌘{}", idx + 1))
     }
 
-    fn group_name(&self, group_id: Uuid) -> &str {
-        self.groups
-            .iter()
-            .find(|g| g.group.id == group_id)
-            .map_or("Jogo", |g| g.group.name.as_str())
-    }
-
     fn find_account(&self, account_id: Uuid) -> Option<(&GameGroupView, &AccountProfile)> {
         self.groups.iter().find_map(|g| {
             g.accounts
@@ -151,7 +147,10 @@ impl SidebarData {
 }
 
 /// Etiqueta de estado da linha: texto e se é de atenção (vermelha) ou reconexão (âmbar).
-fn session_tag(account: &AccountProfile, health: &SessionHealthSnapshot) -> Option<(String, bool)> {
+pub(super) fn session_tag(
+    account: &AccountProfile,
+    health: &SessionHealthSnapshot,
+) -> Option<(String, bool)> {
     if !account.is_active {
         return None;
     }
@@ -1595,12 +1594,20 @@ impl AppDelegate {
                 MainOverlay::Login => ("Cofre de login".to_string(), "Idle Hub".to_string()),
                 MainOverlay::None => match self.ivars().view_mode.get() {
                     ViewMode::Grid => {
-                        let count = self.ivars().grid_slot_account_ids.borrow().len();
-                        let group = data
-                            .current_group
-                            .map(|id| data.group_name(id).to_string())
-                            .unwrap_or_default();
-                        (format!("Grade · {count} sessões"), group)
+                        // Os jogos dos quadros, na ordem da Grade: com até 4 sessões ela
+                        // mistura jogos, e o subtítulo não pode citar só o grupo atual.
+                        let ids = self.ivars().grid_slot_account_ids.borrow().clone();
+                        let mut games: Vec<&str> = Vec::new();
+                        for (group, _) in ids.iter().filter_map(|id| data.find_account(*id)) {
+                            if !games.contains(&group.group.name.as_str()) {
+                                games.push(&group.group.name);
+                            }
+                        }
+                        let count = match ids.len() {
+                            1 => "1 sessão".to_string(),
+                            n => format!("{n} sessões"),
+                        };
+                        (format!("Grade · {count}"), games.join(" · "))
                     }
                     ViewMode::Focus => {
                         match data.selected_id.and_then(|id| data.find_account(id)) {
@@ -1677,7 +1684,7 @@ impl AppDelegate {
     }
 
     /// Liga a ordem de Tab: barra superior → lista → rodapé ou trilho → barra superior.
-    fn link_key_views(&self) {
+    pub(super) fn link_key_views(&self) {
         let Some(tb) = self.ivars().top_bar_controls.get() else {
             return;
         };
@@ -1698,6 +1705,15 @@ impl AppDelegate {
             if self.sidebar_state().mode != SidebarMode::Hidden {
                 chain.extend(sb.key_views.borrow().iter().cloned());
             }
+        }
+        // Na Grade, o ⤢ de cada quadro, na ordem dos quadros (o quadro em si não recebe foco).
+        if let Some(tiles) = self.ivars().grid_tiles.get() {
+            chain.extend(
+                tiles
+                    .iter()
+                    .map(|tile| as_view(&tile.focus_button))
+                    .filter(|view| !view.isHiddenOrHasHiddenAncestor()),
+            );
         }
         for pair in chain.windows(2) {
             unsafe { pair[0].setNextKeyView(Some(&pair[1])) };
@@ -1748,6 +1764,13 @@ impl AppDelegate {
                 }
             }
         }
+        for (slot, tile) in self.ivars().grid_tiles.get()?.iter().enumerate() {
+            for part in ["focus", "select"] {
+                if tile.named_part(part).is_some_and(|view| matches(&view)) {
+                    return Some(format!("grid:{slot}:{part}"));
+                }
+            }
+        }
         None
     }
 
@@ -1780,6 +1803,13 @@ impl AppDelegate {
         // `{kind}:{uuid}:{part}`, por exemplo `group:…:select` ou `account:…:close`.
         let mut pieces = name.splitn(3, ':');
         let (kind, id, part) = (pieces.next()?, pieces.next()?, pieces.next()?);
+        // `grid:{posição}:focus` ou `grid:{posição}:select`: o ⤢ e o cabeçalho do quadro.
+        if kind == "grid" {
+            return self.ivars().grid_tiles.get().and_then(|tiles| {
+                let tile = tiles.get(id.parse::<usize>().ok()?)?;
+                tile.named_part(part)
+            });
+        }
         let id = Uuid::parse_str(id).ok()?;
         self.ivars()
             .sidebar_rows
@@ -1808,6 +1838,64 @@ impl AppDelegate {
         }
         unsafe { button.performClick(None) };
         Ok(())
+    }
+
+    /// Põe o foco do teclado no controle nomeado; devolve se o AppKit o aceitou.
+    pub(super) fn focus_chrome_control(&self, name: &str) -> Result<bool, String> {
+        let view = self
+            .named_chrome_control(name)
+            .ok_or_else(|| format!("controle '{name}' não encontrado"))?;
+        let window = view
+            .window()
+            .ok_or_else(|| format!("controle '{name}' fora da janela"))?;
+        window.makeKeyWindow();
+        Ok(window.makeFirstResponder(Some(&view)) && theme::is_first_responder(&view, &window))
+    }
+
+    /// Enfileira cliques reais do mouse no centro do controle, para passar pelo hit-testing e
+    /// pelo rastreamento do botão como um clique do usuário. Devolve o ponto e se o hit-testing
+    /// da janela chega ao controle (nada por cima dele).
+    pub(super) fn post_pointer_click(&self, name: &str, click_count: u8) -> Result<Value, String> {
+        let mtm = MainThreadMarker::from(self);
+        let view = self
+            .named_chrome_control(name)
+            .ok_or_else(|| format!("controle '{name}' não encontrado"))?;
+        if view.isHiddenOrHasHiddenAncestor() {
+            return Err(format!("controle '{name}' está oculto"));
+        }
+        let window = view
+            .window()
+            .ok_or_else(|| format!("controle '{name}' fora da janela"))?;
+        let bounds = view.bounds();
+        let point = view.convertPoint_toView(bounds.mid(), None);
+        let hit = window
+            .contentView()
+            .and_then(|content| content.hitTest(point))
+            .is_some_and(|hit| hit.isDescendantOf(&view));
+        if !hit {
+            return Err(format!("outro view cobre o centro de '{name}'"));
+        }
+        window.makeKeyWindow();
+        let app = NSApplication::sharedApplication(mtm);
+        let timestamp = NSProcessInfo::processInfo().systemUptime();
+        for count in 1..=click_count.max(1) {
+            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind,
+                    point,
+                    NSEventModifierFlags::empty(),
+                    timestamp,
+                    window.windowNumber(),
+                    None,
+                    0,
+                    isize::from(count),
+                    if kind == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
+                )
+                .ok_or("falha ao construir NSEvent de mouse")?;
+                app.postEvent_atStart(&event, false);
+            }
+        }
+        Ok(json!({ "point": { "x": point.x, "y": point.y }, "click_count": click_count }))
     }
 
     /// Controle que mantém o foco do teclado depois de alternar o estado da barra lateral.

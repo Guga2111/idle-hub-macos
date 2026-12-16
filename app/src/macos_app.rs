@@ -15,9 +15,9 @@ use objc2_app_kit::{
     NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
-    NSSecureTextField, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView, NSSecureTextField,
+    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
     NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
@@ -73,10 +73,13 @@ use crate::recovery::{
 };
 use crate::topidle::{validate_topidle_link, TOPIDLE_RANKING_URL};
 
+#[path = "macos_app/grid.rs"]
+mod grid;
 #[path = "macos_app/sidebar.rs"]
 mod sidebar;
 #[path = "macos_app/theme.rs"]
 mod theme;
+use grid::{GridTileControls, TileInfo};
 use sidebar::{SidebarControls, SidebarRowRecord, TopBarControls};
 
 use theme::{ButtonStyle, GRID_GAP, GRID_PADDING, GRID_TILE_BORDER_INSET, GRID_TILE_HEADER_HEIGHT};
@@ -354,15 +357,6 @@ struct CatalogUiState {
     refreshing: bool,
     /// Resultado da última tentativa; `None` antes da primeira resposta.
     freshness: Option<CatalogFreshness>,
-}
-
-struct GridTileControls {
-    container: Retained<NSBox>,
-    header_bar: Retained<NSBox>,
-    divider: Retained<NSBox>,
-    select_button: Retained<NSButton>,
-    shortcut_label: Retained<NSTextField>,
-    focus_button: Retained<NSButton>,
 }
 
 struct NewTabControls {
@@ -971,7 +965,7 @@ define_class!(
             if let Some(obj) = sender {
                 let tag: isize = unsafe { msg_send![obj, tag] };
                 if tag >= 0 {
-                    let _ = self.select_grid_tile(tag as usize, false);
+                    self.grid_header_clicked(tag as usize);
                 }
             }
         }
@@ -2143,9 +2137,7 @@ impl AppDelegate {
 
         let mut grid_tiles = Vec::with_capacity(MAX_GRID_TILES);
         for slot in 0..MAX_GRID_TILES {
-            let tile = self.build_grid_tile_controls(mtm, slot);
-            game_container.addSubview(&tile.container);
-            grid_tiles.push(tile);
+            grid_tiles.push(self.build_grid_tile_controls(mtm, slot, &game_container));
         }
 
         main_area.addSubview(&game_container);
@@ -2567,108 +2559,6 @@ impl AppDelegate {
         controls
             .browser_button
             .setBezelColor(offer_browser.then_some(&*accent));
-    }
-
-    fn build_grid_tile_controls(
-        &self,
-        mtm: MainThreadMarker,
-        slot_index: usize,
-    ) -> GridTileControls {
-        let initial_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 240.0));
-        let container = make_custom_box(
-            mtm,
-            initial_frame,
-            &theme::GAME_PLACEHOLDER.color(),
-            theme::GRID_TILE_RADIUS,
-        );
-        container.setContentViewMargins(NSSize::ZERO);
-        container.setBorderWidth(GRID_TILE_BORDER_INSET);
-        container.setBorderColor(&theme::TILE_BORDER.border());
-        container.setHidden(true);
-
-        let header_bar = make_custom_box(
-            mtm,
-            NSRect::new(
-                NSPoint::new(0.0, initial_frame.size.height - GRID_TILE_HEADER_HEIGHT),
-                NSSize::new(initial_frame.size.width, GRID_TILE_HEADER_HEIGHT),
-            ),
-            &theme::TILE_HEADER.color(),
-            theme::GRID_TILE_RADIUS,
-        );
-        let divider = make_custom_box(
-            mtm,
-            NSRect::new(
-                NSPoint::ZERO,
-                NSSize::new(initial_frame.size.width, theme::DIVIDER_WIDTH),
-            ),
-            &theme::SEPARATOR.border(),
-            0.0,
-        );
-        divider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        header_bar.setContentViewMargins(NSSize::ZERO);
-        header_bar.addSubview(&divider);
-
-        let select_button = self.make_button(
-            mtm,
-            "",
-            NSRect::new(NSPoint::new(8.0, 3.0), NSSize::new(180.0, 22.0)),
-            sel!(selectGridTile:),
-            slot_index as isize,
-        );
-        select_button.setBordered(false);
-        select_button.setAlignment(NSTextAlignment::Left);
-        select_button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        let title_font = unsafe {
-            NSFont::systemFontOfSize_weight(theme::CONTROL_TEXT_SIZE, NSFontWeightMedium)
-        };
-        select_button.setFont(Some(&title_font));
-        select_button.setToolTip(Some(ns_string!("Selecionar esta conta na grade")));
-        header_bar.addSubview(&select_button);
-
-        let shortcut_text = format!("⌘{}", slot_index + 1);
-        let shortcut_label = make_label(
-            mtm,
-            &shortcut_text,
-            NSRect::new(NSPoint::new(190.0, 5.0), NSSize::new(28.0, 18.0)),
-            &*unsafe {
-                NSFont::monospacedDigitSystemFontOfSize_weight(
-                    theme::SMALL_TEXT_SIZE,
-                    NSFontWeightMedium,
-                )
-            },
-            &theme::KEYCAP_TEXT.color(),
-        );
-        shortcut_label.setAlignment(NSTextAlignment::Right);
-        header_bar.addSubview(&shortcut_label);
-
-        let focus_button = self.make_chrome_button(
-            mtm,
-            "",
-            NSRect::new(NSPoint::new(224.0, 3.0), NSSize::new(66.0, 22.0)),
-            ButtonStyle::Borderless,
-            sel!(focusGridTile:),
-            slot_index as isize,
-        );
-        focus_button.set_symbol(
-            "arrow.up.left.and.arrow.down.right",
-            "Focar conta",
-            13.0,
-            unsafe { NSFontWeightRegular },
-        );
-        focus_button.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
-        focus_button.setToolTip(Some(ns_string!("Abrir esta conta em visão de foco")));
-        header_bar.addSubview(&focus_button);
-
-        container.addSubview(&header_bar);
-
-        GridTileControls {
-            container,
-            header_bar,
-            divider,
-            select_button,
-            shortcut_label,
-            focus_button: Retained::into_super(focus_button),
-        }
     }
 
     fn build_new_tab_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> NewTabControls {
@@ -6786,7 +6676,7 @@ impl AppDelegate {
             game_container.setHidden(true);
             grid_backdrop.setHidden(true);
             for tile in grid_tiles {
-                tile.container.setHidden(true);
+                tile.hide();
             }
             for entry in webviews.values() {
                 entry.webview.setHidden(true);
@@ -6800,11 +6690,12 @@ impl AppDelegate {
             ViewMode::Focus => {
                 grid_backdrop.setHidden(true);
                 for tile in grid_tiles {
-                    tile.container.setHidden(true);
+                    tile.hide();
                 }
                 let full_bounds = game_container.bounds();
                 for (id, entry) in webviews.iter() {
                     entry.webview.setFrame(full_bounds);
+                    grid::round_game_corners(&entry.webview, false);
                     entry.webview.setHidden(visibility_plan.is_hidden(*id));
                 }
             }
@@ -6812,10 +6703,8 @@ impl AppDelegate {
                 let window_is_visible = window_state == WindowState::Visible;
                 grid_backdrop.setHidden(!window_is_visible);
 
-                let group_names: HashMap<Uuid, String> = groups
-                    .iter()
-                    .map(|g| (g.group.id, g.group.name.clone()))
-                    .collect();
+                let groups_by_id: HashMap<Uuid, &crate::model::GameGroup> =
+                    groups.iter().map(|g| (g.group.id, &g.group)).collect();
                 let accounts_by_id: HashMap<Uuid, &AccountProfile> =
                     active_accounts.iter().map(|acc| (acc.id, acc)).collect();
 
@@ -6838,131 +6727,45 @@ impl AppDelegate {
                 }
 
                 for (slot_idx, tile) in grid_tiles.iter().enumerate() {
-                    if let (Some(&acc_id), Some(geom)) =
-                        (grid_ids.get(slot_idx), geoms.get(slot_idx))
-                    {
-                        let is_selected = selected_id == Some(acc_id);
-                        let health = self.ivars().recovery.borrow().health_snapshot(acc_id);
-                        let tile_ns_rect = to_ns_rect(geom.tile_frame);
-                        tile.container.setFrame(tile_ns_rect);
-                        tile.container.setHidden(!window_is_visible);
-
-                        if is_selected {
-                            tile.container.setBorderWidth(theme::FOCUS_WIDTH);
-                            tile.container.setBorderColor(&theme::ACCENT.color());
-                        } else {
-                            tile.container.setBorderWidth(GRID_TILE_BORDER_INSET);
-                            tile.container.setBorderColor(&theme::TILE_BORDER.border());
-                        }
-                        // O rótulo ⌘N do quadro é o mesmo da barra lateral: só no grupo atual.
-                        let shortcut = shortcut_ids
-                            .iter()
-                            .position(|id| *id == acc_id)
-                            .map(|idx| format!("⌘{}", idx + 1));
-                        tile.shortcut_label
-                            .setStringValue(&NSString::from_str(shortcut.as_deref().unwrap_or("")));
-                        tile.shortcut_label.setHidden(shortcut.is_none());
-                        tile.shortcut_label.setTextColor(Some(
-                            &if is_selected {
-                                theme::ACCENT_TEXT
-                            } else {
-                                theme::KEYCAP_TEXT
-                            }
-                            .color(),
-                        ));
-
-                        let header_bounds = tile
-                            .container
-                            .contentView()
-                            .map_or(tile.container.bounds(), |view| view.bounds());
-                        let tile_w = header_bounds.size.width;
-                        let tile_h = header_bounds.size.height;
-                        tile.header_bar.setFrame(NSRect::new(
-                            NSPoint::new(0.0, (tile_h - GRID_TILE_HEADER_HEIGHT).max(0.0)),
-                            NSSize::new(tile_w, GRID_TILE_HEADER_HEIGHT),
-                        ));
-
-                        let focus_w = 56.0;
-                        let shortcut_w = 26.0;
-                        let title_w = (tile_w - focus_w - shortcut_w - 22.0).max(40.0);
-                        tile.select_button.setFrame(NSRect::new(
-                            NSPoint::new(8.0, 3.0),
-                            NSSize::new(title_w, 22.0),
-                        ));
-                        tile.shortcut_label.setFrame(NSRect::new(
-                            NSPoint::new(8.0 + title_w + 2.0, 5.0),
-                            NSSize::new(shortcut_w, 18.0),
-                        ));
-                        tile.focus_button.setFrame(NSRect::new(
-                            NSPoint::new(tile_w - focus_w - 6.0, 3.0),
-                            NSSize::new(focus_w, 22.0),
-                        ));
-
-                        let mark = if is_selected { "✓ " } else { "" };
-                        let status_tag = match &health.state {
-                            SessionHealthState::Reconnecting {
-                                attempt,
-                                max_attempts,
-                                ..
-                            } => format!(" · ↻{attempt}/{max_attempts}"),
-                            SessionHealthState::AttentionRequired {
-                                kind: AttentionKind::LoginRequired,
-                                ..
-                            } => " · Login".to_string(),
-                            SessionHealthState::AttentionRequired {
-                                kind: AttentionKind::ReconnectExhausted,
-                                ..
-                            } => " · Atenção".to_string(),
-                            _ => String::new(),
-                        };
-                        let label = if let Some(acc) = accounts_by_id.get(&acc_id) {
-                            let game_name = group_names
-                                .get(&acc.group_id)
-                                .map(String::as_str)
-                                .unwrap_or("Jogo");
-                            format!("{mark}{game_name} · {}{status_tag}", acc.account_name)
-                        } else {
-                            format!("{mark}Conta {}{status_tag}", slot_idx + 1)
-                        };
-                        tile.select_button.setTitle(&NSString::from_str(&label));
-                        theme::set_session_symbol(&tile.select_button, &health.state);
-                        if let Some(account) = accounts_by_id.get(&acc_id) {
-                            let focus_label = format!("Focar {}", account.account_name);
-                            tile.focus_button
-                                .setAccessibilityLabel(Some(&NSString::from_str(&focus_label)));
-                        }
-                        tile.select_button.setAccessibilityValueDescription(Some(
-                            &NSString::from_str(&health.display_label),
-                        ));
-                        tile.select_button.setAccessibilitySelected(is_selected);
-                        let title_font = if is_selected {
-                            unsafe {
-                                NSFont::systemFontOfSize_weight(
-                                    theme::CONTROL_TEXT_SIZE,
-                                    NSFontWeightSemibold,
-                                )
-                            }
-                        } else {
-                            unsafe {
-                                NSFont::systemFontOfSize_weight(
-                                    theme::CONTROL_TEXT_SIZE,
-                                    NSFontWeightMedium,
-                                )
-                            }
-                        };
-                        tile.select_button.setFont(Some(&title_font));
-                        theme::title_color(&tile.select_button, theme::TEXT);
-
-                        if let Some(entry) = webviews.get(&acc_id) {
-                            entry.webview.setFrame(to_ns_rect(geom.webview_frame));
-                            entry.webview.setHidden(visibility_plan.is_hidden(acc_id));
-                        }
-                    } else {
-                        tile.container.setHidden(true);
+                    let placed = grid_ids.get(slot_idx).and_then(|acc_id| {
+                        Some((*acc_id, geoms.get(slot_idx)?, *accounts_by_id.get(acc_id)?))
+                    });
+                    let Some((acc_id, geom, account)) = placed else {
+                        tile.hide();
+                        continue;
+                    };
+                    let group = groups_by_id.get(&account.group_id);
+                    let health = self.ivars().recovery.borrow().health_snapshot(acc_id);
+                    // O rótulo ⌘N do quadro é o mesmo da barra lateral: só no grupo atual.
+                    let shortcut = shortcut_ids
+                        .iter()
+                        .position(|id| *id == acc_id)
+                        .map(|idx| format!("⌘{}", idx + 1));
+                    self.layout_grid_tile(
+                        tile,
+                        geom,
+                        &TileInfo {
+                            slot_index: slot_idx,
+                            account,
+                            game_name: group.map_or("Jogo", |g| g.name.as_str()),
+                            group_key: group.map_or("", |g| g.group_key.as_str()),
+                            selected: selected_id == Some(acc_id),
+                            shortcut,
+                            health: &health,
+                        },
+                        window_is_visible,
+                    );
+                    if let Some(entry) = webviews.get(&acc_id) {
+                        entry.webview.setFrame(to_ns_rect(geom.webview_frame));
+                        grid::round_game_corners(&entry.webview, true);
+                        entry.webview.setHidden(visibility_plan.is_hidden(acc_id));
                     }
                 }
             }
         }
+        drop(webviews);
+        // Os ⤢ visíveis entram na ordem de Tab depois da barra lateral.
+        self.link_key_views();
     }
 
     /// Divide a área à direita da sidebar entre jogos e painel de lives.
@@ -7142,33 +6945,7 @@ impl AppDelegate {
             return Err("janela indisponível".into());
         };
         let app = NSApplication::sharedApplication(mtm);
-
-        let mut flags = NSEventModifierFlags::empty();
-        for m in modifiers {
-            match m.trim().to_ascii_lowercase().as_str() {
-                "command" | "cmd" | "super" => flags |= NSEventModifierFlags::Command,
-                "shift" => flags |= NSEventModifierFlags::Shift,
-                "option" | "alt" => flags |= NSEventModifierFlags::Option,
-                "control" | "ctrl" => flags |= NSEventModifierFlags::Control,
-                other => return Err(format!("modificador de teclado inválido '{other}'")),
-            }
-        }
-
-        let ns_chars = NSString::from_str(key);
-        let key_code = macos_keycode_for_key(key);
-        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,
-            NSPoint::new(0.0, 0.0),
-            flags,
-            0.0,
-            window.windowNumber(),
-            None,
-            &ns_chars,
-            &ns_chars,
-            false,
-            key_code,
-        )
-        .ok_or_else(|| "falha ao construir NSEvent de teclado".to_string())?;
+        let event = key_event(window, NSEventType::KeyDown, key, modifiers)?;
 
         self.ivars().defer_quit_terminate.set(true);
         let handled_by_menu = app
@@ -7182,6 +6959,19 @@ impl AppDelegate {
         };
         self.ivars().defer_quit_terminate.set(false);
         Ok(handled)
+    }
+
+    /// Põe na fila do app as teclas reais (keyDown e keyUp): passam pelos atalhos do menu e
+    /// depois pelo first responder, como uma tecla do usuário. A resposta sai antes.
+    fn post_key(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+        let mtm = MainThreadMarker::from(self);
+        let window = self.ivars().window.get().ok_or("janela indisponível")?;
+        let app = NSApplication::sharedApplication(mtm);
+        window.makeKeyWindow();
+        for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            app.postEvent_atStart(&*key_event(window, kind, key, modifiers)?, false);
+        }
+        Ok(())
     }
 
     fn close_window_to_menu_bar(&self) {
@@ -7850,6 +7640,38 @@ impl AppDelegate {
                     let _ = envelope.reply_tx.send(ControlResponse::err(err));
                 }
             },
+            ControlCommand::PostKey { key, modifiers } => match self.post_key(&key, &modifiers) {
+                Ok(()) => {
+                    let _ = envelope
+                        .reply_tx
+                        .send(ControlResponse::ok(json!({ "queued": true })));
+                }
+                Err(err) => {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                }
+            },
+            ControlCommand::FocusControl { control } => match self.focus_chrome_control(&control) {
+                Ok(accepted) => {
+                    let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                        "accepted": accepted,
+                        "first_responder": self.describe_first_responder(),
+                    })));
+                }
+                Err(err) => {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                }
+            },
+            ControlCommand::PointerClick {
+                control,
+                click_count,
+            } => match self.post_pointer_click(&control, click_count) {
+                Ok(target) => {
+                    let _ = envelope.reply_tx.send(ControlResponse::ok(target));
+                }
+                Err(err) => {
+                    let _ = envelope.reply_tx.send(ControlResponse::err(err));
+                }
+            },
             ControlCommand::ResizeWindow { width, height } => {
                 if let Some(window) = self.ivars().window.get() {
                     window.setContentSize(NSSize::new(width, height));
@@ -8212,16 +8034,15 @@ impl AppDelegate {
                         let tile = tiles.get(idx)?;
                         let tile_frame = tile.container.frame();
                         let wv_frame = webviews.get(acc_id).map(|w| w.webview.frame());
-                        Some(json!({
-                            "slot_index": idx,
-                            "account_id": acc_id.to_string(),
-                            "selected": selected_id == Some(*acc_id),
-                            "hidden": tile.container.isHidden(),
-                            "shortcut_label": (!tile.shortcut_label.isHidden())
-                                .then(|| tile.shortcut_label.stringValue().to_string()),
-                            "tile_frame": ns_rect_to_json(tile_frame),
-                            "webview_frame": wv_frame.map(ns_rect_to_json),
-                        }))
+                        let mut entry = tile.status_json();
+                        let fields = entry.as_object_mut()?;
+                        fields.insert("slot_index".into(), json!(idx));
+                        fields.insert("account_id".into(), json!(acc_id.to_string()));
+                        fields.insert("selected".into(), json!(selected_id == Some(*acc_id)));
+                        fields.insert("hidden".into(), json!(tile.container.isHidden()));
+                        fields.insert("tile_frame".into(), ns_rect_to_json(tile_frame));
+                        fields.insert("webview_frame".into(), json!(wv_frame.map(ns_rect_to_json)));
+                        Some(entry)
                     })
                     .collect()
             })
@@ -8295,6 +8116,18 @@ impl AppDelegate {
             "recent_events": recent_events,
             "sidebar_groups": groups_json,
         });
+        // Identificador da janela no servidor de janelas (capturas com `screencapture -l`).
+        status["window_number"] = json!(self.ivars().window.get().map(|w| w.windowNumber()));
+        // Se alguma parte da janela aparece na tela; coberta, o WebKit reporta `hidden`.
+        status["window_on_screen"] = json!(self.ivars().window.get().map(|w| w
+            .occlusionState()
+            .contains(objc2_app_kit::NSWindowOcclusionState::Visible)));
+        // Área dos jogos (coordenadas dos quadros da Grade e das WebViews).
+        status["grid_area"] = json!(self
+            .ivars()
+            .game_container
+            .get()
+            .map(|view| ns_rect_to_json(view.bounds())));
         // Fora do `json!` acima: o objeto já está no limite de recursão da macro.
         status["live_panel"] = live_panel_json;
         status["sidebar"] = self.sidebar_status_json();
@@ -8406,6 +8239,38 @@ fn ns_rect_to_json(rect: NSRect) -> Value {
     })
 }
 
+fn key_event(
+    window: &NSWindow,
+    kind: NSEventType,
+    key: &str,
+    modifiers: &[String],
+) -> Result<Retained<NSEvent>, String> {
+    let mut flags = NSEventModifierFlags::empty();
+    for m in modifiers {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "command" | "cmd" | "super" => flags |= NSEventModifierFlags::Command,
+            "shift" => flags |= NSEventModifierFlags::Shift,
+            "option" | "alt" => flags |= NSEventModifierFlags::Option,
+            "control" | "ctrl" => flags |= NSEventModifierFlags::Control,
+            other => return Err(format!("modificador de teclado inválido '{other}'")),
+        }
+    }
+    let ns_chars = NSString::from_str(key);
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        kind,
+        NSPoint::new(0.0, 0.0),
+        flags,
+        NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        &ns_chars,
+        &ns_chars,
+        false,
+        macos_keycode_for_key(key),
+    )
+    .ok_or_else(|| "falha ao construir NSEvent de teclado".to_string())
+}
+
 fn macos_keycode_for_key(key: &str) -> u16 {
     match key.to_ascii_lowercase().as_str() {
         "a" => 0,
@@ -8428,6 +8293,7 @@ fn macos_keycode_for_key(key: &str) -> u16 {
         "\u{1b}" => 53,
         "\r" => 36,
         "\t" => 48,
+        " " => 49,
         _ => 0,
     }
 }

@@ -14,6 +14,10 @@ use crate::config::WindowState;
 use crate::login_vault::GameLoginDraft;
 use crate::model::ViewMode;
 
+fn single_click() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
@@ -86,6 +90,25 @@ pub enum ControlCommand {
     /// (`top_bar.sidebar`, `sidebar.compact`, `rail.expand`, `group:<id>:select`…).
     ClickControl {
         control: String,
+    },
+    /// Põe na fila do app uma tecla real (keyDown e keyUp), entregue como a do usuário:
+    /// atalhos do menu primeiro, depois o first responder.
+    PostKey {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Torna o controle nomeado o first responder; `accepted` diz se o AppKit aceitou.
+    FocusControl {
+        control: String,
+    },
+    /// Põe na fila do app cliques reais do mouse no centro de um controle nomeado, como em
+    /// `ClickControl`; o AppKit decide o alvo pelo hit-testing. `click_count = 2` é o duplo
+    /// clique. A resposta sai antes de os eventos serem tratados: consulte o status depois.
+    PointerClick {
+        control: String,
+        #[serde(default = "single_click")]
+        click_count: u8,
     },
     /// Redimensiona a área de conteúdo da janela (o AppKit respeita o tamanho mínimo).
     ResizeWindow {
@@ -385,6 +408,34 @@ mod tests {
         assert!(matches!(
             focus_tile,
             ControlCommand::FocusGridTile { slot_index: 2 }
+        ));
+
+        let double_click: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"pointer_click","control":"grid:1:select","click_count":2}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            double_click,
+            ControlCommand::PointerClick { ref control, click_count: 2 } if control == "grid:1:select"
+        ));
+        let single: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"pointer_click","control":"grid:0:focus"}"#).unwrap();
+        assert!(matches!(
+            single,
+            ControlCommand::PointerClick { click_count: 1, .. }
+        ));
+
+        let space: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"post_key","key":" "}"#).unwrap();
+        assert!(matches!(
+            space,
+            ControlCommand::PostKey { ref key, ref modifiers } if key == " " && modifiers.is_empty()
+        ));
+        let focus_control: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"focus_control","control":"grid:0:focus"}"#).unwrap();
+        assert!(matches!(
+            focus_control,
+            ControlCommand::FocusControl { ref control } if control == "grid:0:focus"
         ));
 
         let advance_kv: ControlCommand =
