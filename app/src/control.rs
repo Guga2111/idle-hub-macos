@@ -62,9 +62,21 @@ pub enum ControlCommand {
         value: Option<String>,
     },
     OpenLivePanel,
-    /// Simula colar o link no painel de lives e clicar em **Assistir**.
+    /// Simula colar o link no painel de lives e clicar em **Abrir canal** (a
+    /// página completa do canal, com chat, no painel). Com `in_browser`, é o
+    /// ⌘+clique: o canal vai para o navegador padrão (com
+    /// `--capture-browser-url-for-testing`, só registra o link).
+    OpenLiveChannelPage {
+        url: String,
+        #[serde(default)]
+        in_browser: bool,
+    },
+    /// Simula colar o link no painel de lives e clicar em **Assistir** (só o
+    /// player); `in_browser` é o ⌘+clique.
     PlayLiveChannel {
         url: String,
+        #[serde(default)]
+        in_browser: bool,
     },
     /// Simula colar o link no painel de lives e clicar em **Abrir no navegador**.
     OpenLiveInBrowser {
@@ -563,6 +575,44 @@ mod tests {
             serde_json::from_str::<ControlCommand>(r#"{"cmd":"open_web_panel_in_browser"}"#)
                 .unwrap(),
             ControlCommand::OpenWebPanelInBrowser
+        ));
+        match serde_json::from_str::<ControlCommand>(
+            r#"{"cmd":"open_live_channel_page","url":"https://kick.com/xqc"}"#,
+        )
+        .unwrap()
+        {
+            ControlCommand::OpenLiveChannelPage { url, in_browser } => {
+                assert_eq!(url, "https://kick.com/xqc");
+                assert!(!in_browser, "o clique simples abre no painel");
+            }
+            other => panic!("esperava OpenLiveChannelPage, obtido {other:?}"),
+        }
+        assert!(matches!(
+            serde_json::from_str::<ControlCommand>(
+                r#"{"cmd":"open_live_channel_page","url":"https://kick.com/xqc","in_browser":true}"#,
+            )
+            .unwrap(),
+            ControlCommand::OpenLiveChannelPage {
+                in_browser: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ControlCommand>(
+                r#"{"cmd":"play_live_channel","url":"https://www.twitch.tv/gaules"}"#,
+            )
+            .unwrap(),
+            ControlCommand::PlayLiveChannel {
+                in_browser: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ControlCommand>(
+                r#"{"cmd":"open_live_in_browser","url":"https://www.twitch.tv/gaules"}"#,
+            )
+            .unwrap(),
+            ControlCommand::OpenLiveInBrowser { .. }
         ));
         match serde_json::from_str::<ControlCommand>(
             r#"{"cmd":"web_panel_cookie_for_testing","name":"idle_hub_e2e","value":"1"}"#,

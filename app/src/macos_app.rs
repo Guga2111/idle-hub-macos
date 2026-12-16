@@ -107,7 +107,7 @@ const CONCEALED_PASTEBOARD_TYPE: &str = "org.nspasteboard.ConcealedType";
 const LIVE_PANEL_HEADER_HEIGHT: f64 = 150.0;
 const LIVE_PANEL_TITLE: &str = "Lives · Twitch e Kick";
 const LIVE_PANEL_IDLE_MESSAGE: &str =
-    "Cole o link de um canal e clique em Assistir. Nada é reproduzido antes disso.";
+    "Cole o link de um canal e clique em Abrir canal (com chat) ou Assistir (só o player). Nada toca antes disso.";
 const SIGKILL_NUM: i32 = 9;
 
 #[link(name = "System", kind = "dylib")]
@@ -197,49 +197,71 @@ struct LivePanelControls {
     panel: Retained<SidePanelView>,
     title_label: Retained<NSTextField>,
     url_field: Retained<NSTextField>,
+    channel_button: Retained<NSButton>,
+    play_button: Retained<NSButton>,
     browser_button: Retained<NSButton>,
+    close_button: Retained<NSButton>,
     status_label: Retained<NSTextField>,
     body: Retained<NSView>,
     placeholder_label: Retained<NSTextField>,
 }
 
+/// O que o painel mostra de um canal ao vivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveView {
+    /// Página oficial completa, com o chat: a ação principal (**Abrir canal**).
+    Page,
+    /// Só o player (**Assistir**).
+    Player,
+}
+
 /// Página exibida no painel lateral.
 enum PanelPage {
-    Live(LiveChannel),
+    /// Página oficial completa do canal, com o chat (**Abrir canal**).
+    LivePage(LiveChannel),
+    /// Só o player do canal (**Assistir**).
+    LivePlayer(LiveChannel),
     /// Página pública do TopIdle (votação de um jogo ou ranking mensal). `url` já
     /// passou por [`validate_topidle_link`]: HTTPS, host oficial, sem dado de conta.
-    TopIdle {
-        url: String,
-        title: String,
-    },
+    TopIdle { url: String, title: String },
 }
 
 impl PanelPage {
-    fn site(&self) -> PanelSite {
+    fn live_channel(&self) -> Option<&LiveChannel> {
         match self {
-            Self::Live(channel) => PanelSite::Live(channel.service()),
-            Self::TopIdle { .. } => PanelSite::TopIdle,
+            Self::LivePage(channel) | Self::LivePlayer(channel) => Some(channel),
+            Self::TopIdle { .. } => None,
+        }
+    }
+
+    fn site(&self) -> PanelSite {
+        match self.live_channel() {
+            Some(channel) => PanelSite::Live(channel.service()),
+            None => PanelSite::TopIdle,
         }
     }
 
     fn label(&self) -> String {
         match self {
-            Self::Live(channel) => channel.label(),
+            Self::LivePage(channel) | Self::LivePlayer(channel) => channel.label(),
             Self::TopIdle { title, .. } => format!("TopIdle · {title}"),
         }
     }
 
-    /// Endereço carregado no painel.
+    /// Endereço carregado no painel, sempre construído do canal validado ou do
+    /// link validado do TopIdle.
     fn load_url(&self) -> String {
         match self {
-            Self::Live(channel) => channel.panel_url(),
+            Self::LivePage(channel) => channel.page_url(),
+            Self::LivePlayer(channel) => channel.player_url(),
             Self::TopIdle { url, .. } => url.clone(),
         }
     }
 
     fn kind(&self) -> &'static str {
         match self {
-            Self::Live(_) => "live",
+            Self::LivePage(_) => "live_page",
+            Self::LivePlayer(_) => "live_player",
             Self::TopIdle { .. } => "topidle",
         }
     }
@@ -428,16 +450,15 @@ impl LoginFeedback {
     }
 }
 
-/// Link externo entregue ao navegador padrão (`NSWorkspace`).
-/// Onde um link do TopIdle abre: no painel lateral (clique) ou no navegador
-/// padrão (⌘+clique e **Abrir no navegador**).
+/// Onde um link do TopIdle ou um canal ao vivo abre: no painel lateral (clique)
+/// ou no navegador padrão (⌘+clique e **Abrir no navegador**).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopIdleTarget {
+enum PanelTarget {
     Panel,
     Browser,
 }
 
-impl TopIdleTarget {
+impl PanelTarget {
     fn from_in_browser(in_browser: bool) -> Self {
         if in_browser {
             Self::Browser
@@ -456,7 +477,7 @@ impl TopIdleTarget {
 
 struct OpenedTopIdleLink {
     url: String,
-    target: TopIdleTarget,
+    target: PanelTarget,
     default_browser_app_path: Option<String>,
 }
 
@@ -1448,7 +1469,7 @@ define_class!(
             if let Some(obj) = sender {
                 let tag: isize = unsafe { msg_send![obj, tag] };
                 if let Ok(index) = usize::try_from(tag) {
-                    let target = self.topidle_target_for_click();
+                    let target = self.panel_target_for_click();
                     if let Err(err) = self.vote_on_topidle_from_catalog(index, target) {
                         eprintln!("[idle-hub] votar no TopIdle: {err}");
                     }
@@ -1458,7 +1479,7 @@ define_class!(
 
         #[unsafe(method(openTopIdleRanking:))]
         fn action_open_topidle_ranking(&self, _sender: Option<&AnyObject>) {
-            let target = self.topidle_target_for_click();
+            let target = self.panel_target_for_click();
             if let Err(err) = self.open_topidle_ranking(target) {
                 eprintln!("[idle-hub] ranking do TopIdle: {err}");
             }
@@ -1481,9 +1502,16 @@ define_class!(
             self.close_panel_top_layer();
         }
 
+        #[unsafe(method(openLiveChannelPage:))]
+        fn action_open_live_channel_page(&self, _sender: Option<&AnyObject>) {
+            let target = self.panel_target_for_click();
+            self.show_live_from_field(LiveView::Page, target);
+        }
+
         #[unsafe(method(playLiveChannel:))]
         fn action_play_live_channel(&self, _sender: Option<&AnyObject>) {
-            self.play_live_channel_from_field();
+            let target = self.panel_target_for_click();
+            self.show_live_from_field(LiveView::Player, target);
         }
 
         #[unsafe(method(openLiveInBrowser:))]
@@ -2455,7 +2483,8 @@ impl AppDelegate {
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
         );
 
-        // Cabeçalho: título, link do canal, Assistir, Abrir no navegador e estado
+        // Cabeçalho: título, link do canal, Abrir canal (principal), Assistir (só o
+        // player), Abrir no navegador (secundária) e estado
         let header = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(
@@ -2488,6 +2517,9 @@ impl AppDelegate {
         close_button.setToolTip(Some(ns_string!(
             "Fechar a janela de login aberta ou o painel, liberando a página ou a reprodução (Esc ou ⌘⌥L)"
         )));
+        close_button.setAccessibilityHelp(Some(ns_string!(
+            "Fecha a janela de login aberta ou o painel e libera a página; atalho Esc ou Comando Option L"
+        )));
         close_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         header.addSubview(&close_button);
 
@@ -2497,34 +2529,61 @@ impl AppDelegate {
             NSRect::new(NSPoint::new(14.0, 76.0), NSSize::new(width - 128.0, 26.0)),
         );
         url_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        url_field.setAccessibilityLabel(Some(ns_string!("Link do canal da Twitch ou da Kick")));
+        url_field.setAccessibilityHelp(Some(ns_string!(
+            "Return abre a página do canal, com chat, no painel"
+        )));
         unsafe {
             url_field.setTarget(Some(self));
-            url_field.setAction(Some(sel!(playLiveChannel:)));
+            url_field.setAction(Some(sel!(openLiveChannelPage:)));
         }
         header.addSubview(&url_field);
+
+        let channel_button = self.make_button(
+            mtm,
+            "Abrir canal",
+            NSRect::new(NSPoint::new(width - 108.0, 74.0), NSSize::new(94.0, 30.0)),
+            sel!(openLiveChannelPage:),
+            -1,
+        );
+        channel_button.setToolTip(Some(ns_string!(
+            "Abrir a página do canal, com chat, no painel (login guardado no perfil do painel); ⌘+clique abre no navegador padrão"
+        )));
+        channel_button.setAccessibilityLabel(Some(ns_string!("Abrir canal no painel")));
+        channel_button.setAccessibilityHelp(Some(ns_string!(
+            "Abre a página completa do canal, com chat, ao lado do jogo; com Comando, abre no navegador padrão"
+        )));
+        channel_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        header.addSubview(&channel_button);
 
         let play_button = self.make_button(
             mtm,
             "Assistir",
-            NSRect::new(NSPoint::new(width - 108.0, 74.0), NSSize::new(94.0, 30.0)),
+            NSRect::new(NSPoint::new(14.0, 40.0), NSSize::new(94.0, 28.0)),
             sel!(playLiveChannel:),
             -1,
         );
         play_button.setToolTip(Some(ns_string!(
-            "Carregar a live no painel; a reprodução só começa com este clique"
+            "Carregar só o player da live no painel, sem chat; ⌘+clique abre o canal no navegador padrão"
         )));
-        play_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        play_button.setAccessibilityLabel(Some(ns_string!("Assistir só o player")));
+        play_button.setAccessibilityHelp(Some(ns_string!(
+            "Carrega só o player da live no painel, sem chat; com Comando, abre o canal no navegador padrão"
+        )));
         header.addSubview(&play_button);
 
         let browser_button = self.make_button(
             mtm,
             "Abrir no navegador",
-            NSRect::new(NSPoint::new(14.0, 40.0), NSSize::new(170.0, 28.0)),
+            NSRect::new(NSPoint::new(114.0, 40.0), NSSize::new(170.0, 28.0)),
             sel!(openLiveInBrowser:),
             -1,
         );
         browser_button.setToolTip(Some(ns_string!(
             "Abrir no navegador padrão a página exibida no painel (ou o canal do link)"
+        )));
+        browser_button.setAccessibilityHelp(Some(ns_string!(
+            "Abre no navegador padrão a página exibida no painel ou o canal do link"
         )));
         header.addSubview(&browser_button);
 
@@ -2547,7 +2606,8 @@ impl AppDelegate {
         header.addSubview(&header_sep);
         panel.addSubview(&header);
 
-        // Corpo: aviso enquanto nada é reproduzido; a WKWebView entra aqui após Assistir
+        // Corpo: aviso enquanto nada é carregado; a WKWebView entra aqui após Abrir
+        // canal, Assistir ou um link do TopIdle
         let body = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, body_height)),
@@ -2558,10 +2618,10 @@ impl AppDelegate {
         );
         let placeholder_label = make_wrapping_label(
             mtm,
-            "Aceita links de twitch.tv e kick.com. A votação e o ranking do TopIdle (⌘K) também abrem aqui. O painel usa um perfil próprio, separado das contas de jogo, que guarda o login; fechar o painel encerra a página.",
+            "Aceita links de twitch.tv e kick.com: Abrir canal mostra a página com chat; Assistir, só o player. A votação e o ranking do TopIdle (⌘K) também abrem aqui. O perfil do painel, separado das contas de jogo, guarda o login; fechar o painel encerra a página.",
             NSRect::new(
-                NSPoint::new(24.0, (body_height * 0.5 - 40.0).max(0.0)),
-                NSSize::new(width - 48.0, 80.0),
+                NSPoint::new(24.0, (body_height * 0.5 - 50.0).max(0.0)),
+                NSSize::new(width - 48.0, 100.0),
             ),
             &NSFont::systemFontOfSize(12.0),
             &NSColor::secondaryLabelColor(),
@@ -2576,7 +2636,8 @@ impl AppDelegate {
         panel.addSubview(&body);
 
         unsafe {
-            url_field.setNextKeyView(Some(&play_button));
+            url_field.setNextKeyView(Some(&channel_button));
+            channel_button.setNextKeyView(Some(&play_button));
             play_button.setNextKeyView(Some(&browser_button));
             browser_button.setNextKeyView(Some(&close_button));
             close_button.setNextKeyView(Some(&url_field));
@@ -2587,7 +2648,10 @@ impl AppDelegate {
             panel,
             title_label,
             url_field,
+            channel_button,
+            play_button,
             browser_button,
+            close_button,
             status_label,
             body,
             placeholder_label,
@@ -2623,7 +2687,15 @@ impl AppDelegate {
         self.rebuild_info_panel();
     }
 
-    fn play_live_channel_from_field(&self) {
+    /// **Abrir canal** (`LiveView::Page`) ou **Assistir** (`LiveView::Player`) com o
+    /// link do campo. O painel carrega só URLs construídas do canal validado; com
+    /// `PanelTarget::Browser` (⌘+clique), o canal vai para o navegador padrão.
+    /// As sessões de jogo não são recarregadas.
+    fn show_live_from_field(&self, view: LiveView, target: PanelTarget) {
+        if target == PanelTarget::Browser {
+            self.open_live_channel_in_browser();
+            return;
+        }
         let Some(controls) = self.ivars().live_panel_controls.get() else {
             return;
         };
@@ -2631,8 +2703,11 @@ impl AppDelegate {
             Ok(channel) => {
                 controls
                     .url_field
-                    .setStringValue(&NSString::from_str(&channel.browser_url()));
-                self.start_panel_webview(PanelPage::Live(channel));
+                    .setStringValue(&NSString::from_str(&channel.page_url()));
+                self.start_panel_webview(match view {
+                    LiveView::Page => PanelPage::LivePage(channel),
+                    LiveView::Player => PanelPage::LivePlayer(channel),
+                });
             }
             Err(err) => self.set_live_status(&err.to_string(), LiveStatusTone::Error, false),
         }
@@ -2713,7 +2788,7 @@ impl AppDelegate {
 
         let load_url = page.load_url();
         let title = match &page {
-            PanelPage::Live(_) => LIVE_PANEL_TITLE.to_string(),
+            PanelPage::LivePage(_) | PanelPage::LivePlayer(_) => LIVE_PANEL_TITLE.to_string(),
             PanelPage::TopIdle { .. } => page.label(),
         };
         controls
@@ -2800,7 +2875,9 @@ impl AppDelegate {
             return None;
         }
         if matches!(site, PanelSite::Live(_)) {
-            // Uma janela nova cobriria o player: o link segue no navegador padrão.
+            // Uma janela nova cobriria a página ou o player (o login da Twitch é um
+            // diálogo da página e o da Kick navega no quadro principal): o link
+            // segue no navegador padrão.
             self.open_link_outside_panel(url);
             return None;
         }
@@ -2913,7 +2990,7 @@ impl AppDelegate {
             self.open_live_channel_in_browser();
             return;
         };
-        match self.open_topidle_link(&url, None, TopIdleTarget::Browser) {
+        match self.open_topidle_link(&url, None, PanelTarget::Browser) {
             Ok(_) => self.set_live_status(
                 "Página do TopIdle aberta no navegador padrão.",
                 LiveStatusTone::Info,
@@ -2938,7 +3015,7 @@ impl AppDelegate {
                 return;
             }
         };
-        let (_, opened) = self.open_url_in_default_browser(&channel.browser_url());
+        let (_, opened) = self.open_url_in_default_browser(&channel.page_url());
         if opened {
             self.set_live_status(
                 &format!("{} aberto no navegador padrão.", channel.label()),
@@ -2964,7 +3041,11 @@ impl AppDelegate {
                         && std::ptr::eq(&*session.webview, webview) =>
                 {
                     match &session.page {
-                        PanelPage::Live(channel) => format!(
+                        PanelPage::LivePage(channel) => format!(
+                            "{} no painel, com chat. O login fica salvo no perfil do painel; ⌘+clique ou Abrir no navegador usa o navegador padrão.",
+                            channel.label()
+                        ),
+                        PanelPage::LivePlayer(channel) => format!(
                             "{} no painel. Use os controles do player para pausar ou ajustar o volume.",
                             channel.label()
                         ),
@@ -2984,20 +3065,23 @@ impl AppDelegate {
         if !self.is_panel_main_webview(webview) {
             return;
         }
-        let is_live = {
+        let message = {
             let mut session = self.ivars().panel_session.borrow_mut();
             let Some(session) = session.as_mut() else {
                 return;
             };
             session.load_failed = true;
-            matches!(session.page, PanelPage::Live(_))
-        };
-        let message = if is_live {
-            format!("Reprodução interna indisponível ({reason}). Use Abrir no navegador.")
-        } else {
-            format!(
-                "Não foi possível carregar o TopIdle no painel ({reason}). Use Abrir no navegador."
-            )
+            match session.page {
+                PanelPage::LivePage(_) => format!(
+                    "Não foi possível abrir a página do canal no painel ({reason}). Use Abrir no navegador."
+                ),
+                PanelPage::LivePlayer(_) => format!(
+                    "Reprodução interna indisponível ({reason}). Use Abrir no navegador."
+                ),
+                PanelPage::TopIdle { .. } => format!(
+                    "Não foi possível carregar o TopIdle no painel ({reason}). Use Abrir no navegador."
+                ),
+            }
         };
         self.set_live_status(&message, LiveStatusTone::Error, true);
     }
@@ -6062,9 +6146,9 @@ impl AppDelegate {
         Some(prefill)
     }
 
-    /// ⌘+clique nos botões do TopIdle abre no navegador padrão; o clique simples,
-    /// no painel lateral.
-    fn topidle_target_for_click(&self) -> TopIdleTarget {
+    /// ⌘+clique nos botões do TopIdle e das lives abre no navegador padrão; o
+    /// clique simples, no painel lateral.
+    fn panel_target_for_click(&self) -> PanelTarget {
         let mtm = MainThreadMarker::from(self);
         let command_held = NSApplication::sharedApplication(mtm)
             .currentEvent()
@@ -6074,9 +6158,9 @@ impl AppDelegate {
                     .contains(NSEventModifierFlags::Command)
             });
         if command_held {
-            TopIdleTarget::Browser
+            PanelTarget::Browser
         } else {
-            TopIdleTarget::Panel
+            PanelTarget::Panel
         }
     }
 
@@ -6085,7 +6169,7 @@ impl AppDelegate {
     fn vote_on_topidle_from_catalog(
         &self,
         index: usize,
-        target: TopIdleTarget,
+        target: PanelTarget,
     ) -> Result<OpenedTopIdleLink, String> {
         let (vote_url, game_name) = self
             .ivars()
@@ -6102,7 +6186,7 @@ impl AppDelegate {
         self.open_topidle_link(&vote_url, Some(&format!("Votação de {game_name}")), target)
     }
 
-    fn open_topidle_ranking(&self, target: TopIdleTarget) -> Result<OpenedTopIdleLink, String> {
+    fn open_topidle_ranking(&self, target: PanelTarget) -> Result<OpenedTopIdleLink, String> {
         self.open_topidle_link(TOPIDLE_RANKING_URL, Some("Ranking mensal"), target)
     }
 
@@ -6113,18 +6197,18 @@ impl AppDelegate {
         &self,
         raw: &str,
         title: Option<&str>,
-        target: TopIdleTarget,
+        target: PanelTarget,
     ) -> Result<OpenedTopIdleLink, String> {
         let url = validate_topidle_link(raw).map_err(|err| err.to_string())?;
         let default_browser_app_path = match target {
-            TopIdleTarget::Browser => {
+            PanelTarget::Browser => {
                 let (app_path, opened) = self.open_url_in_default_browser(&url);
                 if !opened {
                     return Err(format!("o navegador padrão não abriu {url}"));
                 }
                 app_path
             }
-            TopIdleTarget::Panel => {
+            PanelTarget::Panel => {
                 self.show_topidle_in_panel(&url, title.unwrap_or("TopIdle"))?;
                 None
             }
@@ -7758,6 +7842,12 @@ impl AppDelegate {
             if matches_view(&panel.url_field) {
                 return "panel_url_field".to_string();
             }
+            if matches_view(&panel.channel_button) {
+                return "panel_channel_button".to_string();
+            }
+            if matches_view(&panel.play_button) {
+                return "panel_play_button".to_string();
+            }
             if matches_view(&panel.browser_button) {
                 return "panel_browser_button".to_string();
             }
@@ -7888,24 +7978,28 @@ impl AppDelegate {
             }
         };
 
-        let mut chain = Vec::new();
-        let start: Retained<NSView> =
-            Retained::into_super(Retained::into_super(nt.url_field.clone()));
-        let mut current = Some(start.clone());
-        for _ in 0..8 {
-            let Some(view) = current else {
-                break;
-            };
-            chain.push(identify(&view));
-            let next = unsafe { view.nextKeyView() };
-            if let Some(ref next_view) = next {
-                if std::ptr::eq((&**next_view) as *const NSView, (&*start) as *const NSView) {
-                    break;
-                }
-            }
-            current = next;
-        }
-        chain
+        describe_key_view_chain(&nt.url_field, identify)
+    }
+
+    /// Ordem do Tab no cabeçalho do painel lateral, a partir do campo do canal.
+    fn describe_live_panel_key_view_chain(&self) -> Vec<String> {
+        let Some(panel) = self.ivars().live_panel_controls.get() else {
+            return Vec::new();
+        };
+        let named: [(&NSView, &str); 5] = [
+            (&panel.url_field, "url_field"),
+            (&panel.channel_button, "channel_button"),
+            (&panel.play_button, "play_button"),
+            (&panel.browser_button, "browser_button"),
+            (&panel.close_button, "close_button"),
+        ];
+        describe_key_view_chain(&panel.url_field, |view| {
+            named
+                .iter()
+                .find(|(candidate, _)| std::ptr::eq(*candidate, view))
+                .map_or("other", |(_, name)| name)
+                .to_string()
+        })
     }
 
     fn collect_main_menu_shortcuts(&self) -> Vec<Value> {
@@ -7985,9 +8079,15 @@ impl AppDelegate {
         }
     }
 
-    /// Preenche o link do painel de lives e aciona **Assistir** (`play`) ou
-    /// **Abrir no navegador**, como o usuário faria.
-    fn run_live_panel_action(&self, url: &str, play: bool) -> ControlResponse {
+    /// Preenche o link do painel de lives e aciona **Abrir canal**, **Assistir**
+    /// (com ⌘ quando `target` é o navegador) ou, sem `view`, **Abrir no
+    /// navegador**, como o usuário faria.
+    fn run_live_panel_action(
+        &self,
+        url: &str,
+        view: Option<LiveView>,
+        target: PanelTarget,
+    ) -> ControlResponse {
         if !self.ivars().showing_live_panel.get() {
             self.open_live_panel();
         }
@@ -7995,10 +8095,9 @@ impl AppDelegate {
             return ControlResponse::err("painel de lives indisponível");
         };
         controls.url_field.setStringValue(&NSString::from_str(url));
-        if play {
-            self.play_live_channel_from_field();
-        } else {
-            self.open_panel_page_in_browser();
+        match view {
+            Some(view) => self.show_live_from_field(view, target),
+            None => self.open_panel_page_in_browser(),
         }
         ControlResponse::ok(json!({
             "live_status": controls.status_label.stringValue().to_string(),
@@ -8068,12 +8167,24 @@ impl AppDelegate {
                     .reply_tx
                     .send(ControlResponse::ok(self.build_status_json()));
             }
-            ControlCommand::PlayLiveChannel { url } => {
-                let reply = self.run_live_panel_action(&url, true);
+            ControlCommand::OpenLiveChannelPage { url, in_browser } => {
+                let reply = self.run_live_panel_action(
+                    &url,
+                    Some(LiveView::Page),
+                    PanelTarget::from_in_browser(in_browser),
+                );
+                let _ = envelope.reply_tx.send(reply);
+            }
+            ControlCommand::PlayLiveChannel { url, in_browser } => {
+                let reply = self.run_live_panel_action(
+                    &url,
+                    Some(LiveView::Player),
+                    PanelTarget::from_in_browser(in_browser),
+                );
                 let _ = envelope.reply_tx.send(reply);
             }
             ControlCommand::OpenLiveInBrowser { url } => {
-                let reply = self.run_live_panel_action(&url, false);
+                let reply = self.run_live_panel_action(&url, None, PanelTarget::Browser);
                 let _ = envelope.reply_tx.send(reply);
             }
             ControlCommand::CloseLivePanel => {
@@ -8150,17 +8261,14 @@ impl AppDelegate {
                 };
                 let result = match index {
                     Some(idx) => self
-                        .vote_on_topidle_from_catalog(
-                            idx,
-                            TopIdleTarget::from_in_browser(in_browser),
-                        )
+                        .vote_on_topidle_from_catalog(idx, PanelTarget::from_in_browser(in_browser))
                         .map_err(|err| format!("jogo '{game_id}': {err}")),
                     None => Err(format!("jogo '{game_id}' não está no catálogo exibido")),
                 };
                 let _ = envelope.reply_tx.send(opened_link_response(result));
             }
             ControlCommand::OpenTopidleRanking { in_browser } => {
-                let result = self.open_topidle_ranking(TopIdleTarget::from_in_browser(in_browser));
+                let result = self.open_topidle_ranking(PanelTarget::from_in_browser(in_browser));
                 let _ = envelope.reply_tx.send(opened_link_response(result));
             }
             ControlCommand::OpenWebPanelInBrowser => {
@@ -8780,7 +8888,9 @@ impl AppDelegate {
                 }
             });
             let channel = session.as_ref().and_then(|s| match &s.page {
-                PanelPage::Live(channel) => Some(channel.label()),
+                PanelPage::LivePage(channel) | PanelPage::LivePlayer(channel) => {
+                    Some(channel.label())
+                }
                 PanelPage::TopIdle { .. } => None,
             });
             let current_url = session.as_ref().and_then(|s| {
@@ -8810,6 +8920,7 @@ impl AppDelegate {
                     .map(|controls| controls.status_label.stringValue().to_string()),
                 "data_store_uuid": self.web_panel_data_store_uuid().map(|uuid| uuid.to_string()),
                 "web_pid": web_pid,
+                "key_view_chain": self.describe_live_panel_key_view_chain(),
             })
         };
 
@@ -9004,6 +9115,27 @@ fn key_event(
         macos_keycode_for_key(key),
     )
     .ok_or_else(|| "falha ao construir NSEvent de teclado".to_string())
+}
+
+/// Segue `nextKeyView` a partir de `start` até voltar a ele (no máximo 8 passos).
+fn describe_key_view_chain(start: &NSView, identify: impl Fn(&NSView) -> String) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current: Option<Retained<NSView>> = Some(objc2::Message::retain(start));
+    for _ in 0..8 {
+        let Some(view) = current else {
+            break;
+        };
+        chain.push(identify(&view));
+        let next = unsafe { view.nextKeyView() };
+        if next
+            .as_ref()
+            .is_some_and(|next_view| std::ptr::eq(&**next_view, start))
+        {
+            break;
+        }
+        current = next;
+    }
+    chain
 }
 
 fn macos_keycode_for_key(key: &str) -> u16 {
