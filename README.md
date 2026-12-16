@@ -38,13 +38,15 @@ Consulte o guia completo da release e a matriz de compatibilidade em [`docs/rele
 
 ---
 
-## Principais recursos do MVP
+## Principais recursos
 
 - **Perfis isolados por conta (`WKWebsiteDataStore`):** até **4 sessões simultâneas por jogo**, com cookies, `localStorage` e `IndexedDB` separados e persistentes entre reinícios.
-- **Foco e Grade sem recarregar:** alterne entre foco (`⌘⌥1`) e grade de até 4 quadros (`⌘⌥2` / `⌘G`) mantendo todas as sessões vivas.
+- **Foco e Grade sem recarregar, barra lateral em 3 estados e RAM por aba:** alterne entre foco (`⌘⌥1`) e grade de até 4 quadros (`⌘⌥2` / `⌘G`), alterne a barra lateral entre expandida, compacta (`⌥⌘S`) e oculta (`⌃⌘S`), e acompanhe o consumo de memória física (RAM) por aba e o total medido do app.
 - **Barra de menus e economia de energia:** fechar a janela (`⌘W`) ou minimizar (`⌘M`) mantém as sessões rodando em segundo plano enquanto oculta a renderização de tela para reduzir CPU e energia. **Sair (`⌘Q`)** encerra todas as sessões de forma limpa.
 - **Reconexão automática, histórico e notificações:** recupera quedas de rede e travamentos de `WebContent` com backoff espaçado no mesmo perfil, grava histórico local em SQLite (`⌘Y`), reavalia sessões ao acordar da suspensão e notifica pelo macOS (`UNUserNotificationCenter`) quando tentativas se esgotam ou é preciso fazer login novamente.
-- **Catálogo de jogos (`⌘K`):** lista curada publicada pelo serviço do hub, com nome, categoria, URL oficial e compatibilidade testada. **Adicionar conta** abre a nova aba com a URL oficial e respeita o limite por jogo. A última versão fica no SQLite local e continua consultável sem conexão. Fichas com vínculo ao TopIdle oferecem **Votar no TopIdle**, que abre no navegador padrão o link oficial de votação do jogo (só o identificador do jogo, sem dados da conta), e o catálogo traz o **ranking mensal do TopIdle**.
+- **Catálogo de jogos (`⌘K`) e TopIdle:** lista curada publicada pelo serviço do hub, com nome, categoria, URL oficial e compatibilidade testada. **Adicionar conta** abre a nova aba com a URL oficial e respeita o limite por jogo. A última versão fica no SQLite local e continua consultável sem conexão. Fichas com vínculo verificado (como **Foliary**) oferecem **Votar no TopIdle**, que abre no navegador padrão o link oficial de votação do jogo (só o identificador do jogo, sem dados da conta), e o catálogo traz o **ranking mensal do TopIdle**.
+- **Cofre local de logins (`⌘⇧L`):** salva credenciais de jogos apenas nas Chaves locais do macOS (fora do iCloud e fora do SQLite), exigindo Touch ID ou senha do Mac para revelar ou copiar, com limpeza da área de transferência após 60 s.
+- **Painel lateral de lives (`⌘⌥L`):** reproduz canais da Twitch e da Kick ao lado dos jogos em sessão WebKit não persistente, somente mediante clique em **Assistir**, com opção **Abrir no navegador**.
 
 ---
 
@@ -52,10 +54,11 @@ Consulte o guia completo da release e a matriz de compatibilidade em [`docs/rele
 
 Você pode abrir **qualquer URL HTTPS** pelo botão **`+`** (`⌘T`). Resumo dos jogos validados no MVP:
 
-| Jogo | URL | Status no MVP | Observações |
+| Jogo | URL | Status no catálogo | Observações |
 | --- | --- | --- | --- |
 | **Evolve Idle** | `https://pmotschmann.github.io/Evolve/` | Validado (4 contas simultâneas) | Web Worker ativo na barra de menus, saves independentes persistidos, ~9,3% de 1 núcleo CPU e ~603 MiB RAM com 4 sessões. |
 | **Trimps** | `https://trimps.github.io/` | Validado (4 contas simultâneas) | Perfis isolados, grade 2×2 e restauração completa após reinício. |
+| **Foliary** | `https://foliary.com.br/` | Não testado (vínculo TopIdle verificado) | Ficha verificada no TopIdle com botão **Votar no TopIdle** no catálogo; validação completa de 4 sessões pendente. |
 | **Outros jogos HTTPS** | Qualquer `https://...` | Suportado | Jogos com anti-bot/CAPTCHA rigoroso ou dependentes exclusivamente de `requestAnimationFrame` podem exigir interação manual ou reduzir cadência em segundo plano. |
 
 Detalhes completos em [`docs/release/mvp-dmg.md`](docs/release/mvp-dmg.md).
@@ -113,7 +116,7 @@ cargo build --locked
 
 ## Runbooks operacionais
 
-- [Notas de release e compatibilidade do MVP (`docs/release/mvp-dmg.md`)](docs/release/mvp-dmg.md)
+- [Notas de release e compatibilidade (`docs/release/mvp-dmg.md`)](docs/release/mvp-dmg.md)
 - [Runbook de build, assinatura, notarização e publicação do `.dmg` (`docs/runbooks/release-dmg.md`)](docs/runbooks/release-dmg.md)
 - [Runbook de deploy manual do servidor na VPS (`docs/runbooks/deploy-vps.md`)](docs/runbooks/deploy-vps.md)
 - [Desenho da primeira versão (`docs/plans/2026-12-13-idle-hub-macos-design.md`)](docs/plans/2026-12-13-idle-hub-macos-design.md)
