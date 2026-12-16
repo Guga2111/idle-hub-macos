@@ -252,6 +252,8 @@ struct LoginControls {
     reveal_button: Retained<NSButton>,
     copy_button: Retained<NSButton>,
     delete_button: Retained<NSButton>,
+    close_button: Retained<NSButton>,
+    save_button: Retained<NSButton>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4748,6 +4750,7 @@ impl AppDelegate {
             "Ex.: e-mail ou nome de usuário no jogo",
             NSRect::new(NSPoint::new(24.0, 290.0), NSSize::new(content_w, 28.0)),
         );
+        username_field.setAccessibilityLabel(Some(ns_string!("Usuário ou login")));
         card.addSubview(&username_field);
 
         let password_label = make_label(
@@ -4767,6 +4770,7 @@ impl AppDelegate {
         password_field.setBezeled(true);
         password_field.setDrawsBackground(true);
         password_field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        password_field.setAccessibilityLabel(Some(ns_string!("Senha")));
         card.addSubview(&password_field);
 
         let reveal_button = self.make_button(
@@ -4799,6 +4803,7 @@ impl AppDelegate {
         );
         revealed_label.setSelectable(true);
         revealed_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        revealed_label.setAccessibilityLabel(Some(ns_string!("Senha revelada")));
         revealed_label.setHidden(true);
         card.addSubview(&revealed_label);
 
@@ -4815,6 +4820,7 @@ impl AppDelegate {
             "Ex.: servidor, personagem ou dica de recuperação",
             NSRect::new(NSPoint::new(24.0, 128.0), NSSize::new(content_w, 28.0)),
         );
+        note_field.setAccessibilityLabel(Some(ns_string!("Nota (opcional)")));
         card.addSubview(&note_field);
 
         let feedback_box = make_custom_box(
@@ -4856,6 +4862,7 @@ impl AppDelegate {
             -1,
         );
         close_button.setKeyEquivalent(ns_string!("\u{1b}"));
+        close_button.setAccessibilityHelp(Some(ns_string!("Esc")));
         card.addSubview(&close_button);
 
         let save_button = self.make_button(
@@ -4869,6 +4876,7 @@ impl AppDelegate {
             -1,
         );
         save_button.setKeyEquivalent(ns_string!("\r"));
+        save_button.setAccessibilityHelp(Some(ns_string!("Return")));
         card.addSubview(&save_button);
 
         unsafe {
@@ -4897,6 +4905,8 @@ impl AppDelegate {
             reveal_button,
             copy_button,
             delete_button,
+            close_button,
+            save_button,
         }
     }
 
@@ -6649,10 +6659,15 @@ impl AppDelegate {
         // Fora de vista, o cofre não guarda senha revelada nem autenticação pendente.
         if overlay != MainOverlay::Login && self.ivars().login_account_id.get().is_some() {
             self.reset_login_panel();
-        } else if window_state != WindowState::Visible && self.ivars().login_password_revealed.get()
-        {
-            self.hide_revealed_password();
-            self.sync_login_panel_controls();
+        } else if window_state != WindowState::Visible {
+            if self.ivars().pending_login_auth.borrow().is_some() {
+                self.cancel_pending_login_auth();
+                self.set_login_feedback(None);
+            }
+            if self.ivars().login_password_revealed.get() {
+                self.hide_revealed_password();
+                self.sync_login_panel_controls();
+            }
         }
 
         let visibility_plan = compute_webview_visibility(
@@ -7158,6 +7173,33 @@ impl AppDelegate {
             }
             if matches_view(&hist.reevaluate_button) {
                 return "history_reevaluate_button".to_string();
+            }
+        }
+
+        if let Some(login) = self.ivars().login_controls.get() {
+            if matches_view(&login.username_field) {
+                return "login_username_field".to_string();
+            }
+            if matches_view(&login.password_field) {
+                return "login_password_field".to_string();
+            }
+            if matches_view(&login.reveal_button) {
+                return "login_reveal_button".to_string();
+            }
+            if matches_view(&login.copy_button) {
+                return "login_copy_button".to_string();
+            }
+            if matches_view(&login.note_field) {
+                return "login_note_field".to_string();
+            }
+            if matches_view(&login.delete_button) {
+                return "login_delete_button".to_string();
+            }
+            if matches_view(&login.close_button) {
+                return "login_close_button".to_string();
+            }
+            if matches_view(&login.save_button) {
+                return "login_save_button".to_string();
             }
         }
 
