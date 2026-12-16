@@ -126,3 +126,30 @@ Resultado: **Passou (exit 0)** — 100% das validações da #261 (rejeição HTT
 
 1. **Atalhos AppKit com `Shift` (`⌘⇧W` vs `⌘W`):** no `NSMenuItem` do AppKit, declarar `keyEquivalent = "w"` minúsculo com `Command | Shift` fazia `NSMenu.performKeyEquivalent:` casar `⌘W` na ação *Encerrar sessão atual* antes de alcançar *Fechar janela*. Ajustado para `"W"` e `"Z"` maiúsculos (regra oficial do AppKit) e protegido por teste unitário em `layout.rs`.
 2. **Flush de cookies do `WKWebsiteDataStore` ao encerrar (`Sair` / `⌘Q`):** destruir os `WKWebView`s sem manter referência aos `WKWebsiteDataStore`s antes de `NSApplicationWillTerminateNotification` podia encerrar o processo antes de o `WebKit.Networking` concluir o `fsync` de todos os arquivos `Cookies.binarycookies`. Reter os `WKWebsiteDataStore`s até `NSApplicationWillTerminateNotification` (enquanto as `WKWebView`s são imediatamente paradas e removidas) garantiu 100% de persistência de cookies nos testes #261 e #262 com 0 processos `WebContent` órfãos.
+
+## 4. Tema e controles AppKit (#274)
+
+Base `b991f251b254a8b66d54dfd826da54e68099d81f`, com a [especificação integrada da #273](../design/2026-12-15-foco-grade/especificacao.md). A [paleta e as medidas dos controles](../../app/src/macos_app/theme.rs) usam as aparências Aqua e Dark Aqua. A implementação aplica esses valores à estrutura atual da janela. As próximas tarefas implementam a nova geometria da barra lateral e da Grade.
+
+Em macOS 26.6 (Apple Silicon), com Rust 1.100.1:
+
+```sh
+cd app
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+Formatação e Clippy passaram. Os 85 testes passaram com o socket Unix temporário permitido. O build release foi usado no ensaio gráfico. A validação do binding de `NSUUID` em modo debug rejeita a assinatura de `initWithUUIDBytes:` ao criar um perfil WebKit neste macOS.
+
+O ensaio abriu o binário em subprocessos com `--state-dir` e `--control-socket` temporários, serviços distintos para o vínculo e o cofre, `--skip-activation-for-testing` e o hub em `http://127.0.0.1:9`. A sonda AppKit aplicou Aqua e Dark Aqua à própria janela, leu os atributos de acessibilidade e enviou eventos de teclado e mouse ao controle. As preferências de aparência do macOS ficaram intactas.
+
+| Verificação | Resultado |
+| --- | --- |
+| Aparência e contorno de foco | Fundo `#f6f6f7` em Aqua e `#1c1c1f` em Dark Aqua na mesma janela. Contorno azul visível com o seletor como first responder nas duas aparências. |
+| Rótulos e navegação | O AppKit expôs “Modo de exibição” como `AXRadioGroup`, com “Foco” e “Grade” como `AXRadioButton`. A janela de 860 pt mostrou apenas ícones e preservou os dois rótulos. As setas e o clique mudaram a seleção. A cadeia nativa passou por Nova aba → Modo de exibição → Histórico. A Navegação por Teclado do macOS estava desativada durante a captura, então o encadeamento foi conferido pelas propriedades `nextKeyView` e `previousKeyView`. |
+| Atalhos e sessões | `⌘⌥2`, `⌘⌥1` e `⌘G` alternaram Grade → Foco → Grade com os mesmos `webview_instance_id` (1 e 2) em duas contas do Trimps. `⌘T`, `⌘Y`, `⌘K` e `⌘⌥L` abriram Nova aba, Histórico, Catálogo e Lives. |
+| Valor compartilhado | Uma cópia temporária do código mudou apenas o valor claro de `CONTROL` de `#ffffff` para `#c7e9d3`. Na captura, Nova aba e o segmento ativo mudaram de `#ffffff` para `#cbead6` após a conversão do perfil da captura para sRGB. O segmento inativo manteve `#ededed` nas duas compilações. |
+
+Capturas da janela real. [Aqua com foco](2026-12-15-tema-appkit/foco-claro.png), [Dark Aqua a 860 pt](2026-12-15-tema-appkit/foco-escuro.png) e [Grade com duas WebViews](2026-12-15-tema-appkit/grade-escura.png).
