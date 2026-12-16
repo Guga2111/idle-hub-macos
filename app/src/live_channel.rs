@@ -3,10 +3,10 @@
 //! Toda decisão de confiança sobre o que o painel carrega passa por aqui:
 //! - [`parse_live_channel_link`] aceita somente links HTTPS de hosts oficiais e
 //!   normaliza o canal (minúsculas, sem query/fragmento);
-//! - [`LiveChannel::panel_url`] e [`LiveChannel::browser_url`] constroem as URLs
+//! - [`LiveChannel::page_url`] e [`LiveChannel::player_url`] constroem as URLs
 //!   oficiais a partir do canal validado, nunca a partir do texto digitado;
 //! - [`is_allowed_panel_navigation`] restringe navegações do quadro principal do
-//!   painel ao domínio oficial do serviço carregado.
+//!   painel ao domínio oficial do serviço carregado e aos hosts do login dele.
 
 use std::fmt;
 
@@ -101,6 +101,26 @@ impl LiveService {
         }
     }
 
+    /// Hosts de terceiros que o login do serviço abre no quadro principal da
+    /// página do canal (comparação exata, sem subdomínios). Levantados nos
+    /// pacotes JavaScript públicos dos sites, sem logar:
+    /// - Twitch: o login (usuário e senha, código por e-mail ou 2FA) é um diálogo
+    ///   da própria `www.twitch.tv`, que fala com `passport.twitch.tv` e
+    ///   `id.twitch.tv`, ambos do domínio oficial; não há login social na web.
+    /// - Kick: além de e-mail e senha, o diálogo oferece Google e Apple. O botão
+    ///   faz `POST /socialite/<google|apple>` e leva o quadro principal ao
+    ///   `redirectUrl` devolvido (Laravel Socialite): `accounts.google.com` ou
+    ///   `appleid.apple.com`, que voltam para `kick.com`.
+    ///
+    /// Captchas (Arkose da Twitch, Turnstile da Kick) são subquadros e seguem a
+    /// política de origem do WebKit.
+    fn login_hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::Twitch => &[],
+            Self::Kick => &["accounts.google.com", "appleid.apple.com"],
+        }
+    }
+
     fn owns_host(self, host: &str) -> bool {
         let domain = self.official_domain();
         host == domain
@@ -153,24 +173,24 @@ impl LiveChannel {
         format!("{} · {}", self.service.display_name(), self.channel)
     }
 
-    /// Página oficial do canal, usada em **Abrir no navegador**.
-    pub fn browser_url(&self) -> String {
+    /// Página oficial completa do canal, com o chat: a ação principal **Abrir
+    /// canal** do painel e **Abrir no navegador** (ou ⌘+clique) carregam esta URL.
+    pub fn page_url(&self) -> String {
         match self.service {
             LiveService::Twitch => format!("https://www.twitch.tv/{}", self.channel),
             LiveService::Kick => format!("https://kick.com/{}", self.channel),
         }
     }
 
-    /// Conteúdo carregado no painel após o clique em **Assistir**.
+    /// Só o player, carregado no painel após o clique em **Assistir**.
     ///
     /// - Twitch: player oficial no modo *popout* — a mesma URL que a própria
-    ///   twitch.tv abre em "Player pop-out", com `parent=twitch.tv`. Ele cabe na
-    ///   largura do painel; a página do canal, estreita, mostra só o chat.
+    ///   twitch.tv abre em "Player pop-out", com `parent=twitch.tv`.
     /// - Kick: player oficial de incorporação (`player.kick.com/<canal>`).
     ///
     /// O painel só chama esta URL após o clique em **Assistir**, que é o gesto do
     /// usuário que inicia a reprodução (por isso `autoplay=true` na Kick).
-    pub fn panel_url(&self) -> String {
+    pub fn player_url(&self) -> String {
         match self.service {
             LiveService::Twitch => format!(
                 "https://player.twitch.tv/?channel={}&parent=twitch.tv&player=popout",
@@ -314,10 +334,14 @@ pub fn parse_live_channel_link(raw: &str) -> Result<LiveChannel, LiveLinkError> 
 
 /// Decide se o quadro principal do painel pode navegar para `url`.
 ///
-/// Somente HTTPS na porta padrão e no domínio oficial do serviço carregado
-/// (incluindo subdomínios, como `player.kick.com` ou `id.twitch.tv`).
+/// Somente HTTPS na porta padrão, sem credenciais, no domínio oficial do serviço
+/// carregado (incluindo subdomínios, como `player.kick.com` ou `id.twitch.tv`) ou
+/// em um dos hosts do login dele ([`LiveService::login_hosts`]). O resto vai para o
+/// navegador padrão (links do usuário) ou é bloqueado (redirecionamentos e scripts).
 pub fn is_allowed_panel_navigation(service: LiveService, url: &str) -> bool {
-    secure_web_host(url).is_some_and(|host| service.owns_host(&host))
+    secure_web_host(url).is_some_and(|host| {
+        service.owns_host(&host) || service.login_hosts().contains(&host.as_str())
+    })
 }
 
 fn path_segments(url: &Url) -> Vec<&str> {
@@ -378,22 +402,22 @@ mod tests {
     fn builds_official_player_and_page_urls() {
         let twitch = parse("https://twitch.tv/Gaules?foo=bar");
         assert_eq!(
-            twitch.panel_url(),
+            twitch.player_url(),
             "https://player.twitch.tv/?channel=gaules&parent=twitch.tv&player=popout"
         );
-        assert_eq!(twitch.browser_url(), "https://www.twitch.tv/gaules");
+        assert_eq!(twitch.page_url(), "https://www.twitch.tv/gaules");
         assert_eq!(twitch.label(), "Twitch · gaules");
 
         let kick = parse("https://player.kick.com/XQC?muted=true");
         assert_eq!(
-            kick.panel_url(),
+            kick.player_url(),
             "https://player.kick.com/xqc?autoplay=true"
         );
-        assert_eq!(kick.browser_url(), "https://kick.com/xqc");
+        assert_eq!(kick.page_url(), "https://kick.com/xqc");
         assert_eq!(kick.label(), "Kick · xqc");
 
         for channel in [&twitch, &kick] {
-            for url in [channel.panel_url(), channel.browser_url()] {
+            for url in [channel.player_url(), channel.page_url()] {
                 assert!(
                     is_allowed_panel_navigation(channel.service(), &url),
                     "{url}"
@@ -551,5 +575,84 @@ mod tests {
         assert!(!is_allowed_panel_navigation(Kick, "about:blank"));
         assert!(!is_allowed_panel_navigation(Kick, "javascript:alert(1)"));
         assert!(!is_allowed_panel_navigation(Kick, "not a url"));
+    }
+
+    #[test]
+    fn channel_page_is_built_from_the_validated_channel_only() {
+        // Query, fragmento, caixa e o host do link (m., www., player.) não passam
+        // para a página: ela é sempre a URL oficial do canal normalizado.
+        for (raw, page) in [
+            (
+                "HTTPS://M.TWITCH.TV/Gaules?referrer=raid#chat",
+                "https://www.twitch.tv/gaules",
+            ),
+            (
+                "https://player.twitch.tv/?channel=gaules&parent=evil.example",
+                "https://www.twitch.tv/gaules",
+            ),
+            ("twitch.tv/gaules/", "https://www.twitch.tv/gaules"),
+            (
+                "https://www.kick.com/XQC?redirect=https://evil.example",
+                "https://kick.com/xqc",
+            ),
+            (
+                "https://player.kick.com/xqc?autoplay=false",
+                "https://kick.com/xqc",
+            ),
+        ] {
+            let channel = parse(raw);
+            assert_eq!(channel.page_url(), page, "{raw}");
+            assert!(
+                is_allowed_panel_navigation(channel.service(), &channel.page_url()),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn kick_page_allows_only_its_login_providers() {
+        use LiveService::{Kick, Twitch};
+        for url in [
+            "https://accounts.google.com/o/oauth2/auth?client_id=x&redirect_uri=https://kick.com/socialite/google/callback",
+            "https://accounts.google.com/v3/signin/identifier?continue=x",
+            "https://appleid.apple.com/auth/authorize?client_id=x&response_mode=form_post",
+            "https://ACCOUNTS.GOOGLE.COM./o/oauth2/auth",
+            "https://appleid.apple.com:443/auth/authorize",
+        ] {
+            assert!(is_allowed_panel_navigation(Kick, url), "{url}");
+            // A Twitch não tem login social na web: os mesmos hosts vão para fora.
+            assert!(!is_allowed_panel_navigation(Twitch, url), "{url}");
+        }
+        for url in [
+            "http://accounts.google.com/o/oauth2/auth",
+            "https://accounts.google.com:8443/o/oauth2/auth",
+            "https://user@accounts.google.com/",
+            "https://accounts.google.com.evil.example/",
+            "https://evil.example/?next=https://accounts.google.com/",
+            "https://kick.com@accounts.google.com.evil.example/",
+            "https://mail.google.com/",
+            "https://www.google.com/",
+            "https://google.com/",
+            "https://www.apple.com/",
+            "https://idmsa.apple.com/",
+            "https://evil-appleid.apple.com.example/",
+            "https://www.facebook.com/dialog/oauth",
+            "https://discord.com/oauth2/authorize",
+            "https://www.youtube.com/watch?v=x",
+            "https://x.com/kickstreaming",
+            "https://discord.gg/kick",
+        ] {
+            assert!(!is_allowed_panel_navigation(Kick, url), "{url}");
+            assert!(!is_allowed_panel_navigation(Twitch, url), "{url}");
+        }
+        // Login da Twitch fica no domínio oficial.
+        for url in [
+            "https://www.twitch.tv/login",
+            "https://passport.twitch.tv/login",
+            "https://id.twitch.tv/oauth2/authorize",
+        ] {
+            assert!(is_allowed_panel_navigation(Twitch, url), "{url}");
+            assert!(!is_allowed_panel_navigation(Kick, url), "{url}");
+        }
     }
 }

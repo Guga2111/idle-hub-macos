@@ -1909,6 +1909,8 @@ impl AppDelegate {
         if let Some(panel) = self.ivars().live_panel_controls.get() {
             let view: Option<&NSView> = match name {
                 "panel.url" => Some(&panel.url_field),
+                "panel.channel" => Some(&panel.channel_button),
+                "panel.play" => Some(&panel.play_button),
                 "panel.browser" => Some(&panel.browser_button),
                 _ => None,
             };
