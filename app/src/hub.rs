@@ -5,10 +5,10 @@ use uuid::Uuid;
 
 use crate::catalog::{CatalogFetch, CatalogFreshness, CatalogRefresh, CatalogSnapshot};
 use crate::hub_client::HubApiError;
-use crate::layout::select_grid_account_ids;
+use crate::layout::{select_grid_account_ids, select_shortcut_account_ids};
 use crate::model::{
     AccountProfile, GameGroup, GameGroupView, HubError, NewSessionEvent, NewTabPrefill,
-    SessionEvent, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
+    SessionEvent, SidebarMode, SidebarState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::storage::HubStorage;
 use crate::url_policy::validate_game_url;
@@ -34,7 +34,13 @@ pub struct DeleteAccountOutcome {
 pub struct HubManager {
     storage: HubStorage,
     selected_account_id: Option<Uuid>,
+    /// Grupo atual da barra lateral: acompanha a conta selecionada e pode ser
+    /// escolhido pelo cabeçalho, mesmo sem sessão ativa.
+    current_group_id: Option<Uuid>,
+    /// Última conta selecionada em cada grupo, para voltar a ela ao escolher o grupo.
+    last_selected_by_group: HashMap<Uuid, Uuid>,
     view_mode: ViewMode,
+    sidebar: SidebarState,
 }
 
 impl HubManager {
@@ -52,6 +58,7 @@ impl HubManager {
         let accounts = storage.list_accounts()?;
         let stored_selected = storage.get_selected_account_id()?;
         let view_mode = storage.get_view_mode()?;
+        let sidebar = storage.get_sidebar_state()?;
 
         let resolved_selected = stored_selected
             .filter(|id| accounts.iter().any(|acc| acc.id == *id && acc.is_active))
@@ -61,11 +68,41 @@ impl HubManager {
             storage.set_selected_account_id(resolved_selected)?;
         }
 
-        Ok(Self {
+        let mut hub = Self {
             storage,
-            selected_account_id: resolved_selected,
+            selected_account_id: None,
+            current_group_id: None,
+            last_selected_by_group: HashMap::new(),
             view_mode,
-        })
+            sidebar,
+        };
+        if let Some(account) =
+            resolved_selected.and_then(|id| accounts.into_iter().find(|acc| acc.id == id))
+        {
+            hub.note_selected(&account);
+        }
+        Ok(hub)
+    }
+
+    /// Registra a conta selecionada; o grupo atual passa a ser o dela.
+    fn note_selected(&mut self, account: &AccountProfile) {
+        self.selected_account_id = Some(account.id);
+        self.current_group_id = Some(account.group_id);
+        self.last_selected_by_group
+            .insert(account.group_id, account.id);
+    }
+
+    /// Aplica a conta escolhida depois de encerrar ou excluir a selecionada.
+    fn note_fallback(&mut self, fallback: Option<Uuid>) -> Result<(), HubError> {
+        self.storage.set_selected_account_id(fallback)?;
+        match fallback
+            .map(|id| self.storage.find_account(id))
+            .transpose()?
+        {
+            Some(Some(account)) => self.note_selected(&account),
+            _ => self.selected_account_id = None,
+        }
+        Ok(())
     }
 
     pub fn open_new_tab(
@@ -78,7 +115,7 @@ impl HubManager {
         let (group, account) =
             self.storage
                 .create_account_session(&validated, game_name, account_name)?;
-        self.selected_account_id = Some(account.id);
+        self.note_selected(&account);
         Ok((group, account))
     }
 
@@ -90,21 +127,79 @@ impl HubManager {
 
         if account.is_active {
             self.storage.set_selected_account_id(Some(account.id))?;
-            self.selected_account_id = Some(account.id);
+            self.note_selected(&account);
             Ok(SelectOutcome::Focused(account))
         } else {
             let activated = self.storage.set_account_active(account.id, true)?;
-            self.selected_account_id = Some(activated.id);
+            self.note_selected(&activated);
             Ok(SelectOutcome::Activated(activated))
         }
+    }
+
+    /// Seleciona o grupo pelo cabeçalho. Se a conta em foco já é do grupo, ela fica;
+    /// senão, foca a sessão ativa mais recente do grupo ou a primeira da lista.
+    /// Sem sessão ativa, só o grupo muda. Devolve a conta focada quando ela muda.
+    pub fn select_group(&mut self, group_id: Uuid) -> Result<Option<AccountProfile>, HubError> {
+        if self.storage.find_group(group_id)?.is_none() {
+            return Err(HubError::GroupNotFound(group_id));
+        }
+        self.current_group_id = Some(group_id);
+
+        let active: Vec<AccountProfile> = self
+            .active_accounts()?
+            .into_iter()
+            .filter(|acc| acc.group_id == group_id)
+            .collect();
+        if self
+            .selected_account_id
+            .is_some_and(|id| active.iter().any(|acc| acc.id == id))
+        {
+            return Ok(None);
+        }
+        let remembered = self.last_selected_by_group.get(&group_id).copied();
+        let Some(target) = remembered
+            .and_then(|id| active.iter().find(|acc| acc.id == id))
+            .or_else(|| active.first())
+            .map(|acc| acc.id)
+        else {
+            return Ok(None);
+        };
+        match self.select_account(target)? {
+            SelectOutcome::Focused(acc) | SelectOutcome::Activated(acc) => Ok(Some(acc)),
+        }
+    }
+
+    pub fn current_group_id(&self) -> Option<Uuid> {
+        self.current_group_id
+    }
+
+    /// Destinos de `⌘1`–`⌘4` no grupo atual, na ordem da barra lateral.
+    pub fn shortcut_account_ids(&self) -> Result<Vec<Uuid>, HubError> {
+        let active = self.active_accounts()?;
+        Ok(select_shortcut_account_ids(&active, self.current_group_id))
+    }
+
+    pub fn sidebar_state(&self) -> SidebarState {
+        self.sidebar
+    }
+
+    pub fn set_sidebar_state(&mut self, state: SidebarState) -> Result<SidebarState, HubError> {
+        if self.sidebar != state {
+            self.storage.set_sidebar_state(state)?;
+            self.sidebar = state;
+        }
+        Ok(self.sidebar)
+    }
+
+    pub fn set_sidebar_mode(&mut self, mode: SidebarMode) -> Result<SidebarState, HubError> {
+        self.set_sidebar_state(self.sidebar.with_mode(mode))
     }
 
     pub fn close_session(&mut self, account_id: Uuid) -> Result<CloseSessionOutcome, HubError> {
         let closed = self.storage.set_account_active(account_id, false)?;
         let next_selected = if self.selected_account_id == Some(account_id) {
             let fallback = self.pick_fallback_active(closed.group_id, Some(account_id))?;
-            self.storage.set_selected_account_id(fallback)?;
-            self.selected_account_id = fallback;
+            self.note_fallback(fallback)?;
             fallback
         } else {
             self.selected_account_id
@@ -118,14 +213,25 @@ impl HubManager {
 
     pub fn delete_account(&mut self, account_id: Uuid) -> Result<DeleteAccountOutcome, HubError> {
         let deleted = self.storage.delete_account(account_id)?;
+        if self.last_selected_by_group.get(&deleted.group_id) == Some(&account_id) {
+            self.last_selected_by_group.remove(&deleted.group_id);
+        }
         let next_selected = if self.selected_account_id == Some(account_id) {
             let fallback = self.pick_fallback_active(deleted.group_id, Some(account_id))?;
-            self.storage.set_selected_account_id(fallback)?;
-            self.selected_account_id = fallback;
+            self.note_fallback(fallback)?;
             fallback
         } else {
             self.selected_account_id
         };
+        // O grupo some com a última conta: o atual volta a ser o da conta em foco.
+        if let Some(group_id) = self.current_group_id {
+            if self.storage.find_group(group_id)?.is_none() {
+                self.current_group_id = match self.selected_account_id {
+                    Some(id) => self.storage.find_account(id)?.map(|acc| acc.group_id),
+                    None => None,
+                };
+            }
+        }
 
         Ok(DeleteAccountOutcome {
             deleted_account: deleted,
@@ -297,7 +403,7 @@ impl HubManager {
         &mut self,
         slot_index: usize,
     ) -> Result<Option<AccountProfile>, HubError> {
-        let slots = self.grid_account_ids()?;
+        let slots = self.shortcut_account_ids()?;
         let Some(&account_id) = slots.get(slot_index) else {
             return Ok(None);
         };
@@ -798,6 +904,168 @@ mod tests {
             hub.select_adjacent_account(false).unwrap().unwrap().id,
             b_ids[1]
         );
+    }
+
+    fn open_accounts(hub: &mut HubManager, url: &str, game: &str, count: usize) -> Vec<Uuid> {
+        (1..=count)
+            .map(|idx| {
+                hub.open_new_tab(url, Some(game), Some(&format!("{game} {idx}")))
+                    .unwrap()
+                    .1
+                    .id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selecting_group_focuses_its_latest_or_first_session_and_scopes_shortcuts() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let evolve = open_accounts(
+            &mut hub,
+            "https://pmotschmann.github.io/Evolve/",
+            "Evolve",
+            4,
+        );
+        let trimps = open_accounts(&mut hub, "https://trimps.github.io/", "Trimps", 2);
+        let groups = hub.sidebar_groups().unwrap();
+        let (group_a, group_b) = (groups[0].group.id, groups[1].group.id);
+
+        // A última conta aberta (Trimps 2) define o grupo atual.
+        assert_eq!(hub.current_group_id(), Some(group_b));
+        assert_eq!(hub.shortcut_account_ids().unwrap(), trimps);
+
+        // Evolve ainda não teve seleção: o cabeçalho foca a primeira sessão ativa.
+        hub.select_account(evolve[2]).unwrap();
+        hub.select_account(trimps[0]).unwrap();
+        let focused = hub.select_group(group_a).unwrap().unwrap();
+        assert_eq!(
+            focused.id, evolve[2],
+            "volta à sessão mais recente do grupo"
+        );
+        assert_eq!(hub.selected_account_id(), Some(evolve[2]));
+        assert_eq!(hub.current_group_id(), Some(group_a));
+        assert_eq!(hub.shortcut_account_ids().unwrap(), evolve);
+
+        // Clicar no grupo da conta em foco não troca a conta.
+        assert!(hub.select_group(group_a).unwrap().is_none());
+        assert_eq!(hub.selected_account_id(), Some(evolve[2]));
+
+        // Voltar a Trimps restaura Trimps 1, e ⌘1–⌘4 não alcançam Evolve.
+        assert_eq!(hub.select_group(group_b).unwrap().unwrap().id, trimps[0]);
+        assert_eq!(
+            hub.select_account_by_slot(1).unwrap().unwrap().id,
+            trimps[1]
+        );
+        assert!(hub.select_account_by_slot(2).unwrap().is_none());
+        assert!(hub.select_account_by_slot(3).unwrap().is_none());
+        assert_eq!(hub.selected_account_id(), Some(trimps[1]));
+
+        // Sessão lembrada encerrada: cai na primeira ativa do grupo.
+        hub.close_session(evolve[2]).unwrap();
+        assert_eq!(hub.select_group(group_a).unwrap().unwrap().id, evolve[0]);
+
+        let unknown = Uuid::new_v4();
+        assert_eq!(
+            hub.select_group(unknown).unwrap_err(),
+            HubError::GroupNotFound(unknown)
+        );
+        assert_eq!(hub.current_group_id(), Some(group_a));
+    }
+
+    #[test]
+    fn group_without_sessions_is_selectable_and_leaves_shortcuts_empty() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let evolve = open_accounts(
+            &mut hub,
+            "https://pmotschmann.github.io/Evolve/",
+            "Evolve",
+            1,
+        );
+        let trimps = open_accounts(&mut hub, "https://trimps.github.io/", "Trimps", 1);
+        let group_a = hub.sidebar_groups().unwrap()[0].group.id;
+        hub.close_session(evolve[0]).unwrap();
+        assert_eq!(hub.selected_account_id(), Some(trimps[0]));
+
+        assert!(hub.select_group(group_a).unwrap().is_none());
+        assert_eq!(hub.current_group_id(), Some(group_a));
+        assert_eq!(hub.selected_account_id(), Some(trimps[0]));
+        assert!(hub.shortcut_account_ids().unwrap().is_empty());
+        assert!(hub.select_account_by_slot(0).unwrap().is_none());
+        assert_eq!(hub.selected_account_id(), Some(trimps[0]));
+
+        // Reabrir uma conta do grupo volta a dar destino aos números.
+        hub.select_account(evolve[0]).unwrap();
+        assert_eq!(hub.shortcut_account_ids().unwrap(), evolve);
+
+        // Excluir a última conta do grupo atual devolve o grupo à conta em foco.
+        hub.select_group(group_a).unwrap();
+        hub.close_session(evolve[0]).unwrap();
+        hub.delete_account(evolve[0]).unwrap();
+        assert_eq!(
+            hub.current_group_id(),
+            Some(hub.sidebar_groups().unwrap()[0].group.id)
+        );
+        assert_eq!(hub.shortcut_account_ids().unwrap(), trimps);
+    }
+
+    #[test]
+    fn two_games_with_four_sessions_fill_grid_but_number_only_current_group() {
+        let mut hub = HubManager::open_in_memory().unwrap();
+        let evolve = open_accounts(
+            &mut hub,
+            "https://pmotschmann.github.io/Evolve/",
+            "Evolve",
+            2,
+        );
+        let trimps = open_accounts(&mut hub, "https://trimps.github.io/", "Trimps", 2);
+
+        hub.select_account(evolve[1]).unwrap();
+        let grid = hub.grid_account_ids().unwrap();
+        assert_eq!(grid, [evolve.clone(), trimps.clone()].concat());
+        assert_eq!(hub.shortcut_account_ids().unwrap(), evolve);
+        // A posição 3 da Grade é Trimps 1, mas ⌘3 fica sem ação no grupo Evolve.
+        assert!(hub.select_account_by_slot(2).unwrap().is_none());
+        assert_eq!(hub.selected_account_id(), Some(evolve[1]));
+        assert_eq!(
+            hub.select_account_by_slot(0).unwrap().unwrap().id,
+            evolve[0]
+        );
+        // A Grade continua com as mesmas 4 sessões na mesma ordem.
+        assert_eq!(hub.grid_account_ids().unwrap(), grid);
+    }
+
+    #[test]
+    fn sidebar_state_persists_and_restores_selected_group() {
+        let (dir, db_path) = temp_db_path("sidebar-state");
+        let trimps = {
+            let mut hub = HubManager::open(&db_path).unwrap();
+            assert_eq!(hub.sidebar_state(), SidebarState::default());
+            open_accounts(
+                &mut hub,
+                "https://pmotschmann.github.io/Evolve/",
+                "Evolve",
+                1,
+            );
+            let trimps = open_accounts(&mut hub, "https://trimps.github.io/", "Trimps", 2);
+            hub.select_account(trimps[1]).unwrap();
+            let compact = hub.sidebar_state().toggle_compact();
+            hub.set_sidebar_state(compact).unwrap();
+            hub.set_sidebar_state(compact.toggle_hidden()).unwrap();
+            trimps
+        };
+
+        let mut reopened = HubManager::open(&db_path).unwrap();
+        let state = reopened.sidebar_state();
+        assert_eq!(state.mode, SidebarMode::Hidden);
+        assert_eq!(state.last_visible, SidebarMode::Compact);
+        assert_eq!(state.toggle_hidden().mode, SidebarMode::Compact);
+        assert_eq!(reopened.shortcut_account_ids().unwrap(), trimps);
+        assert_eq!(
+            reopened.set_sidebar_mode(SidebarMode::Expanded).unwrap(),
+            SidebarState::new(SidebarMode::Expanded, SidebarMode::Expanded)
+        );
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

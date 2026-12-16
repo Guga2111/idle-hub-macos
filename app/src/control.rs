@@ -74,6 +74,24 @@ pub enum ControlCommand {
         mode: String,
     },
     ToggleViewMode,
+    /// Seleciona o grupo como o clique no cabeçalho da barra lateral.
+    SelectGroup {
+        group_id: String,
+    },
+    /// `expanded`, `compact` ou `hidden`.
+    SetSidebarMode {
+        mode: String,
+    },
+    /// Clica um controle visível da barra lateral ou superior pelo nome
+    /// (`top_bar.sidebar`, `sidebar.compact`, `rail.expand`, `group:<id>:select`…).
+    ClickControl {
+        control: String,
+    },
+    /// Redimensiona a área de conteúdo da janela (o AppKit respeita o tamanho mínimo).
+    ResizeWindow {
+        width: f64,
+        height: f64,
+    },
     SelectGridTile {
         slot_index: usize,
     },

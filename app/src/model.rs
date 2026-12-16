@@ -42,6 +42,89 @@ impl ViewMode {
     }
 }
 
+/// Estado da barra lateral (#273 § 8.1): lista completa, trilho de 56 pt ou oculta.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMode {
+    #[default]
+    Expanded,
+    Compact,
+    Hidden,
+}
+
+impl SidebarMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Compact => "compact",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "expanded" | "expandida" => Ok(Self::Expanded),
+            "compact" | "compacta" | "trilho" => Ok(Self::Compact),
+            "hidden" | "oculta" | "recolhida" => Ok(Self::Hidden),
+            other => Err(format!(
+                "estado da barra lateral inválido '{other}'; use expanded, compact ou hidden"
+            )),
+        }
+    }
+}
+
+/// Estado atual da barra lateral e o último estado visível, para onde `⌃⌘S` volta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarState {
+    pub mode: SidebarMode,
+    pub last_visible: SidebarMode,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        Self::new(SidebarMode::Expanded, SidebarMode::Expanded)
+    }
+}
+
+impl SidebarState {
+    /// `last_visible` nunca é `Hidden`; um valor inválido volta para `Expanded`.
+    pub fn new(mode: SidebarMode, last_visible: SidebarMode) -> Self {
+        let last_visible = match (mode, last_visible) {
+            (SidebarMode::Expanded | SidebarMode::Compact, _) => mode,
+            (SidebarMode::Hidden, SidebarMode::Hidden) => SidebarMode::Expanded,
+            (SidebarMode::Hidden, visible) => visible,
+        };
+        Self { mode, last_visible }
+    }
+
+    pub fn with_mode(self, mode: SidebarMode) -> Self {
+        Self::new(mode, self.last_visible)
+    }
+
+    /// `⌥⌘S` e o botão do rodapé ou do trilho: alterna entre expandida e compacta.
+    /// Com a barra oculta, mostra o estado visível oposto ao último.
+    pub fn toggle_compact(self) -> Self {
+        let visible = if self.mode == SidebarMode::Hidden {
+            self.last_visible
+        } else {
+            self.mode
+        };
+        self.with_mode(match visible {
+            SidebarMode::Compact => SidebarMode::Expanded,
+            _ => SidebarMode::Compact,
+        })
+    }
+
+    /// `⌃⌘S` e o botão da barra de ferramentas: oculta ou volta ao último estado visível.
+    pub fn toggle_hidden(self) -> Self {
+        if self.mode == SidebarMode::Hidden {
+            self.with_mode(self.last_visible)
+        } else {
+            self.with_mode(SidebarMode::Hidden)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameGroup {
     pub id: Uuid,
@@ -307,5 +390,42 @@ pub fn sanitize_optional_label(raw: Option<&str>) -> Option<String> {
         None
     } else {
         Some(final_trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod sidebar_state_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_toggles_remember_last_visible_state() {
+        let expanded = SidebarState::default();
+        let compact = expanded.toggle_compact();
+        assert_eq!(compact.mode, SidebarMode::Compact);
+        assert_eq!(compact.toggle_compact().mode, SidebarMode::Expanded);
+
+        let hidden = compact.toggle_hidden();
+        assert_eq!(hidden.mode, SidebarMode::Hidden);
+        assert_eq!(hidden.last_visible, SidebarMode::Compact);
+        assert_eq!(hidden.toggle_hidden(), compact);
+        // ⌥⌘S com a barra oculta mostra o estado visível oposto ao último.
+        assert_eq!(hidden.toggle_compact().mode, SidebarMode::Expanded);
+        assert_eq!(
+            expanded.toggle_hidden().toggle_compact().mode,
+            SidebarMode::Compact
+        );
+
+        assert_eq!(
+            SidebarState::new(SidebarMode::Hidden, SidebarMode::Hidden).last_visible,
+            SidebarMode::Expanded
+        );
+        for mode in [
+            SidebarMode::Expanded,
+            SidebarMode::Compact,
+            SidebarMode::Hidden,
+        ] {
+            assert_eq!(SidebarMode::parse(mode.as_str()), Ok(mode));
+        }
+        assert!(SidebarMode::parse("lateral").is_err());
     }
 }

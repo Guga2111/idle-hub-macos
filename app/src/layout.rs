@@ -4,9 +4,70 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::WindowState;
-use crate::model::{AccountProfile, ViewMode};
+use crate::model::{AccountProfile, SidebarMode, ViewMode};
 
 pub const MAX_GRID_TILES: usize = 4;
+/// `⌘1`–`⌘4`: posições numéricas do grupo atual.
+pub const ACCOUNT_SHORTCUT_SLOTS: usize = 4;
+
+/// Larguras da barra lateral (#273 § 8.1).
+pub const SIDEBAR_EXPANDED_WIDTH: f64 = 244.0;
+pub const SIDEBAR_EXPANDED_NARROW_WIDTH: f64 = 220.0;
+/// Abaixo desta largura de janela, a barra expandida usa 220 pt.
+pub const SIDEBAR_NARROW_WINDOW_WIDTH: f64 = 1000.0;
+pub const SIDEBAR_RAIL_WIDTH: f64 = 56.0;
+
+/// Largura da barra lateral para o estado e a largura atual da janela.
+pub fn sidebar_width(mode: SidebarMode, window_width: f64) -> f64 {
+    match mode {
+        SidebarMode::Expanded if window_width < SIDEBAR_NARROW_WINDOW_WIDTH => {
+            SIDEBAR_EXPANDED_NARROW_WIDTH
+        }
+        SidebarMode::Expanded => SIDEBAR_EXPANDED_WIDTH,
+        SidebarMode::Compact => SIDEBAR_RAIL_WIDTH,
+        SidebarMode::Hidden => 0.0,
+    }
+}
+
+/// Texto do monograma do jogo: as duas primeiras letras ou dígitos do nome, em maiúsculas.
+pub fn monogram_text(game_name: &str) -> String {
+    let text: String = game_name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if text.is_empty() {
+        "?".to_string()
+    } else {
+        text
+    }
+}
+
+/// Posição da cor do monograma na paleta de 8 (#273): soma dos bytes UTF-8 do domínio mod 8.
+pub fn monogram_palette_index(group_key: &str) -> usize {
+    group_key.bytes().map(usize::from).sum::<usize>() % 8
+}
+
+/// Destinos de `⌘1`–`⌘4`: as sessões ativas do grupo atual, na ordem da barra lateral.
+///
+/// É independente do preenchimento da Grade (`select_grid_account_ids`): com até 4 sessões
+/// no total a Grade mostra jogos diferentes juntos, mas os números só alcançam o grupo atual.
+/// Uma posição sem sessão fica sem destino.
+pub fn select_shortcut_account_ids(
+    active_accounts: &[AccountProfile],
+    current_group_id: Option<Uuid>,
+) -> Vec<Uuid> {
+    let Some(group_id) = current_group_id else {
+        return Vec::new();
+    };
+    active_accounts
+        .iter()
+        .filter(|acc| acc.is_active && acc.group_id == group_id)
+        .take(ACCOUNT_SHORTCUT_SLOTS)
+        .map(|acc| acc.id)
+        .collect()
+}
 
 /// Largura mínima e máxima do painel de lives ao lado da área dos jogos.
 pub const LIVE_PANEL_MIN_WIDTH: f64 = 340.0;
@@ -338,6 +399,8 @@ pub enum ShortcutAction {
     ToggleHistoryPanel,
     ToggleCatalogPanel,
     ToggleLivePanel,
+    ToggleSidebar,
+    ToggleSidebarCompact,
     SelectAccountSlot(usize),
     SelectPreviousAccount,
     SelectNextAccount,
@@ -380,6 +443,13 @@ impl ShortcutModifiers {
         shift: false,
         option: true,
         control: false,
+    };
+
+    pub const CMD_CONTROL: Self = Self {
+        command: true,
+        shift: false,
+        option: false,
+        control: true,
     };
 }
 
@@ -439,6 +509,18 @@ pub const APP_SHORTCUTS: &[ShortcutBinding] = &[
         key: "l",
         modifiers: ShortcutModifiers::CMD_OPTION,
         menu_title: "Painel de lives",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::ToggleSidebar,
+        key: "s",
+        modifiers: ShortcutModifiers::CMD_CONTROL,
+        menu_title: "Mostrar ou ocultar barra lateral",
+    },
+    ShortcutBinding {
+        action: ShortcutAction::ToggleSidebarCompact,
+        key: "s",
+        modifiers: ShortcutModifiers::CMD_OPTION,
+        menu_title: "Compactar ou expandir barra lateral",
     },
     ShortcutBinding {
         action: ShortcutAction::SelectAccountSlot(0),
@@ -817,6 +899,86 @@ mod tests {
             find_shortcut_action("l", ShortcutModifiers::CMD_OPTION),
             Some(ShortcutAction::ToggleLivePanel)
         );
+    }
+
+    #[test]
+    fn shortcut_slots_follow_current_group_and_never_reach_another_game() {
+        let group_a = Uuid::new_v4();
+        let group_b = Uuid::new_v4();
+        let a1 = make_account(group_a, "A1", 0);
+        let a2 = make_account(group_a, "A2", 1);
+        let b1 = make_account(group_b, "B1", 0);
+        let b2 = make_account(group_b, "B2", 1);
+        let mut closed_a = make_account(group_a, "A fechada", 2);
+        closed_a.is_active = false;
+
+        // 2 + 2 sessões: a Grade mostra as 4, mas ⌘1–⌘4 só alcançam o grupo atual.
+        let mixed = vec![a1.clone(), a2.clone(), closed_a, b1.clone(), b2.clone()];
+        let active: Vec<AccountProfile> = mixed.iter().filter(|a| a.is_active).cloned().collect();
+        assert_eq!(
+            select_grid_account_ids(&active, Some(a1.id)),
+            vec![a1.id, a2.id, b1.id, b2.id]
+        );
+        assert_eq!(
+            select_shortcut_account_ids(&mixed, Some(group_a)),
+            vec![a1.id, a2.id]
+        );
+        assert_eq!(
+            select_shortcut_account_ids(&mixed, Some(group_b)),
+            vec![b1.id, b2.id]
+        );
+        assert!(select_shortcut_account_ids(&mixed, None).is_empty());
+        assert!(select_shortcut_account_ids(&mixed, Some(Uuid::new_v4())).is_empty());
+
+        // Grupo com mais de 4 contas salvas: só as 4 primeiras ativas recebem número.
+        let five: Vec<AccountProfile> = (0..5)
+            .map(|idx| make_account(group_a, &format!("A{idx}"), idx))
+            .collect();
+        let ids = select_shortcut_account_ids(&five, Some(group_a));
+        assert_eq!(
+            ids,
+            five[..ACCOUNT_SHORTCUT_SLOTS]
+                .iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn monograms_follow_the_specification_examples() {
+        assert_eq!(monogram_text("Evolve Idle — Universo"), "EV");
+        assert_eq!(monogram_text("Trimps"), "TR");
+        assert_eq!(monogram_text("  é-jogo"), "ÉJ");
+        assert_eq!(monogram_text("—"), "?");
+        // Exemplos da paleta em tokens.json: âmbar (7) e verde-água (6).
+        assert_eq!(monogram_palette_index("pmotschmann.github.io"), 7);
+        assert_eq!(monogram_palette_index("trimps.github.io"), 6);
+    }
+
+    #[test]
+    fn sidebar_width_follows_mode_and_window_width() {
+        assert_eq!(sidebar_width(SidebarMode::Expanded, 1240.0), 244.0);
+        assert_eq!(sidebar_width(SidebarMode::Expanded, 1000.0), 244.0);
+        assert_eq!(sidebar_width(SidebarMode::Expanded, 999.0), 220.0);
+        assert_eq!(sidebar_width(SidebarMode::Expanded, 860.0), 220.0);
+        assert_eq!(sidebar_width(SidebarMode::Compact, 860.0), 56.0);
+        assert_eq!(sidebar_width(SidebarMode::Compact, 1600.0), 56.0);
+        assert_eq!(sidebar_width(SidebarMode::Hidden, 1240.0), 0.0);
+        // Na janela mínima, a barra expandida deixa 640 pt para o conteúdo.
+        assert_eq!(860.0 - sidebar_width(SidebarMode::Expanded, 860.0), 640.0);
+    }
+
+    #[test]
+    fn sidebar_shortcuts_toggle_between_states() {
+        assert_eq!(
+            find_shortcut_action("s", ShortcutModifiers::CMD_CONTROL),
+            Some(ShortcutAction::ToggleSidebar)
+        );
+        assert_eq!(
+            find_shortcut_action("s", ShortcutModifiers::CMD_OPTION),
+            Some(ShortcutAction::ToggleSidebarCompact)
+        );
+        assert_eq!(find_shortcut_action("s", ShortcutModifiers::CMD), None);
     }
 
     #[test]
