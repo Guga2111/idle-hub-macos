@@ -1,5 +1,7 @@
 # #272 — Mockups dos modos Foco e Grade
 
+A [especificação de aparência e estados da #273](especificacao.md) registra a paleta, a geometria e a acessibilidade para o AppKit. Os PNGs de `proposta/` usam essa paleta e incluem as folhas de estados em [claro](proposta/c1-estados-componentes-claro.png) e [escuro](proposta/c2-estados-componentes-escuro.png).
+
 - **Data:** 15/12/2026
 - **Tarefa Oriens:** #272 (Projeto 5 — Idle Hub para macOS, Objetivo 36 — direção visual nativa)
 - **Interface inicial (referência para #278):** `d50b76721b32ed84fdaadfe0d69d7460c26f8b74` (`main`, “docs(validation): mede reprodução e consumo do painel de lives (#270)”). As capturas de [`atual/`](atual/) foram tiradas desse SHA.

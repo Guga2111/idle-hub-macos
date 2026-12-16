@@ -1,6 +1,6 @@
 // Proposta visual #272 — monta cada estado a partir do fragmento da URL.
 // Ex.: mockup.html#s=foco&sb=expandida&t=escuro&w=1240&h=780&anno=1
-// s: vazio | foco | grade | antes-depois | anatomia
+// s: vazio | foco | grade | antes-depois | anatomia | estados
 // sb: expandida | compacta | recolhida     t: claro | escuro
 // n: 2 | 4 (grade)   sel: conta selecionada   banner: reconectando | login   hover: conta no trilho
 "use strict";
@@ -25,6 +25,7 @@ const ICON = {
   live: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="1.4" fill="currentColor"/><path d="M5.2 5.2a4 4 0 0 0 0 5.6M10.8 5.2a4 4 0 0 1 0 5.6M3.3 3.3a6.6 6.6 0 0 0 0 9.4M12.7 3.3a6.6 6.6 0 0 1 0 9.4"/></svg>',
   plus: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>',
   x: '<svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 2l6 6M8 2 2 8"/></svg>',
+  check: '<svg viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="m1 4 2 2L7 2"/></svg>',
   chevDown: '<svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 3.5 3 3 3-3"/></svg>',
   expand: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/></svg>',
   key: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8h6M12.5 8v2.2"/></svg>',
@@ -35,7 +36,7 @@ const ICON = {
 const EV_NAME = "Evolve Idle — Universo de teste com nome longo";
 const GROUPS = [
   {
-    id: "ev", name: EV_NAME, mono: "EV", color: "#c47f2c", host: "pmotschmann.github.io",
+    id: "ev", name: EV_NAME, mono: "EV", color: "#a65f14", host: "pmotschmann.github.io",
     accounts: [
       { id: "ev1", name: "Conta principal com nome bem longo para truncar", st: "ok", ram: "318 MB", age: "2 h 14 min" },
       { id: "ev2", name: "Farm 2", st: "ok", ram: "212 MB", age: "2 h 13 min" },
@@ -44,7 +45,7 @@ const GROUPS = [
     ],
   },
   {
-    id: "tr", name: "Trimps", mono: "TR", color: "#2a9486", host: "trimps.github.io",
+    id: "tr", name: "Trimps", mono: "TR", color: "#1d7a6e", host: "trimps.github.io",
     accounts: [
       { id: "tr1", name: "Principal", st: "ok", ram: "146 MB", age: "48 min" },
       { id: "tr2", name: "Alt com nome longo de teste", st: S === "grade" && P.n === "2" ? "ok" : "idle", ram: "131 MB", age: "encerrada" },
@@ -68,7 +69,7 @@ const NOTES = {
   row: "Linha da conta (28 pt): clique foca a conta; a placa elevada marca a seleção.",
   dot: "Ponto de estado: ativa, reconectando, login, encerrada (legenda abaixo).",
   keycap: "Atalho da conta ⌘1–⌘4 = posição no grupo selecionado.",
-  close: "× Encerrar sessão — ⌘⇧W. Alvo de 18 pt na linha selecionada e no hover.",
+  close: "× Encerrar sessão — ⌘⇧W. Ícone de 18 pt com alvo de 22 × 28 pt, na linha selecionada e no hover.",
   footer: "Conta selecionada: estado, tempo ativo e leitura de RAM (#279).",
   title: "Conta em foco, jogo e origem.",
   popup: "Seletor de conta (só com a barra oculta): troca de conta e mostra ⌘N.",
@@ -118,6 +119,9 @@ function keycap(i, accent) {
 function dot(st) {
   return h("span", "dot " + st);
 }
+function selectionMark(selected) {
+  return h("span", "selection-mark" + (selected ? "" : " placeholder"), ICON.check);
+}
 function gameArea(label) {
   const g = h("div", "game");
   g.dataset.game = "1";
@@ -155,7 +159,8 @@ function expandedSidebar(width) {
 
   for (const g of EMPTY ? [] : GROUPS) {
     const selected = g === SEL_GROUP;
-    const full = g.accounts.length >= 4;
+    const running = g.accounts.filter((a) => a.st !== "idle").length;
+    const full = running >= 4;
     const gh = mark(h("div", "group" + (selected ? " selected" : "")), "group");
     gh.title = g.host;
     gh.append(h("div", "chev", ICON.chevDown));
@@ -163,7 +168,8 @@ function expandedSidebar(width) {
     mono.style.background = g.color;
     gh.append(mono);
     gh.append(h("div", "name", esc(g.name)));
-    gh.append(h("div", "counter" + (full ? " full" : ""), `${g.accounts.filter((a) => a.st !== "idle").length}/4`));
+    gh.append(h("div", "counter" + (full ? " full" : ""), `${running}/4`));
+    if (selected) gh.append(selectionMark(true));
     // "+" só aparece no hover e quando o jogo ainda não chegou a 4/4.
     const add = h("div", "icon-btn " + (!full && g.id === "tr" ? "shown" : "ghost"), ICON.plus);
     if (add.classList.contains("shown")) mark(add, "groupadd");
@@ -176,11 +182,13 @@ function expandedSidebar(width) {
       const row = h("div", "account" + (isSel ? " selected" : "") + (hover ? " hover" : "") + (a.st === "idle" ? " closed" : ""));
       mark(row, "row");
       row.append(mark(dot(a.st), "dot"));
+      if (isSel) row.append(selectionMark(true));
       row.append(h("div", "name", esc(a.name)));
       if (a.tag) row.append(h("div", "tag " + a.st, a.tag));
       if (selected) row.append(mark(keycap(i, isSel), "keycap"));
-      const x = h("div", "close-x" + (isSel || hover ? "" : " ghost"), ICON.x);
-      if (isSel || hover) mark(x, "close");
+      const canClose = a.st !== "idle" && (isSel || hover);
+      const x = h("div", "close-x" + (canClose ? "" : " ghost"), ICON.x);
+      if (canClose) mark(x, "close");
       row.append(x);
       list.append(row);
     });
@@ -191,7 +199,7 @@ function expandedSidebar(width) {
   if (EMPTY) {
     info.innerHTML = `<div class="t1">Nenhuma sessão</div><div class="t2">Modo local de teste</div>`;
   } else {
-    info.innerHTML = `<div class="t1">${esc(SEL.name)}</div><div class="t2">${STATE_LABEL[SEL.st]} · <span class="ram">RAM ${SEL.ram}</span> · ${SEL.age}</div>`;
+    info.innerHTML = `<div class="t1">${esc(SEL.name)}</div><div class="t2">${STATE_LABEL[SEL.st]} · <span class="ram">RAM ${SEL.ram}</span><span class="age"> · ${SEL.st === "warn" ? SEL.tag : SEL.age}</span></div>`;
   }
   foot.append(info);
   foot.append(mark(h("div", "tb-btn", ICON.compact), "compact"));
@@ -199,25 +207,30 @@ function expandedSidebar(width) {
   return sb;
 }
 
-function railSidebar(stageTop) {
+function railSidebar() {
   const sb = h("div", "sidebar rail");
   sb.style.width = "56px";
+  const list = h("div", "r-list");
+  sb.append(list);
   for (const g of EMPTY ? [] : GROUPS) {
     const selected = g === SEL_GROUP;
     const box = mark(h("div", "r-group" + (selected ? " selected" : "")), "rail-group");
     const mono = h("div", "mono", g.mono);
     mono.style.background = g.color;
     box.append(mono);
-    box.append(h("div", "r-count", `${g.accounts.filter((a) => a.st !== "idle").length}/4`));
+    const running = g.accounts.filter((a) => a.st !== "idle").length;
+    box.append(h("div", "r-count" + (running >= 4 ? " full" : ""), `${running}/4`));
+    if (selected) box.append(selectionMark(true));
     g.accounts.forEach((a, i) => {
       const isSel = a.id === SEL_ID;
       const b = h("div", "r-acc" + (isSel ? " selected" : "") + (P.hover === a.id ? " hover" : ""), String(i + 1));
       b.dataset.acc = a.id;
       b.append(dot(a.st));
+      if (isSel) b.append(selectionMark(true));
       mark(b, "rail-acc");
       box.append(b);
     });
-    sb.append(box);
+    list.append(box);
   }
   const bottom = h("div", "r-bottom");
   bottom.append(mark(h("div", "tb-btn", ICON.plus), "rail-add"));
@@ -239,16 +252,16 @@ function toolbar(contentWidth) {
   const title = h("div", "title");
   if (EMPTY) {
     title.innerHTML = `<div class="t1">Idle Hub</div><div class="t2">Nenhuma sessão ativa</div>`;
-  } else if (S === "grade") {
-    const n = +(P.n || 4);
-    title.innerHTML = `<div class="t1">Grade · ${n} sessões</div><div class="t2">${esc(SEL_GROUP.name)} · ${SEL_GROUP.host}</div>`;
   } else if (SB === "recolhida") {
     title.className = "title popup";
     const idx = SEL_GROUP.accounts.indexOf(SEL);
-    title.innerHTML = `<div class="popup-btn"><div class="t1"><span class="dot ${SEL.st}"></span>${esc(SEL.name)} <span class="keycap accent">⌘${idx + 1}</span>${ICON.chevDown}</div><div class="t2">${esc(SEL_GROUP.name)} · ${SEL_GROUP.host}</div></div>`;
+    title.innerHTML = `<div class="popup-btn"><div class="t1"><span class="dot ${SEL.st}"></span><span class="name">${esc(SEL.name)}</span><span class="keycap accent">⌘${idx + 1}</span>${ICON.chevDown}</div><div class="t2">${esc(SEL_GROUP.name)} · ${SEL_GROUP.host}</div></div>`;
     mark(title.firstChild, "popup");
+  } else if (S === "grade") {
+    const n = +(P.n || 4);
+    title.innerHTML = `<div class="t1">Grade · ${n} sessões</div><div class="t2">${esc(SEL_GROUP.name)} · ${SEL_GROUP.host}</div>`;
   } else {
-    title.innerHTML = `<div class="t1">${esc(SEL.name)}</div><div class="t2">${esc(SEL_GROUP.name)} · ${SEL_GROUP.host}</div>`;
+    title.innerHTML = `<div class="t1"><span class="name">${esc(SEL.name)}</span></div><div class="t2">${esc(SEL_GROUP.name)} · ${SEL_GROUP.host}</div>`;
   }
   if (!title.classList.contains("popup")) mark(title, "title");
   tb.append(title);
@@ -258,11 +271,14 @@ function toolbar(contentWidth) {
   const isGrid = S === "grade";
   seg.append(h("div", isGrid ? "" : "on", ICON.focus + (icons ? "" : "Foco")));
   seg.append(h("div", isGrid ? "on" : "", ICON.grid + (icons ? "" : "Grade")));
+  seg.firstChild.append(selectionMark(!isGrid));
+  seg.lastChild.append(selectionMark(isGrid));
   tb.append(seg);
   tb.append(h("div", "tb-sep"));
   tb.append(mark(h("div", "tb-btn", ICON.book), "catalog"));
   const hist = mark(h("div", "tb-btn", ICON.clock), "history");
-  if (!EMPTY) hist.append(h("span", "badge", "2"));
+  const attentionCount = GROUPS.flatMap((g) => g.accounts).filter((a) => a.st === "bad").length;
+  if (!EMPTY && attentionCount) hist.append(h("span", "badge", String(attentionCount)));
   tb.append(hist);
   tb.append(mark(h("div", "tb-btn", ICON.live), "lives"));
   tb.append(mark(h("div", "tb-btn bordered", ICON.plus), "newtab"));
@@ -290,7 +306,7 @@ function focusStage() {
 
 function gridStage(contentW, contentH) {
   const n = +(P.n || 4);
-  const accounts = SEL_GROUP.accounts.filter((a) => a.st !== "idle" || n === 2).slice(0, n);
+  const accounts = SEL_GROUP.accounts.filter((a) => a.st !== "idle").slice(0, n);
   const stage = h("div", "stage");
   const grid = h("div", "grid");
   if (n === 4) {
@@ -308,9 +324,10 @@ function gridStage(contentW, contentH) {
     if (isSel) mark(tile, "tile");
     const head = h("div", "tile-h");
     head.append(dot(a.st));
+    head.append(selectionMark(isSel));
     head.append(keycap(i, isSel));
     head.append(h("div", "name", esc(a.name)));
-    if (tileW >= 300 && a.ram !== "—") {
+    if (tileW >= 300) {
       const r = h("div", "ram", a.ram);
       if (isSel) mark(r, "tileram");
       head.append(r);
@@ -389,7 +406,8 @@ function legend(title, meta, keys) {
   box.append(ol);
   const st = h("div", "states");
   st.innerHTML = `<span class="dot ok"></span><span>Ativa</span><span class="dot warn"></span><span>Reconectando (tentativa n de 3)</span>
-    <span class="dot bad"></span><span>Precisa de login / atenção</span><span class="dot idle"></span><span>Encerrada (perfil mantido)</span>`;
+    <span class="dot bad"></span><span>Precisa de login / atenção</span><span class="dot conn"></span><span>Conectando</span>
+    <span class="dot idle"></span><span>Encerrada (perfil mantido)</span>`;
   box.append(st);
   return box;
 }
@@ -508,7 +526,7 @@ function anatomy() {
     <li>Margem lateral da lista: 8. Recuo da conta: 26 (ponto em x 11 dentro da linha).</li>
     <li>Cabeçalho do grupo: 30, monograma 18 com raio 5, nome 13 semibold.</li>
     <li>Linha da conta: 28, raio 6, nome 13 regular (semibold na seleção).</li>
-    <li>Atalho ⌘N: 26 × 18, 11 pt com algarismos tabulares. ×: alvo 18 × 18.</li>
+    <li>Atalho ⌘N: 26 × 18, 11 pt com algarismos tabulares. ×: ícone 18 × 18, alvo 22 × 28.</li>
     <li>Etiquetas de estado (2/3, Login): 10,5 semibold, raio 4.</li>
     <li>Rodapé: 52, nome 12 semibold + linha 11 com estado, tempo e RAM.</li>
     <li id="fit"></li>
@@ -545,6 +563,168 @@ function anatomy() {
   }, 30);
 }
 
+// ---------- Folha de estados (#273) ----------
+// Matriz componente × estado e sessão × superfície, nos mesmos tokens da especificação.
+function statesSheet() {
+  const wrap = h("div", "sheet");
+  const ev = GROUPS[0];
+  const cell = (ctx, ...els) => {
+    const c = h("td");
+    const box = h("div", "cell " + ctx);
+    els.forEach((e) => box.append(typeof e === "string" ? h("span", "na", e) : e));
+    c.append(box);
+    return c;
+  };
+  const accRow = (a, i, mods, opts = {}) => {
+    const row = h("div", "account " + mods);
+    row.append(dot(a.st));
+    if (mods.includes("selected")) row.append(selectionMark(true));
+    row.append(h("div", "name", esc(a.name)));
+    if (opts.tag) row.append(h("div", "tag " + opts.tagCls, opts.tag));
+    row.append(keycap(i, mods.includes("selected")));
+    row.append(h("div", "close-x" + (opts.x ? "" : " ghost"), ICON.x));
+    return row;
+  };
+  const groupHead = (mods, full, showAdd) => {
+    const gh = h("div", "group " + mods);
+    gh.append(h("div", "chev", ICON.chevDown));
+    const mono = h("div", "mono", ev.mono);
+    mono.style.background = ev.color;
+    gh.append(mono);
+    gh.append(h("div", "name", esc(ev.name)));
+    gh.append(h("div", "counter" + (full ? " full" : ""), full ? "4/4" : "3/4"));
+    gh.append(h("div", "icon-btn " + (showAdd ? "shown" : "ghost"), ICON.plus));
+    if (mods.includes("selected")) gh.append(selectionMark(true));
+    return gh;
+  };
+  const railAcc = (n, st, mods) => {
+    const b = h("div", "r-acc " + mods, String(n));
+    b.append(dot(st));
+    if (mods.includes("selected")) b.append(selectionMark(true));
+    return b;
+  };
+  const railGroup = (mods, full = false) => {
+    const group = h("div", "r-group " + mods);
+    const mono = h("div", "mono", ev.mono);
+    mono.style.background = ev.color;
+    group.append(mono, h("div", "r-count" + (full ? " full" : ""), full ? "4/4" : "3/4"));
+    if (mods.includes("selected")) group.append(selectionMark(true));
+    return group;
+  };
+  const tbBtn = (mods) => {
+    const button = h("div", "tb-btn " + mods, ICON.book);
+    if (mods === "on") button.append(selectionMark(true));
+    return button;
+  };
+  const rowActions = (mods) => {
+    const actions = h("div", "sample-actions");
+    actions.append(h("div", "close-x " + mods, ICON.x), h("div", "icon-btn " + mods, ICON.plus));
+    return actions;
+  };
+  const popup = (mods) => {
+    const button = h("span", "popup-btn " + mods);
+    button.append(h("span", "sample-actions", `${ICON.chevDown} Farm 2`));
+    return button;
+  };
+  const push = (mods, label) => h("div", "push " + mods, label);
+  const seg = (mods, gridMods) => {
+    const sg = h("div", "seg " + mods);
+    sg.append(h("div", "on", ICON.focus + "Foco"));
+    sg.append(h("div", gridMods, ICON.grid + "Grade"));
+    sg.firstChild.append(selectionMark(true));
+    sg.lastChild.append(selectionMark(false));
+    return sg;
+  };
+  const tileHead = (a, i, mods) => {
+    const t = h("div", "tile mini " + mods);
+    const head = h("div", "tile-h");
+    head.append(dot(a.st));
+    head.append(selectionMark(mods.includes("selected")));
+    head.append(keycap(i, mods.includes("selected")));
+    head.append(h("div", "name", esc(a.name)));
+    t.append(head);
+    return t;
+  };
+
+  const a2 = ev.accounts[1];
+  const t1 = h("table", "states-table");
+  t1.innerHTML = `<caption>Componentes × estados · tema ${THEME === "light" ? "claro" : "escuro"}</caption>
+    <tr><th></th><th>Normal</th><th>Hover</th><th>Pressionado</th><th>Selecionado</th><th>Foco do teclado</th><th>Desabilitado / limite</th></tr>`;
+  const rows = [
+    ["Linha da conta", "sb", [
+      accRow(a2, 1, ""), accRow(a2, 1, "hover", { x: true }), accRow(a2, 1, "pressed", { x: true }),
+      accRow(a2, 1, "selected", { x: true }), accRow(a2, 1, "selected focus-ring", { x: true }), "— (encerrada é estado, ver abaixo)"]],
+    ["Cabeçalho do grupo", "sb", [
+      groupHead("", false, false), groupHead("hover", false, true), groupHead("pressed", false, true),
+      groupHead("selected", false, false), groupHead("selected focus-ring", false, false), groupHead("", true, false)]],
+    ["Conta no trilho", "rail-cell", [
+      railAcc(2, "ok", ""), railAcc(2, "ok", "hover"), railAcc(2, "ok", "pressed"),
+      railAcc(2, "ok", "selected"), railAcc(2, "ok", "selected focus-ring-out"), "—"]],
+    ["Grupo no trilho", "rail-cell", [
+      railGroup(""), railGroup("hover"), railGroup("pressed"), railGroup("selected"),
+      railGroup("selected control-focus"), railGroup("", true)]],
+    ["× / + na lista", "sb", [
+      "Visíveis na linha em hover", rowActions("hover"), rowActions("pressed"), "—", "Via ação da linha", "+ oculto em 4/4"]],
+    ["Botão sem borda (barra)", "tb", [
+      tbBtn(""), tbBtn("hover"), tbBtn("pressed"), tbBtn("on"), tbBtn("control-focus"), tbBtn("disabled")]],
+    ["Botão com borda", "tb", [
+      push("", "Tentar agora"), push("", "Tentar agora"), push("is-pressed", "Tentar agora"), "—",
+      push("control-focus", "Tentar agora"), push("disabled", "Conectando…")]],
+    ["Segmented Foco/Grade", "tb", [
+      seg("", ""), seg("", "hover"), seg("", "pressed"), seg("", ""), seg("control-focus", ""), seg("", "disabled")]],
+    ["Seletor de conta", "tb", [
+      popup(""), popup("pressed"), "Menu aberto", "—", popup("control-focus"), "—"]],
+    ["Cabeçalho do quadro", "win", [
+      tileHead(a2, 1, ""), tileHead(a2, 1, "hover"), tileHead(a2, 1, "pressed"), tileHead(a2, 1, "selected"),
+      "— (foco vai ao jogo ou ao ⤢)", "—"]],
+  ];
+  for (const [label, ctx, cells] of rows) {
+    const tr = h("tr");
+    tr.append(h("th", null, label));
+    cells.forEach((c) => tr.append(cell(ctx, c)));
+    t1.append(tr);
+  }
+  const legend1 = h("p", "sheet-note",
+    "Foco do teclado: anel de 2 pt em <code>accent</code>, por dentro da linha e pelo perímetro dos controles. " +
+    "Hover não muda botões com borda nativos. Pressionado = véu <code>pressed</code>. O + do grupo some em 4/4 e o contador fica em <code>status-warn-text</code>.");
+
+  const sessions = [
+    { st: "ok", label: "Ativa", tag: null, ax: "ativa", banner: null },
+    { st: "conn", label: "Conectando", tag: null, ax: "conectando", banner: null },
+    { st: "warn", label: "Reconectando", tag: "2/3", tagCls: "warn", ax: "reconectando, tentativa 2 de 3", banner: ["", "Tentativa 2 de 3 em 5 s", "Tentar agora"] },
+    { st: "bad", label: "Precisa de login", tag: "Login", tagCls: "bad", ax: "precisa de login", banner: ["bad", "Precisa entrar de novo", ICON.key.replace("<svg", '<svg width="12" height="12"') + " Abrir cofre"] },
+    { st: "bad", label: "Atenção (reconexão esgotada)", tag: "Atenção", tagCls: "bad", ax: "atenção: não reconectou após 3 tentativas", banner: ["bad", "Falha na reconexão", "Tentar de novo"] },
+    { st: "idle", label: "Encerrada", tag: null, ax: "encerrada", banner: null },
+  ];
+  const t2 = h("table", "states-table");
+  t2.innerHTML = `<caption>Estados da sessão</caption>
+    <tr><th></th><th>Linha</th><th>Linha selecionada</th><th>Trilho</th><th>Cabeçalho do quadro</th><th>Faixa sobre o jogo</th><th>Valor acessível</th></tr>`;
+  for (const s of sessions) {
+    const a = { name: "Farm 3 — reserva", st: s.st };
+    const closed = s.st === "idle" ? " closed" : "";
+    const tr = h("tr");
+    tr.append(h("th", null, s.label));
+    const opts = { tag: s.tag, tagCls: s.tagCls };
+    tr.append(cell("sb", accRow(a, 2, closed, opts)));
+    tr.append(cell("sb", accRow(a, 2, "selected" + closed, { ...opts, x: s.st !== "idle" })));
+    tr.append(cell("rail-cell", railAcc(3, s.st, "")));
+    tr.append(cell("win", s.st === "idle" ? "— (fora da Grade)" : tileHead(a, 2, "")));
+    if (s.banner) {
+      const b = h("div", "banner static " + s.banner[0]);
+      b.innerHTML = `<span class="dot ${s.st}"></span><span class="grow">${s.banner[1]}</span><span class="push">${s.banner[2]}</span>`;
+      tr.append(cell("win wide", b));
+    } else {
+      tr.append(cell("win wide", "— sem faixa"));
+    }
+    tr.append(cell("ax wide", h("code", null, `"Farm 3 — reserva", ${s.ax}`)));
+    t2.append(tr);
+  }
+  const legend2 = h("p", "sheet-note",
+    "Círculo cheio: ativa · losango: conectando · anel com centro: reconectando · triângulo: atenção · anel vazado: encerrada.");
+  wrap.append(t1, legend1, t2, legend2);
+  document.body.append(wrap);
+}
+
 // ---------- Início ----------
 document.documentElement.className = THEME;
 if (S === "antes-depois") {
@@ -553,12 +733,17 @@ if (S === "antes-depois") {
   window.__ready = true;
 } else if (S === "anatomia") {
   anatomy();
+} else if (S === "estados") {
+  statesSheet();
+  window.__ready = true;
 } else {
   const canvas = h("div", "canvas");
   const win = buildWindow();
   canvas.append(win);
   document.body.append(canvas);
   setTimeout(() => {
+    const age = win.querySelector(".sb-footer .age");
+    if (age && age.parentElement.scrollWidth > age.parentElement.clientWidth) age.hidden = true;
     fillGameSizes(win);
     addTooltip(win);
     if (ANNO) {

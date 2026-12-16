@@ -10,18 +10,16 @@ final class Renderer: NSObject, WKNavigationDelegate {
     struct Job { let out: URL; let size: NSSize; let url: URL }
     let scale: CGFloat
     var jobs: [Job]
-    var web: WKWebView
+    let configuration = WKWebViewConfiguration()
     let window: NSWindow
 
     init(scale: CGFloat, jobs: [Job]) {
         self.scale = scale
         self.jobs = jobs
-        web = WKWebView(frame: .zero)
         window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 100, height: 100),
                           styleMask: [.borderless], backing: .buffered, defer: false)
         super.init()
-        window.contentView = web
-        web.navigationDelegate = self
+        configuration.websiteDataStore = .nonPersistent()
     }
 
     func next() {
@@ -29,7 +27,7 @@ final class Renderer: NSObject, WKNavigationDelegate {
         guard job.url.isFileURL else { fail("só URLs file:// são aceitas: \(job.url)") }
         // Um WKWebView novo por página: trocar só o fragmento (#...) da mesma URL não
         // dispara didFinish e travaria a fila.
-        web = WKWebView(frame: NSRect(origin: .zero, size: job.size))
+        let web = WKWebView(frame: NSRect(origin: .zero, size: job.size), configuration: configuration)
         web.navigationDelegate = self
         window.contentView = web
         window.setContentSize(job.size)
@@ -38,20 +36,22 @@ final class Renderer: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Espera fontes e o layout guiado por JS (window.__ready) antes de capturar.
-        poll(attempts: 50)
+        poll(webView, attempts: 50)
     }
 
-    func poll(attempts: Int) {
+    func poll(_ web: WKWebView, attempts: Int) {
         web.evaluateJavaScript("document.fonts.status === 'loaded' && window.__ready === true") { value, _ in
-            if (value as? Bool) == true || attempts == 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.shoot() }
+            if (value as? Bool) == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.shoot(web) }
+            } else if attempts == 0 {
+                self.fail("página não ficou pronta: \(web.url?.absoluteString ?? "URL indisponível")")
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.poll(attempts: attempts - 1) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.poll(web, attempts: attempts - 1) }
             }
         }
     }
 
-    func shoot() {
+    func shoot(_ web: WKWebView) {
         let job = jobs.removeFirst()
         let cfg = WKSnapshotConfiguration()
         cfg.rect = NSRect(origin: .zero, size: job.size)
