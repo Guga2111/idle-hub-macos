@@ -34,6 +34,8 @@ from typing import Any
 GAME_A_URL = "https://pmotschmann.github.io/Evolve/"
 GAME_A_ALT_URL = "https://www.pmotschmann.github.io/Evolve/?tab=extra"
 GAME_B_URL = "https://trimps.github.io/"
+TEST_KEYCHAIN_SERVICE = "com.idlehub.macos.tabs261-test"
+TEST_LOGIN_VAULT_SERVICE = "com.idlehub.macos.tabs261-test-login"
 
 
 def send_control(sock_path: Path, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
@@ -88,6 +90,15 @@ class IdleHubProcess:
             "none",
             "--window-state",
             "visible",
+            # Estado isolado: serviços de Keychain só de teste (sem ler o vínculo real nem pedir
+            # acesso às Chaves), sem a etapa de vínculo e com o hub inalcançável.
+            "--keychain-service",
+            TEST_KEYCHAIN_SERVICE,
+            "--login-vault-service",
+            TEST_LOGIN_VAULT_SERVICE,
+            "--skip-activation-for-testing",
+            "--hub-url",
+            "http://127.0.0.1:9",
         ]
         self.proc = subprocess.Popen(
             cmd,
@@ -95,7 +106,13 @@ class IdleHubProcess:
             stderr=subprocess.PIPE,
             text=True,
         )
-        wait_for_control(self.sock_path, timeout=25.0)
+        try:
+            wait_for_control(self.sock_path, timeout=25.0)
+        except BaseException:
+            # `__exit__` não roda quando `__enter__` falha: sem isto, o app fica preso.
+            self.proc.kill()
+            self.proc.wait(timeout=5.0)
+            raise
         return self
 
     def raw_cmd(self, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
@@ -612,7 +629,9 @@ def run_validation(binary: Path) -> dict[str, Any]:
             ).fetchall()
         )
         assert_true(
-            tables == ["account_profiles", "app_state", "game_groups", "session_events"],
+            # `catalog_snapshot` guarda o catálogo publicado pelo hub (#catálogo), não dados de jogo.
+            tables
+            == ["account_profiles", "app_state", "catalog_snapshot", "game_groups", "session_events"],
             f"Tabelas SQLite inesperadas: {tables}",
         )
         raw_db_bytes = db_path.read_bytes()
