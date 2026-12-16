@@ -153,3 +153,100 @@ O ensaio abriu o binário em subprocessos com `--state-dir` e `--control-socket`
 | Valor compartilhado | Uma cópia temporária do código mudou apenas o valor claro de `CONTROL` de `#ffffff` para `#c7e9d3`. Na captura, Nova aba e o segmento ativo mudaram de `#ffffff` para `#cbead6` após a conversão do perfil da captura para sRGB. O segmento inativo manteve `#ededed` nas duas compilações. |
 
 Capturas da janela real. [Aqua com foco](2026-12-15-tema-appkit/foco-claro.png), [Dark Aqua a 860 pt](2026-12-15-tema-appkit/foco-escuro.png) e [Grade com duas WebViews](2026-12-15-tema-appkit/grade-escura.png).
+
+## 5. Barra lateral de jogos e contas (#275)
+
+Base `e153a2c697805e6e4d0f3c9881c626a136de1d53`, com o [tema da #274](../../app/src/macos_app/theme.rs) e a [especificação da #273](../design/2026-12-15-foco-grade/especificacao.md) (§8). A barra lateral fica em [`sidebar.rs`](../../app/src/macos_app/sidebar.rs). O estado (expandida, compacta ou oculta, mais o último estado visível) é persistido em `app_state`. A seleção de grupo e os alvos de ⌘1–⌘4 ficam no [`HubManager`](../../app/src/hub.rs).
+
+### 5.1 Comportamento
+
+- **Estados:** expandida tem 244 pt, ou 220 com a janela abaixo de 1000. O trilho compacto tem 56 pt e a oculta, 0.
+  - ⌃⌘S oculta e restaura o último estado visível. ⌥⌘S alterna entre compacta e expandida.
+  - Pelo ponteiro, os mesmos estados vêm do botão da barra superior, do botão do rodapé e do botão do pé do trilho. O menu Visualizar tem os dois itens.
+  - Trocar de estado só muda a geometria. As WebViews e os `webview_instance_id` são os mesmos, e o jogo ocupa a largura liberada.
+- **Grupos:**
+  - O cabeçalho do grupo é selecionável pelo clique, pelo teclado e pelo monograma do trilho.
+  - O grupo atual segue a conta selecionada.
+  - Um grupo com sessões ativas foca a última conta usada nele, se ainda estiver ativa. Sem seleção anterior, foca a primeira ativa.
+  - Um grupo sem sessões fica selecionado sem tirar o jogo em foco.
+- **⌘1–⌘4:** numeram as sessões ativas do grupo atual, na ordem da lista, em Foco e em Grade.
+  - Antes, os atalhos usavam as posições da Grade. Com até 4 sessões, a Grade mostra todos os jogos, e ⌘N podia cair em outro jogo.
+  - O preenchimento da Grade não mudou: `select_grid_account_ids`.
+  - Posição vazia não faz nada. A lista, os quadros da Grade, o trilho e os itens “Conta N” do menu mostram o mesmo ⌘N para o mesmo alvo.
+  - ⌘[ e ⌘] continuam percorrendo todas as sessões ativas.
+- **Pontos de entrada:**
+  - A barra superior de 44 pt, dentro da área de conteúdo, reúne o seletor Foco/Grade, Catálogo, Histórico, Lives e Nova aba, com rótulos de acessibilidade e os mesmos atalhos.
+  - O Cofre fica no rodapé da conta selecionada, além de ⌘⇧L e do menu de contexto da conta.
+  - A faixa do vínculo, com estado, verificar e desvincular, fica acima do rodapé, e os itens do menu do app continuam.
+- **Barra oculta:** a barra superior mostra o seletor de conta (`NSPopUpButton`) para trocar de sessão.
+- **Janela estreita:** nomes longos truncam com reticências e dica. O ⌘N, o × e o contador nunca saem da linha.
+  - Com mouse conectado (barra de rolagem clássica), a lista que rola é refeita mais estreita para a barra não cobrir as ações.
+  - Abaixo de 720 pt, o seletor Foco/Grade mostra só os ícones.
+- **Teclado:** a cadeia de `nextKeyView` vai da barra superior (painel lateral → modo → Catálogo → Histórico → Lives → Nova aba) aos cabeçalhos e contas na ordem visual. Depois passa pelo rodapé (Cofre → compactar) e volta ao início. Os controles ocultos ficam de fora.
+
+### 5.2 Desvios da especificação
+
+| Especificação | Implementação | Motivo |
+| --- | --- | --- |
+| Barra de ferramentas unificada de 52 pt com botão em x = 86 | Barra própria de 44 pt dentro do conteúdo, com a barra de título padrão mantida | Evita `NSToolbar` e a barra de título transparente, que mudariam o hit-testing e o arraste da janela já validados nas #262 e #274 |
+| `×` e `+` visíveis só no hover | Sempre visíveis | Mantém as ações alcançáveis sem ponteiro e na janela estreita |
+| Transição de 0,2 s entre estados | Troca imediata | Não há animação a sincronizar com o redimensionamento das WebViews |
+| Botão de cofre em cada linha | Cofre no rodapé, em ⌘⇧L e no menu de contexto | Libera largura para nome, ⌘N e × em 220 pt |
+| Recolher grupo persistido | Recolhido só em memória | Não há requisito de restauração. Recolher não encerra sessões. |
+
+### 5.3 Execução
+
+Em macOS 26.6 (Apple Silicon), com Rust 1.100.1:
+
+```sh
+cd app
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+python3 scripts/validate_sidebar_redesign.py --bin target/release/idle-hub --out /tmp/validation_275.json
+```
+
+Formatação e Clippy passaram, e os 94 testes também. Os novos testes cobrem:
+
+- os estados e a persistência;
+- os atalhos só do grupo atual com 2 jogos e 4 sessões;
+- a seleção de grupo com e sem sessões;
+- as larguras;
+- os monogramas.
+
+O [`validate_sidebar_redesign.py`](../../app/scripts/validate_sidebar_redesign.py) executa o binário release em subprocessos. Usa `--state-dir` e socket temporários, serviços de Keychain exclusivos de teste, `--skip-activation-for-testing` e o hub em `127.0.0.1:9`. Resultado: **passou (exit 0)**.
+
+| Cenário | Verificações |
+| --- | --- |
+| A: 4 contas no Evolve (título longo) + 2 no Trimps | O grupo atual segue a conta. O cabeçalho do Evolve focou a mais recente (Farm 4), e voltar a cada grupo restaurou a última conta usada nele. ⌘1–⌘4 em Foco e em Grade selecionaram os alvos do grupo atual; ⌘3 e ⌘4 vazios no Trimps não mudaram nada. Os rótulos da lista, do trilho, da Grade e do menu bateram com cada alvo. |
+| A: estados | ⌥⌘S → compacta (56), ⌃⌘S → oculta (0, com o seletor de conta) → compacta → ⌥⌘S expandida (244). O mesmo pelos botões da barra superior, do rodapé e do trilho. 6/6 WebViews mantiveram o `webview_instance_id`, e o jogo ocupou toda a largura fora da barra. |
+| A: entradas | Catálogo, Histórico, Lives, Cofre (rodapé) e Nova aba abriram e fecharam pela barra. |
+| A: janela | Foco e Grade × expandida, compacta e oculta, em 860 × 540 e 1240 × 780: nenhuma peça fora da barra ou sobreposta. As ações globais ficaram visíveis e sem sobreposição. |
+| A: teclado | Cadeia de 16 controles na ordem descrita em 5.1. |
+| A: grupo vazio | Com as 2 sessões do Trimps encerradas, o grupo foi selecionado sem tirar o foco do Evolve, e ⌘1–⌘4 ficaram vazios. |
+| B: 2 + 2 sessões | A Grade mostrou as 4 sessões, e só as do grupo atual receberam ⌘1 e ⌘2. ⌘3 e ⌘4 não pularam para o outro jogo. Após reiniciar, o estado oculto com a compacta como último visível foi restaurado, e ⌃⌘S voltou à compacta. |
+
+### 5.4 Regressão das suítes #261 e #262
+
+Os scripts [`validate_tabs_profiles.py`](../../app/scripts/validate_tabs_profiles.py) e [`validate_focus_grid_menubar.py`](../../app/scripts/validate_focus_grid_menubar.py) não passam mais como estão, nem no binário da base `e153a2c`. As causas são anteriores a esta tarefa:
+
+1. **Sem isolamento.** Sem `--keychain-service` e `--login-vault-service`, o app lê o cofre real antes de abrir o socket e espera o acesso às Chaves. Os dois rodaram com um `--bin` que repassa os argumentos ao release com os serviços de teste, `--skip-activation-for-testing` e o hub em `127.0.0.1:9`.
+2. **Tabela nova.** Os dois conferem a lista de tabelas SQLite sem `catalog_snapshot`, criada pelo catálogo. Foi usada uma cópia temporária só com essa lista atualizada.
+3. **Janela coberta.** O `validate_focus_grid_menubar.py` exige `visibilityState=visible` nas 4 WebViews da Grade. Com a janela do teste encoberta, o WebKit reportou `hidden` nas mesmas 4 contas, na base e nesta branch. A cópia temporária registrou essas leituras como aviso.
+
+Com esses ajustes, só no ambiente do teste, **os dois passaram (exit 0)** nesta branch, assim como o segundo na base.
+
+- **Abas e perfis:** 10/10 verificações.
+- **Foco, Grade e barra de menus:** todos os atalhos no `NSMenu`, ⌘1–⌘4, ⌘[ e ⌘], Tab e Shift-Tab, minimizado, sair e reinício em Grade.
+
+### 5.5 Capturas
+
+Capturas da janela real, em Dark Aqua:
+
+- [expandida a 1240 pt](2026-12-16-barra-lateral/expandida-larga.png);
+- [expandida a 860 pt](2026-12-16-barra-lateral/expandida-estreita.png);
+- [compacta](2026-12-16-barra-lateral/compacta-larga.png);
+- [oculta com o seletor de conta](2026-12-16-barra-lateral/oculta-larga.png);
+- [Grade com ⌘1–⌘4 no grupo atual](2026-12-16-barra-lateral/grade-expandida-larga.png);
+- [lista longa a 860 pt](2026-12-16-barra-lateral/overflow-estreita.png), com 4 jogos e 10 sessões.

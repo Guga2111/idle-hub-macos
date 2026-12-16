@@ -1,0 +1,2064 @@
+//! Barra lateral de jogos e contas e barra superior da janela (#275, especificação #273 § 8).
+//!
+//! A barra lateral tem três estados: lista expandida (244/220 pt), trilho compacto (56 pt) e
+//! oculta. Os comandos globais (modo, Catálogo, Histórico, Lives e Nova aba) ficam na barra
+//! superior, que continua visível nos três estados. Alternar o estado só muda frames: as
+//! `WKWebView`s das sessões continuam as mesmas.
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::Sel;
+use objc2::{sel, DefinedClass, MainThreadOnly, Message};
+use objc2_app_kit::{
+    NSAccessibility, NSBox, NSButton, NSControlSize, NSFont, NSFontWeightBold, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSPopUpButton, NSScrollView, NSScroller, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
+};
+use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::theme::{self, ButtonStyle};
+use super::{
+    apply_plate_contrast, make_custom_box, make_label, make_wrapping_label, ns_rect_to_json,
+    AppDelegate, FlippedView, MainOverlay,
+};
+use crate::layout::{monogram_palette_index, monogram_text, sidebar_width};
+use crate::model::{
+    AccountProfile, AttentionKind, GameGroupView, SessionHealthState, SidebarMode, SidebarState,
+    ViewMode,
+};
+use crate::recovery::SessionHealthSnapshot;
+
+/// Barra superior dentro da janela: botão da barra lateral, título e comandos globais.
+pub(super) const TOP_BAR_HEIGHT: f64 = 44.0;
+const TOP_BAR_PADDING_LEFT: f64 = 12.0;
+const TOP_BAR_PADDING_RIGHT: f64 = 12.0;
+const TOP_BAR_GAP: f64 = 8.0;
+const SECTION_HEIGHT: f64 = 30.0;
+const FOOTER_HEIGHT: f64 = 52.0;
+const LINK_STRIP_HEIGHT: f64 = 28.0;
+const LIST_PADDING_X: f64 = 8.0;
+const GROUP_HEIGHT: f64 = 30.0;
+const GROUP_MARGIN_TOP: f64 = 6.0;
+const ROW_HEIGHT: f64 = 28.0;
+const ROW_MARGIN_TOP: f64 = 2.0;
+const ROW_INDENT: f64 = 26.0;
+const ROW_GAP: f64 = 6.0;
+const CLOSE_SIZE: f64 = 18.0;
+const KEYCAP_WIDTH: f64 = 26.0;
+const KEYCAP_HEIGHT: f64 = 18.0;
+/// Abaixo desta largura, a etiqueta de estado esconde o texto para não empurrar ⌘N e ×.
+const MIN_NAME_WIDTH: f64 = 60.0;
+const RAIL_GROUP_X: f64 = 8.0;
+const RAIL_GROUP_WIDTH: f64 = 40.0;
+const RAIL_ACCOUNT_SIZE: f64 = 30.0;
+const RAIL_ACCOUNT_STEP: f64 = 34.0;
+const RAIL_FOOTER_HEIGHT: f64 = 80.0;
+
+pub(super) struct SidebarControls {
+    pub(super) container: Retained<NSBox>,
+    pub(super) edge: Retained<NSBox>,
+    section_label: Retained<NSTextField>,
+    total_label: Retained<NSTextField>,
+    pub(super) scroll_view: Retained<NSScrollView>,
+    link_separator: Retained<NSBox>,
+    link_strip: Retained<NSView>,
+    pub(super) account_status_label: Retained<NSTextField>,
+    pub(super) verify_link_button: Retained<theme::Button>,
+    pub(super) unlink_button: Retained<theme::Button>,
+    footer: Retained<NSView>,
+    footer_title: Retained<NSTextField>,
+    footer_detail: Retained<NSTextField>,
+    login_button: Retained<theme::Button>,
+    compact_button: Retained<theme::Button>,
+    rail_add_button: Retained<theme::Button>,
+    rail_expand_button: Retained<theme::Button>,
+    pub(super) horizontal_dividers: Vec<Retained<NSBox>>,
+    pub(super) selected_plates: RefCell<Vec<Retained<NSBox>>>,
+    /// Estado e largura da última construção da lista, para refazê-la ao mudar.
+    built: Cell<Option<(SidebarMode, f64)>>,
+    /// Controles da lista na ordem de Tab.
+    key_views: RefCell<Vec<Retained<NSView>>>,
+    /// Altura do conteúdo da lista; o documento ocupa ao menos a área visível.
+    content_height: Cell<f64>,
+    /// A lista foi refeita mais estreita para a barra de rolagem clássica.
+    narrowed: Cell<bool>,
+}
+
+pub(super) struct TopBarControls {
+    pub(super) bar: Retained<NSBox>,
+    separator: Retained<NSBox>,
+    tools_separator: Retained<NSBox>,
+    sidebar_button: Retained<theme::Button>,
+    title_label: Retained<NSTextField>,
+    subtitle_label: Retained<NSTextField>,
+    account_picker: Retained<NSPopUpButton>,
+    pub(super) mode_control: Retained<theme::ModeControl>,
+    pub(super) catalog_button: Retained<theme::Button>,
+    pub(super) history_button: Retained<theme::Button>,
+    pub(super) live_button: Retained<theme::Button>,
+    pub(super) add_button: Retained<theme::Button>,
+}
+
+/// Linha desenhada na barra lateral, com as peças usadas no status e nos testes de clique.
+pub(super) struct SidebarRowRecord {
+    kind: &'static str,
+    id: Uuid,
+    title: String,
+    selected: bool,
+    shortcut: Option<String>,
+    tag: Option<String>,
+    parts: Vec<(&'static str, Retained<NSView>)>,
+}
+
+/// Dados lidos do hub uma vez por construção da barra.
+struct SidebarData {
+    groups: Vec<GameGroupView>,
+    /// Conta selecionada no hub.
+    selected_id: Option<Uuid>,
+    /// Conta em exibição (selecionada e sem painel por cima do jogo).
+    shown_id: Option<Uuid>,
+    current_group: Option<Uuid>,
+    shortcut_ids: Vec<Uuid>,
+    total_active: usize,
+}
+
+impl SidebarData {
+    fn shortcut_label(&self, account_id: Uuid) -> Option<String> {
+        self.shortcut_ids
+            .iter()
+            .position(|id| *id == account_id)
+            .map(|idx| format!("⌘{}", idx + 1))
+    }
+
+    fn group_name(&self, group_id: Uuid) -> &str {
+        self.groups
+            .iter()
+            .find(|g| g.group.id == group_id)
+            .map_or("Jogo", |g| g.group.name.as_str())
+    }
+
+    fn find_account(&self, account_id: Uuid) -> Option<(&GameGroupView, &AccountProfile)> {
+        self.groups.iter().find_map(|g| {
+            g.accounts
+                .iter()
+                .find(|acc| acc.id == account_id)
+                .map(|acc| (g, acc))
+        })
+    }
+}
+
+/// Etiqueta de estado da linha: texto e se é de atenção (vermelha) ou reconexão (âmbar).
+fn session_tag(account: &AccountProfile, health: &SessionHealthSnapshot) -> Option<(String, bool)> {
+    if !account.is_active {
+        return None;
+    }
+    match &health.state {
+        SessionHealthState::Reconnecting {
+            attempt,
+            max_attempts,
+            ..
+        } => Some((format!("{attempt}/{max_attempts}"), false)),
+        SessionHealthState::AttentionRequired {
+            kind: AttentionKind::LoginRequired,
+            ..
+        } => Some(("Login".to_string(), true)),
+        SessionHealthState::AttentionRequired {
+            kind: AttentionKind::ReconnectExhausted,
+            ..
+        } => Some(("Atenção".to_string(), true)),
+        _ => None,
+    }
+}
+
+fn session_state_for(
+    account: &AccountProfile,
+    health: &SessionHealthSnapshot,
+) -> SessionHealthState {
+    if account.is_active {
+        health.state.clone()
+    } else {
+        SessionHealthState::Closed
+    }
+}
+
+fn state_label(account: &AccountProfile, health: &SessionHealthSnapshot) -> String {
+    if account.is_active {
+        health.display_label.clone()
+    } else {
+        "Encerrada".to_string()
+    }
+}
+
+/// Fundo de seleção, ou transparente fora dela.
+fn fill_if(selected: bool, color: theme::Color) -> Retained<objc2_app_kit::NSColor> {
+    if selected {
+        color.color()
+    } else {
+        objc2_app_kit::NSColor::clearColor()
+    }
+}
+
+fn as_view(view: &NSView) -> Retained<NSView> {
+    view.retain()
+}
+
+/// Retângulo em coordenadas da lista (origem no topo).
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(0.0), h.max(0.0)))
+}
+
+fn decorative(view: &NSView) {
+    view.setAccessibilityElement(false);
+}
+
+fn semibold(size: f64) -> Retained<NSFont> {
+    unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightSemibold) }
+}
+
+fn tabular(size: f64, bold: bool) -> Retained<NSFont> {
+    unsafe {
+        NSFont::monospacedDigitSystemFontOfSize_weight(
+            size,
+            if bold {
+                NSFontWeightSemibold
+            } else {
+                NSFontWeightMedium
+            },
+        )
+    }
+}
+
+fn single_line(label: &NSTextField) {
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setUsesSingleLineMode(true);
+    label.setAllowsDefaultTighteningForTruncation(false);
+}
+
+impl AppDelegate {
+    pub(super) fn sidebar_state(&self) -> SidebarState {
+        self.ivars()
+            .context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.hub.sidebar_state())
+            .unwrap_or_default()
+    }
+
+    fn icon_button(
+        &self,
+        mtm: MainThreadMarker,
+        symbol: &str,
+        label: &str,
+        size: f64,
+        style: ButtonStyle,
+        action: Sel,
+    ) -> Retained<theme::Button> {
+        let button = self.make_chrome_button(mtm, "", NSRect::ZERO, style, action, -1);
+        button.set_symbol(symbol, label, size, unsafe { NSFontWeightRegular });
+        button.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+        button.setToolTip(Some(&NSString::from_str(label)));
+        button
+    }
+
+    pub(super) fn build_top_bar(&self, mtm: MainThreadMarker) -> TopBarControls {
+        let bar = make_custom_box(mtm, NSRect::ZERO, &theme::TOOLBAR.color(), 0.0);
+        bar.setContentViewMargins(NSSize::ZERO);
+        let separator = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        bar.addSubview(&separator);
+        let tools_separator = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        bar.addSubview(&tools_separator);
+
+        let sidebar_button = self.icon_button(
+            mtm,
+            "sidebar.left",
+            "Ocultar barra lateral",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Borderless,
+            sel!(toggleSidebar:),
+        );
+        sidebar_button.setAccessibilityHelp(Some(ns_string!("Controle Comando S")));
+        bar.addSubview(&sidebar_button);
+
+        let title_label = make_label(
+            mtm,
+            "Idle Hub",
+            NSRect::ZERO,
+            &semibold(theme::NAME_SIZE),
+            &theme::TEXT.color(),
+        );
+        single_line(&title_label);
+        bar.addSubview(&title_label);
+        let subtitle_label = make_label(
+            mtm,
+            "",
+            NSRect::ZERO,
+            &NSFont::systemFontOfSize(theme::SMALL_TEXT_SIZE),
+            &theme::TEXT_SECONDARY.color(),
+        );
+        single_line(&subtitle_label);
+        bar.addSubview(&subtitle_label);
+
+        let account_picker =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+        account_picker.setAccessibilityLabel(Some(ns_string!("Conta em foco")));
+        account_picker.setFont(Some(&semibold(theme::NAME_SIZE)));
+        unsafe {
+            account_picker.setTarget(Some(self));
+            account_picker.setAction(Some(sel!(selectAccountFromPicker:)));
+        }
+        account_picker.setHidden(true);
+        bar.addSubview(&account_picker);
+
+        let mode_control = theme::ModeControl::new(
+            mtm,
+            NSRect::new(NSPoint::ZERO, NSSize::new(180.0, theme::CONTROL_HEIGHT)),
+        );
+        unsafe {
+            mode_control.setTarget(Some(self));
+            mode_control.setAction(Some(sel!(selectViewMode:)));
+        }
+        bar.addSubview(&mode_control);
+
+        let catalog_button = self.icon_button(
+            mtm,
+            "books.vertical",
+            "Catálogo",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Toggle,
+            sel!(toggleCatalogPanel:),
+        );
+        catalog_button.setToolTip(Some(ns_string!(
+            "Jogos testados no Mac, com URL oficial e compatibilidade (⌘K)"
+        )));
+        catalog_button.setAccessibilityHelp(Some(ns_string!("Comando K")));
+        bar.addSubview(&catalog_button);
+
+        let history_button = self.icon_button(
+            mtm,
+            "clock.arrow.circlepath",
+            "Histórico",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Toggle,
+            sel!(toggleHistoryPanel:),
+        );
+        history_button.setToolTip(Some(ns_string!(
+            "Ver estado das sessões e histórico local (⌘Y)"
+        )));
+        history_button.setAccessibilityHelp(Some(ns_string!("Comando Y")));
+        bar.addSubview(&history_button);
+
+        let live_button = self.icon_button(
+            mtm,
+            "dot.radiowaves.left.and.right",
+            "Painel de lives",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Toggle,
+            sel!(toggleLivePanel:),
+        );
+        live_button.setToolTip(Some(ns_string!(
+            "Lives da Twitch e da Kick ao lado do jogo, sem recarregar as sessões (⌘⌥L)"
+        )));
+        live_button.setAccessibilityHelp(Some(ns_string!("Comando Opção L")));
+        bar.addSubview(&live_button);
+
+        let add_button = self.icon_button(
+            mtm,
+            "plus",
+            "Nova aba de jogo",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Bordered,
+            sel!(openNewTab:),
+        );
+        add_button.setContentTintColor(Some(&theme::TEXT.color()));
+        add_button.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
+        add_button.setAccessibilityHelp(Some(ns_string!("Comando T")));
+        bar.addSubview(&add_button);
+
+        TopBarControls {
+            bar,
+            separator,
+            tools_separator,
+            sidebar_button,
+            title_label,
+            subtitle_label,
+            account_picker,
+            mode_control,
+            catalog_button,
+            history_button,
+            live_button,
+            add_button,
+        }
+    }
+
+    pub(super) fn build_sidebar(&self, mtm: MainThreadMarker) -> SidebarControls {
+        let container = make_custom_box(mtm, NSRect::ZERO, &theme::SIDEBAR.color(), 0.0);
+        container.setContentViewMargins(NSSize::ZERO);
+        let edge = make_custom_box(mtm, NSRect::ZERO, &theme::SIDEBAR_EDGE.color(), 0.0);
+
+        let section_label = make_label(
+            mtm,
+            "Jogos",
+            NSRect::ZERO,
+            &semibold(theme::SMALL_TEXT_SIZE),
+            &theme::TEXT_SECONDARY.color(),
+        );
+        container.addSubview(&section_label);
+        let total_label = make_label(
+            mtm,
+            "",
+            NSRect::ZERO,
+            &tabular(theme::SMALL_TEXT_SIZE, false),
+            &theme::TEXT_SECONDARY.color(),
+        );
+        total_label.setAlignment(NSTextAlignment::Right);
+        container.addSubview(&total_label);
+
+        let scroll_view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+        scroll_view.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
+        scroll_view.setHasVerticalScroller(true);
+        scroll_view.setAutohidesScrollers(true);
+        scroll_view.setScrollerStyle(NSScrollerStyle::Overlay);
+        scroll_view.setDrawsBackground(false);
+        scroll_view.setAccessibilityLabel(Some(ns_string!("Jogos e contas")));
+        container.addSubview(&scroll_view);
+
+        // Vínculo do Mac: estado e ações, acima do rodapé da conta.
+        let link_separator = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        container.addSubview(&link_separator);
+        let link_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        let account_status_label = make_label(
+            mtm,
+            "○ Mac não vinculado",
+            NSRect::ZERO,
+            &NSFont::systemFontOfSize(theme::SMALL_TEXT_SIZE),
+            &theme::TEXT_SECONDARY.color(),
+        );
+        single_line(&account_status_label);
+        link_strip.addSubview(&account_status_label);
+        let verify_link_button = self.icon_button(
+            mtm,
+            "arrow.clockwise",
+            "Verificar hub",
+            12.0,
+            ButtonStyle::Borderless,
+            sel!(verifyDeviceLink:),
+        );
+        verify_link_button.setToolTip(Some(ns_string!(
+            "Consultar status do vínculo deste Mac no servidor do Idle Hub"
+        )));
+        link_strip.addSubview(&verify_link_button);
+        let unlink_button = self.icon_button(
+            mtm,
+            "minus.circle",
+            "Desvincular este Mac",
+            12.0,
+            ButtonStyle::Borderless,
+            sel!(unlinkDevice:),
+        );
+        unlink_button.setToolTip(Some(ns_string!(
+            "Remover credencial deste Mac das Chaves do macOS e desvincular"
+        )));
+        link_strip.addSubview(&unlink_button);
+        container.addSubview(&link_strip);
+
+        // Rodapé: conta em foco, cofre e compactar.
+        let footer = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        let footer_title = make_label(
+            mtm,
+            "",
+            NSRect::ZERO,
+            &semibold(theme::CONTROL_TEXT_SIZE),
+            &theme::TEXT.color(),
+        );
+        single_line(&footer_title);
+        footer.addSubview(&footer_title);
+        let footer_detail = make_label(
+            mtm,
+            "",
+            NSRect::ZERO,
+            &tabular(theme::SMALL_TEXT_SIZE, false),
+            &theme::TEXT_SECONDARY.color(),
+        );
+        single_line(&footer_detail);
+        footer.addSubview(&footer_detail);
+        let login_button = self.icon_button(
+            mtm,
+            "key",
+            "Abrir cofre",
+            theme::TOOLBAR_ICON_SIZE - 2.0,
+            ButtonStyle::Borderless,
+            sel!(toggleLoginForSelectedAccount:),
+        );
+        login_button.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas L")));
+        footer.addSubview(&login_button);
+        let compact_button = self.icon_button(
+            mtm,
+            "sidebar.squares.left",
+            "Compactar barra lateral",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Borderless,
+            sel!(toggleSidebarCompact:),
+        );
+        compact_button.setToolTip(Some(ns_string!("Compactar barra lateral (⌥⌘S)")));
+        compact_button.setAccessibilityHelp(Some(ns_string!("Opção Comando S")));
+        footer.addSubview(&compact_button);
+        container.addSubview(&footer);
+
+        // Pé do trilho: nova aba e expandir.
+        let rail_add_button = self.icon_button(
+            mtm,
+            "plus",
+            "Nova aba de jogo",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Borderless,
+            sel!(openNewTab:),
+        );
+        rail_add_button.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
+        rail_add_button.setAccessibilityHelp(Some(ns_string!("Comando T")));
+        container.addSubview(&rail_add_button);
+        let rail_expand_button = self.icon_button(
+            mtm,
+            "sidebar.squares.left",
+            "Expandir barra lateral",
+            theme::TOOLBAR_ICON_SIZE,
+            ButtonStyle::Borderless,
+            sel!(toggleSidebarCompact:),
+        );
+        rail_expand_button.setToolTip(Some(ns_string!("Expandir barra lateral (⌥⌘S)")));
+        rail_expand_button.setAccessibilityHelp(Some(ns_string!("Opção Comando S")));
+        container.addSubview(&rail_expand_button);
+
+        SidebarControls {
+            container,
+            edge,
+            section_label,
+            total_label,
+            scroll_view,
+            link_separator: link_separator.clone(),
+            link_strip,
+            account_status_label,
+            verify_link_button,
+            unlink_button,
+            footer,
+            footer_title,
+            footer_detail,
+            login_button,
+            compact_button,
+            rail_add_button,
+            rail_expand_button,
+            horizontal_dividers: vec![link_separator],
+            selected_plates: RefCell::new(Vec::new()),
+            built: Cell::new(None),
+            key_views: RefCell::new(Vec::new()),
+            content_height: Cell::new(0.0),
+            narrowed: Cell::new(false),
+        }
+    }
+
+    /// Posiciona barra lateral e barra superior e devolve `(x, largura, altura)` da área
+    /// à direita da barra lateral, abaixo da barra superior.
+    pub(super) fn layout_chrome(&self) -> Option<(f64, f64, f64)> {
+        let root_view = self.ivars().window.get()?.contentView()?;
+        let root = root_view.bounds();
+        let (w, h) = (root.size.width, root.size.height);
+        let mode = self.sidebar_state().mode;
+        let sw = sidebar_width(mode, w);
+        // A divisória fica dentro da largura da barra: o jogo começa em ponto inteiro.
+        let content_x = sw;
+        let content_w = (w - content_x).max(0.0);
+        let content_h = (h - TOP_BAR_HEIGHT).max(0.0);
+
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            let expanded = mode == SidebarMode::Expanded;
+            let compact = mode == SidebarMode::Compact;
+            sb.container.setHidden(sw == 0.0);
+            sb.edge.setHidden(sw == 0.0);
+            sb.container
+                .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(sw, h)));
+            sb.edge.setFrame(NSRect::new(
+                NSPoint::new(sw - theme::DIVIDER_WIDTH, 0.0),
+                NSSize::new(theme::DIVIDER_WIDTH, h),
+            ));
+            for view in [
+                &*sb.section_label as &NSView,
+                &sb.total_label,
+                &sb.link_separator,
+                &sb.link_strip,
+                &sb.footer,
+            ] {
+                view.setHidden(!expanded);
+            }
+            sb.rail_add_button.setHidden(!compact);
+            sb.rail_expand_button.setHidden(!compact);
+
+            if expanded {
+                let label_y = h - 4.0 - SECTION_HEIGHT + 5.0;
+                sb.section_label
+                    .setFrame(rect(16.0, label_y, sw - 32.0 - 90.0, 16.0));
+                sb.total_label
+                    .setFrame(rect(sw - 16.0 - 90.0, label_y, 90.0, 16.0));
+                sb.footer.setFrame(rect(0.0, 0.0, sw, FOOTER_HEIGHT));
+                let buttons_w = 2.0 * theme::CONTROL_HEIGHT + TOP_BAR_GAP;
+                sb.compact_button.setFrame(rect(
+                    sw - 8.0 - theme::CONTROL_HEIGHT,
+                    12.0,
+                    theme::CONTROL_HEIGHT,
+                    theme::CONTROL_HEIGHT,
+                ));
+                sb.login_button.setFrame(rect(
+                    sw - 8.0 - buttons_w,
+                    12.0,
+                    theme::CONTROL_HEIGHT,
+                    theme::CONTROL_HEIGHT,
+                ));
+                let text_w = sw - 16.0 - buttons_w - 16.0;
+                sb.footer_title.setFrame(rect(16.0, 27.0, text_w, 16.0));
+                sb.footer_detail.setFrame(rect(16.0, 10.0, text_w, 15.0));
+                sb.link_strip
+                    .setFrame(rect(0.0, FOOTER_HEIGHT, sw, LINK_STRIP_HEIGHT));
+                sb.unlink_button
+                    .setFrame(rect(sw - 8.0 - 24.0, 2.0, 24.0, 24.0));
+                sb.verify_link_button
+                    .setFrame(rect(sw - 8.0 - 52.0, 2.0, 24.0, 24.0));
+                sb.account_status_label
+                    .setFrame(rect(16.0, 6.0, sw - 16.0 - 60.0 - 4.0, 16.0));
+                let list_bottom = FOOTER_HEIGHT + LINK_STRIP_HEIGHT;
+                sb.link_separator
+                    .setFrame(rect(0.0, list_bottom, sw, theme::DIVIDER_WIDTH));
+                // Em pontos inteiros: meia linha a mais faria a lista rolar sem precisar.
+                let list_y = (list_bottom + theme::DIVIDER_WIDTH).ceil();
+                sb.scroll_view.setFrame(rect(
+                    0.0,
+                    list_y,
+                    sw,
+                    (h - SECTION_HEIGHT - 4.0 - list_y).floor(),
+                ));
+            } else if compact {
+                let x = (sw - theme::CONTROL_HEIGHT) / 2.0;
+                sb.rail_expand_button.setFrame(rect(
+                    x,
+                    10.0,
+                    theme::CONTROL_HEIGHT,
+                    theme::CONTROL_HEIGHT,
+                ));
+                sb.rail_add_button.setFrame(rect(
+                    x,
+                    10.0 + theme::CONTROL_HEIGHT + 6.0,
+                    theme::CONTROL_HEIGHT,
+                    theme::CONTROL_HEIGHT,
+                ));
+                sb.scroll_view
+                    .setFrame(rect(0.0, RAIL_FOOTER_HEIGHT, sw, h - RAIL_FOOTER_HEIGHT));
+            }
+        }
+
+        if let Some(tb) = self.ivars().top_bar_controls.get() {
+            let bar_w = content_w;
+            tb.bar
+                .setFrame(rect(content_x, content_h, bar_w, TOP_BAR_HEIGHT));
+            tb.separator
+                .setFrame(rect(0.0, 0.0, bar_w, theme::DIVIDER_WIDTH));
+            let control_y = (TOP_BAR_HEIGHT - theme::CONTROL_HEIGHT) / 2.0;
+            let size = theme::CONTROL_HEIGHT;
+            tb.sidebar_button
+                .setFrame(rect(TOP_BAR_PADDING_LEFT, control_y, size, size));
+            let mut right = bar_w - TOP_BAR_PADDING_RIGHT;
+            for button in [
+                &tb.add_button,
+                &tb.live_button,
+                &tb.history_button,
+                &tb.catalog_button,
+            ] {
+                right -= size;
+                button.setFrame(rect(right, control_y, size, size));
+                right -= TOP_BAR_GAP;
+            }
+            right -= theme::DIVIDER_WIDTH;
+            tb.tools_separator.setFrame(rect(
+                right,
+                (TOP_BAR_HEIGHT - 20.0) / 2.0,
+                theme::DIVIDER_WIDTH,
+                20.0,
+            ));
+            right -= TOP_BAR_GAP;
+            let mode_w = tb.mode_control.update_available_width(bar_w);
+            right -= mode_w;
+            tb.mode_control
+                .setFrame(rect(right, control_y, mode_w, size));
+            right -= TOP_BAR_GAP;
+            let title_x = TOP_BAR_PADDING_LEFT + size + TOP_BAR_GAP;
+            let title_w = right - title_x;
+            tb.title_label.setFrame(rect(title_x, 22.0, title_w, 17.0));
+            tb.subtitle_label
+                .setFrame(rect(title_x, 6.0, title_w, 15.0));
+            tb.account_picker
+                .setFrame(rect(title_x, control_y, title_w.min(320.0), size));
+        }
+
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            if sb.built.get() != Some((mode, sw)) || needs_narrow_list(sb) != sb.narrowed.get() {
+                self.rebuild_sidebar();
+            } else {
+                fit_document(sb);
+            }
+        }
+        Some((content_x, content_w, content_h))
+    }
+
+    fn sidebar_data(&self) -> Option<SidebarData> {
+        let guard = self.ivars().context.borrow();
+        let ctx = guard.as_ref()?;
+        let groups = ctx.hub.sidebar_groups().unwrap_or_default();
+        let total_active = groups.iter().map(|g| g.active_count).sum();
+        let selected_id = ctx.hub.selected_account_id();
+        let shown_id = selected_id.filter(|_| self.ivars().overlay.get() == MainOverlay::None);
+        Some(SidebarData {
+            total_active,
+            selected_id,
+            shown_id,
+            current_group: ctx.hub.current_group_id(),
+            shortcut_ids: ctx.hub.shortcut_account_ids().unwrap_or_default(),
+            groups,
+        })
+    }
+
+    pub(super) fn rebuild_sidebar(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let Some(sidebar) = self.ivars().sidebar_controls.get() else {
+            return;
+        };
+        let Some(data) = self.sidebar_data() else {
+            return;
+        };
+        let root_w = self
+            .ivars()
+            .window
+            .get()
+            .and_then(|w| w.contentView())
+            .map_or(0.0, |v| v.bounds().size.width);
+        let mode = self.sidebar_state().mode;
+        let width = sidebar_width(mode, root_w);
+        sidebar.built.set(Some((mode, width)));
+
+        sidebar
+            .total_label
+            .setStringValue(&NSString::from_str(&match data.total_active {
+                0 => "nenhuma ativa".to_string(),
+                1 => "1 ativa".to_string(),
+                n => format!("{n} ativas"),
+            }));
+        self.sync_sidebar_footer(sidebar, &data);
+
+        let mut builder = ListBuilder::default();
+        let build = |list_w: f64, builder: &mut ListBuilder| match mode {
+            SidebarMode::Expanded => Some(self.build_expanded_list(mtm, &data, list_w, builder)),
+            SidebarMode::Compact => Some(self.build_rail(mtm, &data, list_w, builder)),
+            SidebarMode::Hidden => None,
+        };
+        let mut doc_view = build(width, &mut builder);
+        // A barra de rolagem clássica (mouse conectado) ocupa largura: se a lista rola,
+        // ela é refeita mais estreita para a barra não cobrir o × nem o ⌘N.
+        let content_h = doc_view.as_ref().map_or(0.0, |doc| doc.frame().size.height);
+        sidebar.content_height.set(content_h);
+        sidebar.narrowed.set(needs_narrow_list(sidebar));
+        if sidebar.narrowed.get() {
+            let scroller_w = NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                NSControlSize::Regular,
+                NSScrollerStyle::Legacy,
+                mtm,
+            );
+            builder = ListBuilder::default();
+            doc_view = build(width - scroller_w, &mut builder);
+        }
+        sidebar
+            .content_height
+            .set(doc_view.as_ref().map_or(0.0, |doc| doc.frame().size.height));
+        match doc_view {
+            Some(doc) => {
+                sidebar.scroll_view.setDocumentView(Some(&doc));
+                fit_document(sidebar);
+            }
+            None => sidebar.scroll_view.setDocumentView(None),
+        }
+
+        // Ordem de Tab: barra superior → lista → rodapé ou pé do trilho → barra superior.
+        let mut chain = builder.key_views.clone();
+        match mode {
+            SidebarMode::Expanded => {
+                for button in [
+                    &sidebar.login_button,
+                    &sidebar.compact_button,
+                    &sidebar.verify_link_button,
+                    &sidebar.unlink_button,
+                ] {
+                    chain.push(as_view(button));
+                }
+            }
+            SidebarMode::Compact => {
+                chain.push(as_view(&sidebar.rail_add_button));
+                chain.push(as_view(&sidebar.rail_expand_button));
+            }
+            SidebarMode::Hidden => {}
+        }
+        *sidebar.key_views.borrow_mut() = chain;
+        *sidebar.selected_plates.borrow_mut() = builder.plates;
+        *self.ivars().sidebar_rows.borrow_mut() = builder.records;
+        *self.ivars().sidebar_account_ids.borrow_mut() = builder.account_ids;
+        *self.ivars().sidebar_group_ids.borrow_mut() = builder.group_ids;
+        self.sync_top_bar();
+    }
+
+    fn sync_sidebar_footer(&self, sidebar: &SidebarControls, data: &SidebarData) {
+        let selected = data.selected_id.and_then(|id| data.find_account(id));
+        match selected {
+            Some((group, account)) => {
+                let health = self.ivars().recovery.borrow().health_snapshot(account.id);
+                sidebar
+                    .footer_title
+                    .setStringValue(&NSString::from_str(&account.account_name));
+                sidebar
+                    .footer_title
+                    .setToolTip(Some(&NSString::from_str(&account.account_name)));
+                let detail = format!("{} · {}", state_label(account, &health), group.group.name);
+                sidebar
+                    .footer_detail
+                    .setStringValue(&NSString::from_str(&detail));
+                sidebar
+                    .footer_detail
+                    .setToolTip(Some(&NSString::from_str(&detail)));
+                let label = format!("Abrir cofre de {}", account.account_name);
+                sidebar
+                    .login_button
+                    .setAccessibilityLabel(Some(&NSString::from_str(&label)));
+                sidebar
+                    .login_button
+                    .setToolTip(Some(&NSString::from_str(&format!("{label} (⌘⇧L)"))));
+                sidebar.login_button.setEnabled(true);
+            }
+            None => {
+                sidebar
+                    .footer_title
+                    .setStringValue(ns_string!("Nenhuma conta em foco"));
+                sidebar.footer_title.setToolTip(None);
+                sidebar
+                    .footer_detail
+                    .setStringValue(ns_string!("⌘T abre um jogo"));
+                sidebar.footer_detail.setToolTip(None);
+                sidebar
+                    .login_button
+                    .setAccessibilityLabel(Some(ns_string!("Abrir cofre")));
+                sidebar
+                    .login_button
+                    .setToolTip(Some(ns_string!("Selecione uma conta para abrir o cofre")));
+                sidebar.login_button.setEnabled(false);
+            }
+        }
+    }
+
+    fn add_notice_and_empty_state(
+        &self,
+        mtm: MainThreadMarker,
+        doc: &NSView,
+        data: &SidebarData,
+        width: f64,
+        y: &mut f64,
+    ) {
+        let inner_w = width - 2.0 * LIST_PADDING_X;
+        // Aviso na lista (ex.: reabrir a 5ª conta de um jogo já em 4/4).
+        if let Some(notice) = self.ivars().sidebar_notice.borrow().clone() {
+            let banner_h = 74.0;
+            let banner = make_custom_box(
+                mtm,
+                rect(LIST_PADDING_X, *y, inner_w, banner_h),
+                &theme::TAG_WARN.color(),
+                8.0,
+            );
+            banner.setBorderWidth(1.0);
+            banner.setBorderColor(
+                &theme::STATUS_WARN_TEXT
+                    .color()
+                    .colorWithAlphaComponent(0.55),
+            );
+            let label = make_wrapping_label(
+                mtm,
+                &notice,
+                rect(8.0, 8.0, inner_w - 34.0, banner_h - 14.0),
+                &NSFont::systemFontOfSize(theme::SMALL_TEXT_SIZE),
+                &theme::TEXT.color(),
+            );
+            banner.addSubview(&label);
+            let dismiss = self.make_chrome_button(
+                mtm,
+                "",
+                rect(inner_w - 26.0, banner_h - 26.0, 22.0, 22.0),
+                ButtonStyle::Borderless,
+                sel!(dismissSidebarNotice:),
+                -1,
+            );
+            dismiss.set_symbol("xmark", "Fechar aviso", 9.0, unsafe {
+                NSFontWeightSemibold
+            });
+            dismiss.setToolTip(Some(ns_string!("Fechar aviso")));
+            banner.addSubview(&dismiss);
+            doc.addSubview(&banner);
+            *y += banner_h + 6.0;
+        }
+        if data.groups.is_empty() && width > 100.0 {
+            let empty = make_wrapping_label(
+                mtm,
+                "Nenhum jogo aberto ainda.\n\nUse + na barra superior ou ⌘T para abrir uma URL HTTPS em um perfil isolado, ou ⌘K para o catálogo.",
+                rect(16.0, *y + 12.0, width - 32.0, 110.0),
+                &NSFont::systemFontOfSize(theme::CONTROL_TEXT_SIZE),
+                &theme::TEXT_SECONDARY.color(),
+            );
+            doc.addSubview(&empty);
+            *y += 130.0;
+        }
+    }
+
+    fn build_expanded_list(
+        &self,
+        mtm: MainThreadMarker,
+        data: &SidebarData,
+        width: f64,
+        out: &mut ListBuilder,
+    ) -> Retained<FlippedView> {
+        let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, width, 100.0));
+        let row_w = width - 2.0 * LIST_PADDING_X;
+        let x0 = LIST_PADDING_X;
+        let mut y = 2.0;
+        self.add_notice_and_empty_state(mtm, &doc, data, width, &mut y);
+
+        for group_view in &data.groups {
+            let group = &group_view.group;
+            let group_idx = out.group_ids.len() as isize;
+            out.group_ids.push(group.id);
+            y += GROUP_MARGIN_TOP;
+            let selected = data.current_group == Some(group.id);
+            let collapsed = self.ivars().collapsed_groups.borrow().contains(&group.id);
+            let at_limit = group_view.active_count >= group_view.max_concurrent_sessions;
+
+            let background = make_custom_box(
+                mtm,
+                rect(x0, y, row_w, GROUP_HEIGHT),
+                &fill_if(selected, theme::GROUP_SELECTED),
+                theme::ROW_RADIUS,
+            );
+            if selected {
+                apply_plate_contrast(&background);
+                out.plates.push(background.clone());
+            }
+            doc.addSubview(&background);
+            if selected {
+                doc.addSubview(&mark_label(mtm, x0 + 1.0, y));
+            }
+
+            let monogram =
+                monogram_view(mtm, group_view, rect(x0 + 22.0, y + 6.0, 18.0, 18.0), 9.5);
+            doc.addSubview(&monogram);
+
+            let add_x = x0 + row_w - 4.0 - 24.0;
+            let counter_w = 28.0;
+            let counter_x = add_x - 4.0 - counter_w;
+            let name_x = x0 + 46.0;
+            let name = make_label(
+                mtm,
+                &group.name,
+                rect(name_x, y + 6.0, counter_x - ROW_GAP - name_x, 18.0),
+                &semibold(theme::NAME_SIZE),
+                &theme::TEXT.color(),
+            );
+            single_line(&name);
+            decorative(&name);
+            doc.addSubview(&name);
+            let counter = make_label(
+                mtm,
+                &format!(
+                    "{}/{}",
+                    group_view.active_count, group_view.max_concurrent_sessions
+                ),
+                rect(counter_x, y + 7.0, counter_w, 16.0),
+                &tabular(theme::SMALL_TEXT_SIZE, false),
+                &if at_limit {
+                    theme::STATUS_WARN_TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                }
+                .color(),
+            );
+            counter.setAlignment(NSTextAlignment::Right);
+            decorative(&counter);
+            doc.addSubview(&counter);
+
+            // Alvo do cabeçalho: tudo menos o chevron e o +.
+            let select = self.make_chrome_button(
+                mtm,
+                "",
+                rect(x0 + 22.0, y, add_x - x0 - 22.0, GROUP_HEIGHT),
+                ButtonStyle::Borderless,
+                sel!(selectGroupFromSidebar:),
+                group_idx,
+            );
+            let group_value = if at_limit {
+                format!(
+                    "{} de {} contas ativas, limite atingido",
+                    group_view.active_count, group_view.max_concurrent_sessions
+                )
+            } else {
+                format!(
+                    "{} de {} contas ativas",
+                    group_view.active_count, group_view.max_concurrent_sessions
+                )
+            };
+            select.setAccessibilityLabel(Some(&NSString::from_str(&group.name)));
+            select.setAccessibilityValueDescription(Some(&NSString::from_str(&group_value)));
+            select.setAccessibilitySelected(selected);
+            select.setAccessibilityHelp(Some(ns_string!(
+                "Comando 1 a Comando 4 abrem as contas deste jogo"
+            )));
+            select.setToolTip(Some(&NSString::from_str(&format!(
+                "{} · {} — {group_value}",
+                group.name, group.group_key
+            ))));
+            doc.addSubview(&select);
+            out.key_views.push(as_view(&select));
+
+            let chevron = self.make_chrome_button(
+                mtm,
+                "",
+                rect(x0, y, 22.0, GROUP_HEIGHT),
+                ButtonStyle::Borderless,
+                sel!(toggleGroupDisclosure:),
+                group_idx,
+            );
+            let chevron_label = format!("Mostrar contas de {}", group.name);
+            chevron.set_symbol(
+                if collapsed {
+                    "chevron.right"
+                } else {
+                    "chevron.down"
+                },
+                &chevron_label,
+                9.0,
+                unsafe { NSFontWeightSemibold },
+            );
+            chevron.setContentTintColor(Some(&theme::ICON_TERTIARY.color()));
+            chevron.setAccessibilityValueDescription(Some(if collapsed {
+                ns_string!("recolhido")
+            } else {
+                ns_string!("expandido")
+            }));
+            chevron.setRefusesFirstResponder(true);
+            doc.addSubview(&chevron);
+
+            let add = self.make_chrome_button(
+                mtm,
+                "",
+                rect(add_x, y + 3.0, 24.0, 24.0),
+                ButtonStyle::Borderless,
+                sel!(openNewTabForGroup:),
+                group_idx,
+            );
+            let add_label = format!("Adicionar conta em {}", group.name);
+            add.set_symbol("plus", &add_label, 12.0, unsafe { NSFontWeightMedium });
+            add.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+            add.setToolTip(Some(&NSString::from_str(&add_label)));
+            add.setRefusesFirstResponder(true);
+            add.setHidden(at_limit);
+            doc.addSubview(&add);
+
+            out.records.push(SidebarRowRecord {
+                kind: "group",
+                id: group.id,
+                title: group.name.clone(),
+                selected,
+                shortcut: None,
+                tag: None,
+                parts: vec![
+                    ("row", as_view(&background)),
+                    ("select", as_view(&select)),
+                    ("name", as_view(&name)),
+                    ("counter", as_view(&counter)),
+                    ("chevron", as_view(&chevron)),
+                    ("add", as_view(&add)),
+                ],
+            });
+            y += GROUP_HEIGHT;
+
+            if collapsed {
+                continue;
+            }
+            for account in &group_view.accounts {
+                y += ROW_MARGIN_TOP;
+                self.build_account_row(mtm, &doc, data, account, &group.name, x0, y, row_w, out);
+                y += ROW_HEIGHT;
+            }
+        }
+
+        doc.setFrame(rect(0.0, 0.0, width, y + 10.0));
+        doc
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_account_row(
+        &self,
+        mtm: MainThreadMarker,
+        doc: &NSView,
+        data: &SidebarData,
+        account: &AccountProfile,
+        game_name: &str,
+        x0: f64,
+        y: f64,
+        row_w: f64,
+        out: &mut ListBuilder,
+    ) {
+        let acc_idx = out.account_ids.len() as isize;
+        out.account_ids.push(account.id);
+        let health = self.ivars().recovery.borrow().health_snapshot(account.id);
+        let state = session_state_for(account, &health);
+        let selected = data.shown_id == Some(account.id);
+        let shortcut = data.shortcut_label(account.id);
+        let mut tag = session_tag(account, &health);
+
+        let background = make_custom_box(
+            mtm,
+            rect(x0, y, row_w, ROW_HEIGHT),
+            &fill_if(selected, theme::PLATE),
+            theme::ROW_RADIUS,
+        );
+        if selected {
+            apply_plate_contrast(&background);
+            out.plates.push(background.clone());
+        }
+        doc.addSubview(&background);
+        if selected {
+            doc.addSubview(&mark_label(mtm, x0 + 1.0, y + 9.0));
+        }
+        let dot = status_dot(mtm, &state, rect(x0 + 11.0, y + 10.0, 8.0, 8.0));
+        doc.addSubview(&dot);
+
+        // Da direita para a esquerda: × (18, alvo 22 × 28), ⌘N (26) e etiqueta.
+        let close_draw_x = x0 + row_w - 4.0 - CLOSE_SIZE;
+        let keycap_x = close_draw_x - ROW_GAP - KEYCAP_WIDTH;
+        let after_keycap = if shortcut.is_some() {
+            keycap_x
+        } else {
+            close_draw_x
+        };
+        let name_x = x0 + ROW_INDENT;
+        let tag_font = semibold(10.5);
+        let mut tag_w = 0.0;
+        if let Some((text, _)) = &tag {
+            let probe = make_label(mtm, text, NSRect::ZERO, &tag_font, &theme::TEXT.color());
+            tag_w = probe.fittingSize().width.ceil() + 10.0;
+            if after_keycap - ROW_GAP - tag_w - ROW_GAP - name_x < MIN_NAME_WIDTH {
+                tag = None;
+                tag_w = 0.0;
+            }
+        }
+        let tag_x = after_keycap - ROW_GAP - tag_w;
+        let name_right = if tag.is_some() { tag_x } else { after_keycap };
+        let name_font = if selected {
+            semibold(theme::NAME_SIZE)
+        } else {
+            NSFont::systemFontOfSize(theme::NAME_SIZE)
+        };
+        let name = make_label(
+            mtm,
+            &account.account_name,
+            rect(name_x, y + 5.0, name_right - ROW_GAP - name_x, 18.0),
+            &name_font,
+            &if account.is_active {
+                theme::TEXT
+            } else {
+                theme::TEXT_SECONDARY
+            }
+            .color(),
+        );
+        single_line(&name);
+        decorative(&name);
+        doc.addSubview(&name);
+
+        let mut parts: Vec<(&'static str, Retained<NSView>)> =
+            vec![("row", as_view(&background)), ("name", as_view(&name))];
+
+        if let Some((text, bad)) = &tag {
+            let tag_box = make_custom_box(
+                mtm,
+                rect(tag_x, y + 6.0, tag_w, 16.0),
+                &if *bad {
+                    theme::TAG_BAD
+                } else {
+                    theme::TAG_WARN
+                }
+                .color(),
+                4.0,
+            );
+            decorative(&tag_box);
+            doc.addSubview(&tag_box);
+            let tag_label = make_label(
+                mtm,
+                text,
+                rect(tag_x, y + 7.0, tag_w, 14.0),
+                &tag_font,
+                &if *bad {
+                    theme::STATUS_BAD_TEXT
+                } else {
+                    theme::STATUS_WARN_TEXT
+                }
+                .color(),
+            );
+            tag_label.setAlignment(NSTextAlignment::Center);
+            decorative(&tag_label);
+            doc.addSubview(&tag_label);
+            parts.push(("tag", as_view(&tag_label)));
+        }
+        if let Some(text) = &shortcut {
+            let keycap = make_custom_box(
+                mtm,
+                rect(keycap_x, y + 5.0, KEYCAP_WIDTH, KEYCAP_HEIGHT),
+                &if selected {
+                    theme::ACCENT_SOFT
+                } else {
+                    theme::KEYCAP_FILL
+                }
+                .color(),
+                4.0,
+            );
+            decorative(&keycap);
+            doc.addSubview(&keycap);
+            let keycap_label = make_label(
+                mtm,
+                text,
+                rect(keycap_x, y + 6.0, KEYCAP_WIDTH, 16.0),
+                &tabular(theme::SMALL_TEXT_SIZE, false),
+                &if selected {
+                    theme::ACCENT_TEXT
+                } else {
+                    theme::KEYCAP_TEXT
+                }
+                .color(),
+            );
+            keycap_label.setAlignment(NSTextAlignment::Center);
+            decorative(&keycap_label);
+            doc.addSubview(&keycap_label);
+            parts.push(("shortcut", as_view(&keycap_label)));
+        }
+
+        // Alvo da linha: a linha inteira menos o ×.
+        let close_hit_x = close_draw_x - 2.0;
+        let select = self.make_chrome_button(
+            mtm,
+            "",
+            rect(x0, y, close_hit_x - x0, ROW_HEIGHT),
+            ButtonStyle::Borderless,
+            sel!(selectAccountFromSidebar:),
+            acc_idx,
+        );
+        let label = state_label(account, &health);
+        let value = match &shortcut {
+            Some(_) => format!(
+                "{}, atalho Comando {}",
+                label.to_lowercase(),
+                data.shortcut_ids
+                    .iter()
+                    .position(|id| *id == account.id)
+                    .map_or(0, |idx| idx + 1)
+            ),
+            None => label.to_lowercase(),
+        };
+        select.setAccessibilityLabel(Some(&NSString::from_str(&account.account_name)));
+        select.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
+        select.setAccessibilitySelected(selected);
+        let mut tip = format!("{} — {label}", account.account_name);
+        if let Some(text) = &shortcut {
+            tip.push_str(&format!(" · {text}"));
+        }
+        if let Some(reason) = health.state.reason().filter(|_| account.is_active) {
+            tip.push_str(&format!(" ({reason})"));
+        }
+        if !account.is_active {
+            tip.push_str(" · clique para reabrir no perfil salvo");
+        }
+        select.setToolTip(Some(&NSString::from_str(&tip)));
+        let menu = self.account_context_menu(mtm, account, acc_idx);
+        unsafe { select.setMenu(Some(&menu)) };
+        doc.addSubview(&select);
+        out.key_views.push(as_view(&select));
+        parts.push(("select", as_view(&select)));
+
+        let close = if account.is_active {
+            let close = self.make_chrome_button(
+                mtm,
+                "",
+                rect(close_hit_x, y, CLOSE_SIZE + 4.0, ROW_HEIGHT),
+                ButtonStyle::Borderless,
+                sel!(closeSessionFromSidebar:),
+                acc_idx,
+            );
+            let close_label = format!("Encerrar sessão de {}", account.account_name);
+            close.set_symbol("xmark", &close_label, 9.0, unsafe { NSFontWeightSemibold });
+            close.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas W")));
+            close.setToolTip(Some(&NSString::from_str(&format!(
+                "{close_label} (mantém o perfil salvo)"
+            ))));
+            close
+        } else {
+            let delete = self.make_chrome_button(
+                mtm,
+                "",
+                rect(close_hit_x, y, CLOSE_SIZE + 4.0, ROW_HEIGHT),
+                ButtonStyle::Borderless,
+                sel!(deleteAccountFromSidebar:),
+                acc_idx,
+            );
+            let delete_label = format!("Remover perfil de {}", account.account_name);
+            delete.set_symbol("trash", &delete_label, 10.0, unsafe { NSFontWeightRegular });
+            delete.setToolTip(Some(&NSString::from_str(&format!(
+                "{delete_label} permanentemente"
+            ))));
+            delete
+        };
+        close.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+        close.setRefusesFirstResponder(true);
+        doc.addSubview(&close);
+        parts.push(("close", as_view(&close)));
+
+        out.records.push(SidebarRowRecord {
+            kind: "account",
+            id: account.id,
+            title: format!("{game_name} · {}", account.account_name),
+            selected,
+            shortcut,
+            tag: tag.map(|(text, _)| text),
+            parts,
+        });
+    }
+
+    /// Menu da conta (clique secundário): encerrar, remover e cofre, também no trilho.
+    fn account_context_menu(
+        &self,
+        mtm: MainThreadMarker,
+        account: &AccountProfile,
+        acc_idx: isize,
+    ) -> Retained<NSMenu> {
+        let menu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(&account.account_name),
+        );
+        let add = |title: &str, action: Sel| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    ns_string!(""),
+                )
+            };
+            item.setTag(acc_idx);
+            unsafe { item.setTarget(Some(self)) };
+            menu.addItem(&item);
+        };
+        if account.is_active {
+            add("Encerrar sessão", sel!(closeSessionFromSidebar:));
+        } else {
+            add("Reabrir sessão", sel!(selectAccountFromSidebar:));
+            add("Remover perfil…", sel!(deleteAccountFromSidebar:));
+        }
+        add("Abrir cofre", sel!(openLoginFromSidebar:));
+        menu
+    }
+
+    fn build_rail(
+        &self,
+        mtm: MainThreadMarker,
+        data: &SidebarData,
+        width: f64,
+        out: &mut ListBuilder,
+    ) -> Retained<FlippedView> {
+        let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, width, 100.0));
+        let mut y = 8.0;
+        let gx = ((width - RAIL_GROUP_WIDTH) / 2.0).clamp(0.0, RAIL_GROUP_X);
+        for (index, group_view) in data.groups.iter().enumerate() {
+            let group = &group_view.group;
+            let group_idx = out.group_ids.len() as isize;
+            out.group_ids.push(group.id);
+            let selected = data.current_group == Some(group.id);
+            let at_limit = group_view.active_count >= group_view.max_concurrent_sessions;
+            let block_h = 52.0 + group_view.accounts.len() as f64 * RAIL_ACCOUNT_STEP + 2.0;
+
+            let background = make_custom_box(
+                mtm,
+                rect(gx, y, RAIL_GROUP_WIDTH, block_h),
+                &fill_if(selected, theme::GROUP_SELECTED),
+                10.0,
+            );
+            if selected {
+                apply_plate_contrast(&background);
+                out.plates.push(background.clone());
+            }
+            doc.addSubview(&background);
+            doc.addSubview(&monogram_view(
+                mtm,
+                group_view,
+                rect(gx + 7.0, y + 6.0, 26.0, 26.0),
+                10.5,
+            ));
+            let counter = make_label(
+                mtm,
+                &format!(
+                    "{}/{}",
+                    group_view.active_count, group_view.max_concurrent_sessions
+                ),
+                rect(gx, y + 34.0, RAIL_GROUP_WIDTH, 13.0),
+                &tabular(9.5, false),
+                &if at_limit {
+                    theme::STATUS_WARN_TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                }
+                .color(),
+            );
+            counter.setAlignment(NSTextAlignment::Center);
+            decorative(&counter);
+            doc.addSubview(&counter);
+            if selected {
+                doc.addSubview(&mark_label(mtm, gx + 1.0, y + 1.0));
+            }
+            let select = self.make_chrome_button(
+                mtm,
+                "",
+                rect(gx, y, RAIL_GROUP_WIDTH, 48.0),
+                ButtonStyle::Borderless,
+                sel!(selectGroupFromSidebar:),
+                group_idx,
+            );
+            let value = format!(
+                "{} de {} contas ativas",
+                group_view.active_count, group_view.max_concurrent_sessions
+            );
+            select.setAccessibilityLabel(Some(&NSString::from_str(&group.name)));
+            select.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
+            select.setAccessibilitySelected(selected);
+            select.setToolTip(Some(&NSString::from_str(&format!(
+                "{} — {value}",
+                group.name
+            ))));
+            doc.addSubview(&select);
+            out.key_views.push(as_view(&select));
+            out.records.push(SidebarRowRecord {
+                kind: "rail_group",
+                id: group.id,
+                title: group.name.clone(),
+                selected,
+                shortcut: None,
+                tag: None,
+                parts: vec![("row", as_view(&background)), ("select", as_view(&select))],
+            });
+
+            // Contas numeradas pela posição entre as ativas do grupo: no grupo atual, é o ⌘N.
+            let mut active_pos = 0;
+            let mut ay = y + 52.0;
+            for account in &group_view.accounts {
+                let acc_idx = out.account_ids.len() as isize;
+                out.account_ids.push(account.id);
+                let health = self.ivars().recovery.borrow().health_snapshot(account.id);
+                let state = session_state_for(account, &health);
+                let is_selected = data.shown_id == Some(account.id);
+                let number = account.is_active.then(|| {
+                    active_pos += 1;
+                    active_pos
+                });
+                let shortcut = data.shortcut_label(account.id);
+                let ax = gx + (RAIL_GROUP_WIDTH - RAIL_ACCOUNT_SIZE) / 2.0;
+                if is_selected {
+                    let plate = make_custom_box(
+                        mtm,
+                        rect(ax, ay, RAIL_ACCOUNT_SIZE, RAIL_ACCOUNT_SIZE),
+                        &theme::PLATE.color(),
+                        8.0,
+                    );
+                    apply_plate_contrast(&plate);
+                    out.plates.push(plate.clone());
+                    doc.addSubview(&plate);
+                    doc.addSubview(&mark_label(mtm, ax + 1.0, ay + 1.0));
+                }
+                let dot_frame = if number.is_some() {
+                    rect(
+                        ax + RAIL_ACCOUNT_SIZE - 9.0,
+                        ay + RAIL_ACCOUNT_SIZE - 9.0,
+                        7.0,
+                        7.0,
+                    )
+                } else {
+                    rect(ax + 11.5, ay + 11.5, 7.0, 7.0)
+                };
+                doc.addSubview(&status_dot(mtm, &state, dot_frame));
+                let button = self.make_chrome_button(
+                    mtm,
+                    &number.map(|n| n.to_string()).unwrap_or_default(),
+                    rect(ax, ay, RAIL_ACCOUNT_SIZE, RAIL_ACCOUNT_SIZE),
+                    ButtonStyle::Borderless,
+                    sel!(selectAccountFromSidebar:),
+                    acc_idx,
+                );
+                button.setFont(Some(&semibold(theme::CONTROL_TEXT_SIZE)));
+                button.set_title_color(if is_selected {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                });
+                let label = state_label(account, &health);
+                button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                    "{}, {}",
+                    account.account_name, group.name
+                ))));
+                button.setAccessibilityValueDescription(Some(&NSString::from_str(
+                    &if is_selected {
+                        format!("{}, selecionada", label.to_lowercase())
+                    } else {
+                        label.to_lowercase()
+                    },
+                )));
+                button.setAccessibilitySelected(is_selected);
+                if let Some(text) = &shortcut {
+                    button.setAccessibilityHelp(Some(&NSString::from_str(text)));
+                }
+                let tip = match &shortcut {
+                    Some(text) => format!("{} · {text} — {label}", account.account_name),
+                    None => format!("{} — {label}", account.account_name),
+                };
+                button.setToolTip(Some(&NSString::from_str(&tip)));
+                let menu = self.account_context_menu(mtm, account, acc_idx);
+                unsafe { button.setMenu(Some(&menu)) };
+                doc.addSubview(&button);
+                out.key_views.push(as_view(&button));
+                out.records.push(SidebarRowRecord {
+                    kind: "rail_account",
+                    id: account.id,
+                    title: format!("{} · {}", group.name, account.account_name),
+                    selected: is_selected,
+                    shortcut,
+                    tag: number.map(|n| n.to_string()),
+                    parts: vec![("select", as_view(&button))],
+                });
+                ay += RAIL_ACCOUNT_STEP;
+            }
+            y += block_h + 6.0;
+            if index + 1 < data.groups.len() {
+                let sep = make_custom_box(
+                    mtm,
+                    rect(gx + 8.0, y - 3.0, 24.0, theme::DIVIDER_WIDTH),
+                    &theme::SEPARATOR.border(),
+                    0.0,
+                );
+                doc.addSubview(&sep);
+            }
+        }
+        doc.setFrame(rect(0.0, 0.0, width, y + 8.0));
+        doc
+    }
+
+    /// Título, seletor de conta e estado do botão da barra lateral na barra superior.
+    pub(super) fn sync_top_bar(&self) {
+        let Some(tb) = self.ivars().top_bar_controls.get() else {
+            return;
+        };
+        let state = self.sidebar_state();
+        let hidden = state.mode == SidebarMode::Hidden;
+        let toggle_label = if hidden {
+            "Mostrar barra lateral"
+        } else {
+            "Ocultar barra lateral"
+        };
+        tb.sidebar_button
+            .setAccessibilityLabel(Some(&NSString::from_str(toggle_label)));
+        tb.sidebar_button
+            .setToolTip(Some(&NSString::from_str(&format!("{toggle_label} (⌃⌘S)"))));
+
+        let Some(data) = self.sidebar_data() else {
+            return;
+        };
+        let overlay = self.ivars().overlay.get();
+        let (title, subtitle) = if !self.activation_allows_games() {
+            ("Vincular Mac".to_string(), "Idle Hub".to_string())
+        } else {
+            match overlay {
+                MainOverlay::NewTab => ("Nova aba".to_string(), "Idle Hub".to_string()),
+                MainOverlay::History => {
+                    ("Histórico de sessões".to_string(), "Idle Hub".to_string())
+                }
+                MainOverlay::Catalog => ("Catálogo de jogos".to_string(), "Idle Hub".to_string()),
+                MainOverlay::Login => ("Cofre de login".to_string(), "Idle Hub".to_string()),
+                MainOverlay::None => match self.ivars().view_mode.get() {
+                    ViewMode::Grid => {
+                        let count = self.ivars().grid_slot_account_ids.borrow().len();
+                        let group = data
+                            .current_group
+                            .map(|id| data.group_name(id).to_string())
+                            .unwrap_or_default();
+                        (format!("Grade · {count} sessões"), group)
+                    }
+                    ViewMode::Focus => {
+                        match data.selected_id.and_then(|id| data.find_account(id)) {
+                            Some((group, account)) => (
+                                account.account_name.clone(),
+                                format!("{} · {}", group.group.name, group.group.group_key),
+                            ),
+                            None => ("Idle Hub".to_string(), "Nenhuma sessão ativa".to_string()),
+                        }
+                    }
+                },
+            }
+        };
+        tb.title_label.setStringValue(&NSString::from_str(&title));
+        tb.title_label.setToolTip(Some(&NSString::from_str(&title)));
+        tb.subtitle_label
+            .setStringValue(&NSString::from_str(&subtitle));
+        tb.subtitle_label
+            .setToolTip(Some(&NSString::from_str(&subtitle)));
+
+        // Com a barra oculta, o título vira o seletor de conta.
+        let picker_ids: Vec<Uuid> = data
+            .groups
+            .iter()
+            .flat_map(|g| {
+                g.accounts
+                    .iter()
+                    .filter(|acc| acc.is_active)
+                    .map(|acc| acc.id)
+            })
+            .collect();
+        let show_picker = hidden
+            && overlay == MainOverlay::None
+            && self.activation_allows_games()
+            && data.selected_id.is_some()
+            && !picker_ids.is_empty();
+        tb.account_picker.setHidden(!show_picker);
+        tb.title_label.setHidden(show_picker);
+        tb.subtitle_label.setHidden(show_picker);
+        tb.account_picker.removeAllItems();
+        if show_picker {
+            for (idx, id) in picker_ids.iter().enumerate() {
+                let Some((group, account)) = data.find_account(*id) else {
+                    continue;
+                };
+                let health = self.ivars().recovery.borrow().health_snapshot(*id);
+                let mut item_title = format!("{} — {}", account.account_name, group.group.name);
+                if let Some(text) = data.shortcut_label(*id) {
+                    item_title.push_str(&format!(" · {text}"));
+                }
+                item_title.push_str(&format!(" ({})", health.display_label.to_lowercase()));
+                tb.account_picker
+                    .addItemWithTitle(&NSString::from_str(&item_title));
+                if let Some(item) = tb.account_picker.lastItem() {
+                    item.setTag(idx as isize);
+                    if let Some(image) = theme::session_image(&health.state, 8.0) {
+                        item.setImage(Some(&image));
+                    }
+                }
+                if data.selected_id == Some(*id) {
+                    tb.account_picker.selectItemAtIndex(idx as isize);
+                    let value = format!(
+                        "{}, {}",
+                        account.account_name,
+                        health.display_label.to_lowercase()
+                    );
+                    tb.account_picker
+                        .setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
+                }
+            }
+        }
+        *self.ivars().picker_account_ids.borrow_mut() = picker_ids;
+        self.link_key_views();
+    }
+
+    /// Liga a ordem de Tab: barra superior → lista → rodapé ou trilho → barra superior.
+    fn link_key_views(&self) {
+        let Some(tb) = self.ivars().top_bar_controls.get() else {
+            return;
+        };
+        let mut chain: Vec<Retained<NSView>> = vec![as_view(&tb.sidebar_button)];
+        if !tb.account_picker.isHidden() {
+            chain.push(as_view(&tb.account_picker));
+        }
+        for view in [
+            &*tb.mode_control as &NSView,
+            &tb.catalog_button,
+            &tb.history_button,
+            &tb.live_button,
+            &tb.add_button,
+        ] {
+            chain.push(as_view(view));
+        }
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            if self.sidebar_state().mode != SidebarMode::Hidden {
+                chain.extend(sb.key_views.borrow().iter().cloned());
+            }
+        }
+        for pair in chain.windows(2) {
+            unsafe { pair[0].setNextKeyView(Some(&pair[1])) };
+        }
+        if let (Some(last), Some(first)) = (chain.last(), chain.first()) {
+            unsafe { last.setNextKeyView(Some(first)) };
+        }
+    }
+
+    /// Nome estável do controle da barra lateral ou superior em foco, para o status.
+    pub(super) fn describe_chrome_responder(
+        &self,
+        matches: &dyn Fn(&NSView) -> bool,
+    ) -> Option<String> {
+        if let Some(tb) = self.ivars().top_bar_controls.get() {
+            for (name, view) in [
+                ("top_bar_sidebar_button", &*tb.sidebar_button as &NSView),
+                ("top_bar_account_picker", &tb.account_picker),
+                ("top_bar_mode_control", &tb.mode_control),
+                ("top_bar_catalog_button", &tb.catalog_button),
+                ("top_bar_history_button", &tb.history_button),
+                ("top_bar_live_button", &tb.live_button),
+                ("top_bar_add_button", &tb.add_button),
+            ] {
+                if matches(view) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            for (name, view) in [
+                ("sidebar_login_button", &*sb.login_button as &NSView),
+                ("sidebar_compact_button", &sb.compact_button),
+                ("sidebar_verify_link_button", &sb.verify_link_button),
+                ("sidebar_unlink_button", &sb.unlink_button),
+                ("rail_add_button", &sb.rail_add_button),
+                ("rail_expand_button", &sb.rail_expand_button),
+            ] {
+                if matches(view) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        for record in self.ivars().sidebar_rows.borrow().iter() {
+            for (part, view) in &record.parts {
+                if matches(view) {
+                    return Some(format!("{}:{}:{part}", record.kind, record.id));
+                }
+            }
+        }
+        None
+    }
+
+    fn named_chrome_control(&self, name: &str) -> Option<Retained<NSView>> {
+        if let Some(tb) = self.ivars().top_bar_controls.get() {
+            let view: Option<&NSView> = match name {
+                "top_bar.sidebar" => Some(&tb.sidebar_button),
+                "top_bar.catalog" => Some(&tb.catalog_button),
+                "top_bar.history" => Some(&tb.history_button),
+                "top_bar.live" => Some(&tb.live_button),
+                "top_bar.new_tab" => Some(&tb.add_button),
+                _ => None,
+            };
+            if let Some(view) = view {
+                return Some(as_view(view));
+            }
+        }
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            let view: Option<&NSView> = match name {
+                "sidebar.compact" => Some(&sb.compact_button),
+                "sidebar.login" => Some(&sb.login_button),
+                "rail.add" => Some(&sb.rail_add_button),
+                "rail.expand" => Some(&sb.rail_expand_button),
+                _ => None,
+            };
+            if let Some(view) = view {
+                return Some(as_view(view));
+            }
+        }
+        // `{kind}:{uuid}:{part}`, por exemplo `group:…:select` ou `account:…:close`.
+        let mut pieces = name.splitn(3, ':');
+        let (kind, id, part) = (pieces.next()?, pieces.next()?, pieces.next()?);
+        let id = Uuid::parse_str(id).ok()?;
+        self.ivars()
+            .sidebar_rows
+            .borrow()
+            .iter()
+            .find(|record| record.kind == kind && record.id == id)?
+            .parts
+            .iter()
+            .find(|(name, _)| *name == part)
+            .map(|(_, view)| view.clone())
+    }
+
+    /// Clica um controle visível da barra lateral ou superior pelo caminho real de alvo e ação.
+    pub(super) fn click_chrome_control(&self, name: &str) -> Result<(), String> {
+        let view = self
+            .named_chrome_control(name)
+            .ok_or_else(|| format!("controle '{name}' não encontrado"))?;
+        if view.isHiddenOrHasHiddenAncestor() {
+            return Err(format!("controle '{name}' está oculto"));
+        }
+        let button = view
+            .downcast_ref::<NSButton>()
+            .ok_or_else(|| format!("controle '{name}' não é um botão"))?;
+        if !button.isEnabled() {
+            return Err(format!("controle '{name}' está desabilitado"));
+        }
+        unsafe { button.performClick(None) };
+        Ok(())
+    }
+
+    /// Controle que mantém o foco do teclado depois de alternar o estado da barra lateral.
+    pub(super) fn sidebar_toggle_control(&self, mode: SidebarMode) -> Option<Retained<NSView>> {
+        let sidebar = self.ivars().sidebar_controls.get()?;
+        match mode {
+            SidebarMode::Expanded => Some(as_view(&sidebar.compact_button)),
+            SidebarMode::Compact => Some(as_view(&sidebar.rail_expand_button)),
+            SidebarMode::Hidden => self
+                .ivars()
+                .top_bar_controls
+                .get()
+                .map(|tb| as_view(&tb.sidebar_button)),
+        }
+    }
+
+    pub(super) fn select_account_from_picker(&self, index: isize) {
+        let id = usize::try_from(index)
+            .ok()
+            .and_then(|idx| self.ivars().picker_account_ids.borrow().get(idx).copied());
+        if let Some(id) = id {
+            let _ = self.select_or_activate_account(id);
+        }
+    }
+
+    pub(super) fn sidebar_status_json(&self) -> Value {
+        let state = self.sidebar_state();
+        let (current_group, shortcut_ids) = {
+            let guard = self.ivars().context.borrow();
+            guard.as_ref().map_or((None, Vec::new()), |ctx| {
+                (
+                    ctx.hub.current_group_id(),
+                    ctx.hub.shortcut_account_ids().unwrap_or_default(),
+                )
+            })
+        };
+        let window_rect = |view: &NSView| view.convertRect_toView(view.bounds(), None);
+        let sidebar = self.ivars().sidebar_controls.get();
+        let sidebar_rect = sidebar.map(|sb| window_rect(&sb.container));
+        let scroll_rect = sidebar.map(|sb| window_rect(&sb.scroll_view));
+        let inside = |r: NSRect, outer: Option<NSRect>| {
+            outer.is_some_and(|o| {
+                r.origin.x >= o.origin.x - 0.01
+                    && r.origin.x + r.size.width <= o.origin.x + o.size.width + 0.01
+            })
+        };
+        let rows: Vec<Value> = self
+            .ivars()
+            .sidebar_rows
+            .borrow()
+            .iter()
+            .map(|record| {
+                let mut frames = serde_json::Map::new();
+                let mut all_inside = true;
+                let mut visible_parts = Vec::new();
+                for (part, view) in &record.parts {
+                    let r = window_rect(view);
+                    frames.insert((*part).to_string(), ns_rect_to_json(r));
+                    if !view.isHidden() {
+                        all_inside &= inside(r, sidebar_rect);
+                        visible_parts.push((*part, r));
+                    }
+                }
+                // Peças de texto e de ação nunca se sobrepõem (o nome trunca antes).
+                let overlaps = visible_parts.iter().enumerate().any(|(i, (a, ra))| {
+                    visible_parts.iter().skip(i + 1).any(|(b, rb)| {
+                        let pair = [*a, *b];
+                        let text_or_action = |p: &str| {
+                            matches!(p, "name" | "tag" | "shortcut" | "close" | "add" | "counter")
+                        };
+                        text_or_action(pair[0])
+                            && text_or_action(pair[1])
+                            && ra.origin.x < rb.origin.x + rb.size.width - 0.01
+                            && rb.origin.x < ra.origin.x + ra.size.width - 0.01
+                    })
+                });
+                json!({
+                    "kind": record.kind,
+                    "id": record.id.to_string(),
+                    "title": record.title,
+                    "selected": record.selected,
+                    "shortcut": record.shortcut,
+                    "tag": record.tag,
+                    "frames": frames,
+                    "inside_sidebar": all_inside,
+                    "parts_overlap": overlaps,
+                })
+            })
+            .collect();
+        // Percorre os `nextKeyView` reais a partir da barra superior, pulando os controles
+        // ocultos como o AppKit faz no Tab, até voltar ao início.
+        let mut key_chain: Vec<String> = Vec::new();
+        if let Some(tb) = self.ivars().top_bar_controls.get() {
+            let start = as_view(&tb.sidebar_button);
+            let mut current = Some(start.clone());
+            while let Some(view) = current {
+                if !view.isHiddenOrHasHiddenAncestor() {
+                    let target: &NSView = &view;
+                    key_chain.push(
+                        self.describe_chrome_responder(&|v: &NSView| std::ptr::eq(v, target))
+                            .unwrap_or_else(|| "other".to_string()),
+                    );
+                }
+                current =
+                    unsafe { view.nextKeyView() }.filter(|next| !std::ptr::eq(&**next, &*start));
+                if key_chain.len() > 400 {
+                    break;
+                }
+            }
+        }
+        let top_bar = self.ivars().top_bar_controls.get().map(|tb| {
+            let bar = window_rect(&tb.bar);
+            let mut controls = serde_json::Map::new();
+            for (name, view) in [
+                ("sidebar", &*tb.sidebar_button as &NSView),
+                ("title", &tb.title_label),
+                ("subtitle", &tb.subtitle_label),
+                ("account_picker", &tb.account_picker),
+                ("mode", &tb.mode_control),
+                ("catalog", &tb.catalog_button),
+                ("history", &tb.history_button),
+                ("live", &tb.live_button),
+                ("new_tab", &tb.add_button),
+            ] {
+                controls.insert(
+                    name.to_string(),
+                    json!({ "frame": ns_rect_to_json(window_rect(view)), "hidden": view.isHiddenOrHasHiddenAncestor() }),
+                );
+            }
+            let picker_items: Vec<String> = tb
+                .account_picker
+                .itemTitles()
+                .iter()
+                .map(|title| title.to_string())
+                .collect();
+            json!({
+                "frame": ns_rect_to_json(bar),
+                "controls": controls,
+                "title": tb.title_label.stringValue().to_string(),
+                "subtitle": tb.subtitle_label.stringValue().to_string(),
+                "sidebar_button_label": tb.sidebar_button.accessibilityLabel().map(|s| s.to_string()),
+                "picker_items": picker_items,
+                "picker_selected_index": tb.account_picker.indexOfSelectedItem(),
+            })
+        });
+        json!({
+            "mode": state.mode.as_str(),
+            "last_visible": state.last_visible.as_str(),
+            "width": sidebar_rect.map_or(0.0, |r| if sidebar.is_some_and(|sb| sb.container.isHidden()) { 0.0 } else { r.size.width }),
+            "frame": sidebar_rect.map(ns_rect_to_json),
+            "list_frame": scroll_rect.map(ns_rect_to_json),
+            "list_document_frame": sidebar
+                .and_then(|sb| sb.scroll_view.documentView())
+                .map(|doc| ns_rect_to_json(doc.frame())),
+            "list_narrowed_for_scroller": sidebar.is_some_and(|sb| sb.narrowed.get()),
+            "list_vertical_scroller_visible": sidebar.is_some_and(|sb| sb
+                .scroll_view
+                .verticalScroller()
+                .is_some_and(|scroller| !scroller.isHidden())),
+            "current_group_id": current_group.map(|id| id.to_string()),
+            "shortcut_account_ids": shortcut_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "rows": rows,
+            "key_view_chain": key_chain,
+            "footer_title": sidebar.map(|sb| sb.footer_title.stringValue().to_string()),
+            "footer_detail": sidebar.map(|sb| sb.footer_detail.stringValue().to_string()),
+            "top_bar": top_bar,
+        })
+    }
+}
+
+/// A lista rola e a barra de rolagem é a clássica, que ocupa largura.
+fn needs_narrow_list(sidebar: &SidebarControls) -> bool {
+    let visible_h = sidebar.scroll_view.frame().size.height;
+    visible_h > 0.0
+        && sidebar.content_height.get() > visible_h
+        && NSScroller::preferredScrollerStyle(MainThreadMarker::from(&*sidebar.scroll_view))
+            == NSScrollerStyle::Legacy
+}
+
+/// O documento da lista ocupa ao menos a área visível, para o conteúdo começar no topo.
+fn fit_document(sidebar: &SidebarControls) {
+    if let Some(doc) = sidebar.scroll_view.documentView() {
+        let mut frame = doc.frame();
+        frame.size.height = sidebar
+            .content_height
+            .get()
+            .max(sidebar.scroll_view.frame().size.height.floor());
+        doc.setFrame(frame);
+    }
+}
+
+#[derive(Default)]
+struct ListBuilder {
+    records: Vec<SidebarRowRecord>,
+    key_views: Vec<Retained<NSView>>,
+    account_ids: Vec<Uuid>,
+    group_ids: Vec<Uuid>,
+    plates: Vec<Retained<NSBox>>,
+}
+
+/// ✓ de seleção (8 pt, `accent-text`) no canto superior esquerdo, coordenadas da lista.
+fn mark_label(mtm: MainThreadMarker, x: f64, y: f64) -> Retained<NSView> {
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(x, y, 10.0, 10.0));
+    if let Some(image) = theme::symbol("checkmark", "", 8.0, unsafe { NSFontWeightSemibold }) {
+        view.setImage(Some(&image));
+    }
+    view.setContentTintColor(Some(&theme::ACCENT_TEXT.color()));
+    decorative(&view);
+    Retained::into_super(Retained::into_super(view))
+}
+
+fn status_dot(
+    mtm: MainThreadMarker,
+    state: &SessionHealthState,
+    frame: NSRect,
+) -> Retained<NSImageView> {
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
+    if let Some(image) = theme::session_image(state, frame.size.width) {
+        view.setImage(Some(&image));
+    }
+    decorative(&view);
+    view
+}
+
+fn monogram_view(
+    mtm: MainThreadMarker,
+    group_view: &GameGroupView,
+    frame: NSRect,
+    font_size: f64,
+) -> Retained<NSBox> {
+    let radius = if frame.size.width > 20.0 { 7.0 } else { 5.0 };
+    let color = theme::monogram_color(monogram_palette_index(&group_view.group.group_key));
+    let monogram = make_custom_box(mtm, frame, &color, radius);
+    monogram.setContentViewMargins(NSSize::ZERO);
+    let text_h = font_size + 4.0;
+    let font = unsafe { NSFont::systemFontOfSize_weight(font_size, NSFontWeightBold) };
+    let label = make_label(
+        mtm,
+        &monogram_text(&group_view.group.name),
+        rect(
+            0.0,
+            (frame.size.height - text_h) / 2.0,
+            frame.size.width,
+            text_h,
+        ),
+        &font,
+        &theme::ON_ACCENT.color(),
+    );
+    label.setAlignment(NSTextAlignment::Center);
+    decorative(&label);
+    monogram.addSubview(&label);
+    decorative(&monogram);
+    monogram
+}

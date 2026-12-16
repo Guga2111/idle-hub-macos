@@ -9,12 +9,14 @@ use uuid::Uuid;
 use crate::catalog::{Catalog, CatalogSnapshot};
 use crate::model::{
     sanitize_optional_label, AccountProfile, GameGroup, HubError, NewSessionEvent, SessionEvent,
-    SessionEventKind, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
+    SessionEventKind, SidebarMode, SidebarState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
 use crate::url_policy::ValidatedGameUrl;
 
 const SELECTED_ACCOUNT_KEY: &str = "selected_account_id";
 const VIEW_MODE_KEY: &str = "view_mode";
+const SIDEBAR_MODE_KEY: &str = "sidebar_mode";
+const SIDEBAR_LAST_VISIBLE_KEY: &str = "sidebar_last_visible";
 const MAX_STORED_SESSION_EVENTS: i64 = 1_000;
 
 pub struct HubStorage {
@@ -443,6 +445,42 @@ impl HubStorage {
                 params![VIEW_MODE_KEY, mode.as_str()],
             )
             .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    pub fn get_sidebar_state(&self) -> Result<SidebarState, HubError> {
+        let read = |key: &str| -> Result<SidebarMode, HubError> {
+            let val: Option<String> = self
+                .conn
+                .query_row("SELECT value FROM app_state WHERE key = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(map_db_err)?;
+            Ok(val
+                .and_then(|raw| SidebarMode::parse(&raw).ok())
+                .unwrap_or_default())
+        };
+        Ok(SidebarState::new(
+            read(SIDEBAR_MODE_KEY)?,
+            read(SIDEBAR_LAST_VISIBLE_KEY)?,
+        ))
+    }
+
+    pub fn set_sidebar_state(&mut self, state: SidebarState) -> Result<(), HubError> {
+        let tx = self.conn.transaction().map_err(map_db_err)?;
+        for (key, mode) in [
+            (SIDEBAR_MODE_KEY, state.mode),
+            (SIDEBAR_LAST_VISIBLE_KEY, state.last_visible),
+        ] {
+            tx.execute(
+                "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, mode.as_str()],
+            )
+            .map_err(map_db_err)?;
+        }
+        tx.commit().map_err(map_db_err)?;
         Ok(())
     }
 

@@ -91,6 +91,21 @@ pub(super) const STATUS_BAD: Color = opaque(0xd12e24, 0xff5a4f);
 pub(super) const STATUS_WARN_TEXT: Color = opaque(0x714700, 0xffc35c);
 pub(super) const STATUS_BAD_TEXT: Color = opaque(0x981e17, 0xff9d94);
 const BADGE_TEXT: Color = opaque(0xffffff, 0x1d1d1f);
+pub(super) const KEYCAP_FILL: Color = translucent((0x000000, 0.06), (0xffffff, 0.08));
+pub(super) const ACCENT_SOFT: Color = translucent((ACCENT.light.0, 0.12), (ACCENT.dark.0, 0.18));
+pub(super) const TAG_WARN: Color =
+    translucent((STATUS_WARN.light.0, 0.14), (STATUS_WARN.dark.0, 0.14));
+pub(super) const TAG_BAD: Color =
+    translucent((STATUS_BAD.light.0, 0.14), (STATUS_BAD.dark.0, 0.14));
+/// Fundo dos monogramas (texto sempre branco), na ordem de `tokens.json`.
+pub(super) const MONOGRAM_PALETTE: [u32; 8] = [
+    0x2f63c8, 0x7650c0, 0xb5336a, 0x2f7a34, 0xbf3a2f, 0x5a6476, 0x1d7a6e, 0xa65f14,
+];
+
+pub(super) fn monogram_color(index: usize) -> Retained<NSColor> {
+    let rgb = MONOGRAM_PALETTE[index % MONOGRAM_PALETTE.len()];
+    opaque(rgb, rgb).color()
+}
 
 pub(super) fn increased_contrast() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast()
@@ -407,7 +422,8 @@ pub(super) fn title_color(button: &NSButton, color: Color) {
     }
 }
 
-pub(super) fn set_session_symbol(button: &NSButton, state: &SessionHealthState) {
+/// Indicador de estado da sessão (#273 § 7): a forma muda junto com a cor.
+pub(super) fn session_image(state: &SessionHealthState, size: f64) -> Option<Retained<NSImage>> {
     let (name, color) = match state {
         SessionHealthState::Active => ("circle.fill", STATUS_OK),
         SessionHealthState::Connecting => ("diamond.fill", ICON_TERTIARY),
@@ -415,15 +431,19 @@ pub(super) fn set_session_symbol(button: &NSButton, state: &SessionHealthState) 
         SessionHealthState::AttentionRequired { .. } => ("triangle.fill", STATUS_BAD),
         SessionHealthState::Closed => ("circle", ICON_TERTIARY),
     };
-    if let Some(image) = symbol(name, "", 8.0, unsafe { NSFontWeightRegular }) {
-        let config =
-            NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[
-                &*color.color(),
-            ]));
-        let config = image
-            .symbolConfiguration()
-            .configurationByApplyingConfiguration(&config);
-        let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+    let image = symbol(name, "", size, unsafe { NSFontWeightRegular })?;
+    let config =
+        NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[
+            &*color.color(),
+        ]));
+    let config = image
+        .symbolConfiguration()
+        .configurationByApplyingConfiguration(&config);
+    Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
+}
+
+pub(super) fn set_session_symbol(button: &NSButton, state: &SessionHealthState) {
+    if let Some(image) = session_image(state, MARK_SIZE) {
         button.setImage(Some(&image));
         button.setImagePosition(NSCellImagePosition::ImageLeft);
     }
@@ -616,10 +636,17 @@ impl ModeControl {
         NSView::setNeedsDisplay(self, true);
     }
 
-    pub(super) fn update_available_width(&self, width: f64) {
+    /// Escolhe rótulos ou só ícones pela largura disponível e devolve a largura do controle.
+    pub(super) fn update_available_width(&self, width: f64) -> f64 {
         let compact = width < SEGMENT_COMPACT_THRESHOLD;
         if self.ivars().compact.replace(compact) != compact {
             NSView::setNeedsDisplay(self, true);
         }
+        let total = if compact { 92.0 } else { 180.0 };
+        let segment_w = (total - 2.0 * SEGMENT_PADDING - SEGMENT_GAP) / 2.0;
+        for index in 0..2 {
+            self.setWidth_forSegment(segment_w, index);
+        }
+        total
     }
 }
