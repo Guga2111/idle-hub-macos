@@ -10,6 +10,7 @@ pub mod live_channel;
 pub mod login_vault;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
+pub mod memory;
 pub mod model;
 pub mod notifications;
 pub mod recovery;
