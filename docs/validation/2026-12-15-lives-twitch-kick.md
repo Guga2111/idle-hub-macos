@@ -85,7 +85,7 @@ Amostra preliminar (`top -l 7 -s 2`, média de 6 amostras). **Não representa um
 
 Itens que exigem uma pessoa no Mac (áudio/vídeo reais, conta de jogo ativa e canais ao vivo naquele momento). Preencha a tabela 4.4 ao executar.
 
-> A seção 6 executou sem operador, com estado isolado, a reprodução real lado a lado (4.2: itens 1 a 4 e 6 pelo socket, e a alternância Foco/Grade do item 5), as falhas forçadas e os links inválidos de 4.3 e as medidas de 4.4. Continuam pendentes: ouvir o áudio, clicar no player, conferir os textos na tela, redimensionar a janela, abrir de verdade no navegador, desligar o Wi-Fi e testar um canal com restrição de idade (seção 6.6).
+> A seção 6 executou sem operador, com estado isolado (PR #9, `c4172b7`, binário solto `0.1.0`), a reprodução real lado a lado (4.2: itens 1 a 4 e 6 pelo socket, e a alternância Foco/Grade do item 5), as falhas forçadas e os links inválidos de 4.3 e as medidas de 4.4. Posteriormente, a [Validação #283](./2026-12-16-lives-instalador.md) executou o roteiro diretamente no `Idle Hub.app` montado do `.dmg` local `0.2.0` (`4582f48`, Hardened Runtime), fechando também textos na tela/AX, clique no player (Twitch e Kick), redimensionamento, canal com restrição de idade e perda isolada de conectividade com recuperação. Continuam pendentes de operador no `.dmg` público: ouvir o áudio presencialmente, confirmar abertura real de abas no navegador padrão sem modo de captura e (opcionalmente, em Mac dedicado) testar o desligamento físico do Wi-Fi.
 
 ### 4.1 Preparação
 
@@ -287,3 +287,5 @@ O painel está em `main` desde `e70be5b`. O único release publicado, `v0.1.0` (
    - testar um canal com restrição de idade.
 
    Confirmar ainda que o runtime endurecido (`allow-jit`, `network.client`) não bloqueia a mídia do painel. Esta validação usou o binário solto, não o `.app` assinado.
+
+> **Atualização (16/12/2026 — #280 e #283):** a versão `0.2.0` foi preparada em [Validação #280](./2026-12-16-preparacao-distribuicao-v020.md) e o painel de lives foi validado diretamente no `Idle Hub.app` montado do `.dmg` local `0.2.0` sob Hardened Runtime em [Validação #283](./2026-12-16-lives-instalador.md), confirmando que `allow-jit` e `network.client` não bloqueiam Twitch nem Kick. Restam a publicação do `.dmg` público `v0.2.0` pelo responsável e os itens presenciais listados na seção 6 daquele relatório.
