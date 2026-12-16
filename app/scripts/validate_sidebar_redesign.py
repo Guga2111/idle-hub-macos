@@ -45,7 +45,6 @@ LONG_ACCOUNT = "Conta principal com nome bem longo para truncar"
 NARROW = (860, 540)
 WIDE = (1240, 780)
 KEYCHAIN = "com.idlehub.macos.sidebar275-test"
-LOGIN_VAULT = "com.idlehub.macos.sidebar275-test-login"
 
 
 class Failure(AssertionError):
@@ -58,22 +57,23 @@ def check(cond: bool, message: str) -> None:
 
 
 class IdleHub:
-    def __init__(self, binary: Path, state_dir: Path):
+    def __init__(self, binary: Path, state_dir: Path, keychain_service: str = KEYCHAIN):
         self.binary = binary
         self.state_dir = state_dir
+        self.keychain_service = keychain_service
         # Caminho curto: sockets Unix aceitam no máximo ~104 bytes.
         self.sock = Path(tempfile.mkdtemp(prefix="ih275-", dir="/tmp")) / "ctl.sock"
         self.proc: subprocess.Popen[str] | None = None
 
-    def __enter__(self) -> "IdleHub":
+    def start(self) -> subprocess.Popen[str]:
         self.proc = subprocess.Popen(
             [
                 str(self.binary),
                 "--state-dir", str(self.state_dir),
                 "--control-socket", str(self.sock),
                 "--hub-url", "http://127.0.0.1:9",
-                "--keychain-service", KEYCHAIN,
-                "--login-vault-service", LOGIN_VAULT,
+                "--keychain-service", self.keychain_service,
+                "--login-vault-service", self.keychain_service + "-login",
                 "--skip-activation-for-testing",
                 "--scheduling-policy", "none",
                 "--window-state", "visible",
@@ -82,6 +82,10 @@ class IdleHub:
             stderr=subprocess.PIPE,
             text=True,
         )
+        return self.proc
+
+    def __enter__(self) -> "IdleHub":
+        self.start()
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             try:
