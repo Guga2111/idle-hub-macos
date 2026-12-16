@@ -274,6 +274,146 @@ pub fn compute_grid_tile_rects(
         .collect()
 }
 
+/// Anel de seleção do quadro: por fora do quadro, contra o fundo da janela (#273 § 4).
+/// Cabe no `GRID_PADDING` e na metade do `GRID_GAP`, então não cobre outro quadro.
+pub fn grid_selection_ring_frame(tile_frame: RectF, ring_width: f64) -> RectF {
+    RectF::new(
+        tile_frame.x - ring_width,
+        tile_frame.y - ring_width,
+        tile_frame.width + 2.0 * ring_width,
+        tile_frame.height + 2.0 * ring_width,
+    )
+}
+
+/// Medidas do cabeçalho do quadro da Grade (#273 § 4 e § 8.4).
+pub const TILE_HEADER_PADDING_LEFT: f64 = 10.0;
+pub const TILE_HEADER_GAP: f64 = 6.0;
+pub const TILE_STATUS_SIZE: f64 = 8.0;
+/// Espaço da marca ✓, reservado mesmo sem seleção para o nome não pular.
+pub const TILE_MARK_SIZE: f64 = 10.0;
+pub const TILE_KEYCAP_WIDTH: f64 = 26.0;
+pub const TILE_KEYCAP_HEIGHT: f64 = 18.0;
+pub const TILE_MONOGRAM_SIZE: f64 = 18.0;
+pub const TILE_LABEL_HEIGHT: f64 = 16.0;
+/// ⤢ de 22 pt num alvo de 28 × altura do cabeçalho, colado à direita.
+pub const TILE_FOCUS_TARGET: f64 = 28.0;
+/// Abaixo disso o nome do jogo sai da linha; o monograma continua identificando o jogo.
+pub const TILE_MIN_GAME_WIDTH: f64 = 40.0;
+/// Abaixo disso a etiqueta de estado sai da linha; o estado continua no ponto e no valor acessível.
+pub const TILE_MIN_NAME_WIDTH: f64 = 60.0;
+
+/// Larguras naturais do conteúdo do cabeçalho de um quadro.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileHeaderContent {
+    pub has_shortcut: bool,
+    /// Largura da etiqueta de estado (`2/3`, `Login`, `Atenção`), se houver.
+    pub tag_width: Option<f64>,
+    pub name_width: f64,
+    pub game_width: f64,
+}
+
+/// Posição de cada peça do cabeçalho, em coordenadas do cabeçalho (origem inferior esquerda).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileHeaderLayout {
+    pub status: RectF,
+    pub mark: RectF,
+    pub shortcut: Option<RectF>,
+    pub monogram: Option<RectF>,
+    pub name: Option<RectF>,
+    pub game: Option<RectF>,
+    pub tag: Option<RectF>,
+    /// Alvo de seleção: todo o cabeçalho à esquerda do ⤢.
+    pub select_target: RectF,
+    pub focus_target: RectF,
+}
+
+impl TileHeaderLayout {
+    /// Peças visíveis, para conferir sobreposição e limites.
+    pub fn visible_parts(&self) -> Vec<(&'static str, RectF)> {
+        let mut parts = vec![
+            ("status", self.status),
+            ("mark", self.mark),
+            ("focus", self.focus_target),
+        ];
+        parts.extend(self.monogram.map(|r| ("monogram", r)));
+        parts.extend(self.name.map(|r| ("name", r)));
+        parts.extend(self.shortcut.map(|r| ("shortcut", r)));
+        parts.extend(self.game.map(|r| ("game", r)));
+        parts.extend(self.tag.map(|r| ("tag", r)));
+        parts
+    }
+}
+
+/// Distribui o cabeçalho do quadro da esquerda para a direita:
+/// estado · ✓ · ⌘N · monograma · conta · jogo … etiqueta · ⤢.
+///
+/// Estado, ✓, ⌘N, monograma e ⤢ têm lugar fixo; só a conta e o jogo encolhem,
+/// e o jogo sai antes da conta. Nenhuma peça se sobrepõe a outra nem sai do cabeçalho.
+pub fn compute_tile_header_layout(
+    width: f64,
+    height: f64,
+    content: TileHeaderContent,
+) -> TileHeaderLayout {
+    let centered = |x: f64, w: f64, h: f64| RectF::new(x, ((height - h) / 2.0).floor(), w, h);
+
+    let focus_target = RectF::new(
+        (width - TILE_FOCUS_TARGET).max(0.0),
+        0.0,
+        TILE_FOCUS_TARGET.min(width),
+        height,
+    );
+    // Peças de largura fixa só entram se couberem antes do ⤢ (quadro muito estreito
+    // com o painel de lives aberto); o ponto, a ✓ e o ⤢ nunca saem.
+    let fixed_limit = focus_target.x - TILE_HEADER_GAP;
+    let mut x = TILE_HEADER_PADDING_LEFT;
+    let status = centered(x, TILE_STATUS_SIZE, TILE_STATUS_SIZE);
+    x += TILE_STATUS_SIZE + TILE_HEADER_GAP;
+    let mark = centered(x, TILE_MARK_SIZE, TILE_MARK_SIZE);
+    x += TILE_MARK_SIZE + TILE_HEADER_GAP;
+    let shortcut = (content.has_shortcut && x + TILE_KEYCAP_WIDTH <= fixed_limit).then(|| {
+        let rect = centered(x, TILE_KEYCAP_WIDTH, TILE_KEYCAP_HEIGHT);
+        x += TILE_KEYCAP_WIDTH + TILE_HEADER_GAP;
+        rect
+    });
+    let monogram = (x + TILE_MONOGRAM_SIZE <= fixed_limit).then(|| {
+        let rect = centered(x, TILE_MONOGRAM_SIZE, TILE_MONOGRAM_SIZE);
+        x += TILE_MONOGRAM_SIZE + TILE_HEADER_GAP;
+        rect
+    });
+
+    let text_right = fixed_limit;
+    let tag = content.tag_width.and_then(|tag_w| {
+        let tag_x = text_right - tag_w;
+        (tag_x - TILE_HEADER_GAP - x >= TILE_MIN_NAME_WIDTH)
+            .then(|| centered(tag_x, tag_w, TILE_LABEL_HEIGHT))
+    });
+    let text_right = tag.map_or(text_right, |r| r.x - TILE_HEADER_GAP);
+    let available = (text_right - x).max(0.0);
+
+    let name_w = content.name_width.min(available);
+    let name = (name_w >= 1.0).then(|| centered(x, name_w, TILE_LABEL_HEIGHT));
+    let game_room = available - name_w - TILE_HEADER_GAP;
+    let game = (game_room >= TILE_MIN_GAME_WIDTH).then(|| {
+        centered(
+            x + name_w + TILE_HEADER_GAP,
+            content.game_width.min(game_room),
+            TILE_LABEL_HEIGHT,
+        )
+    });
+
+    TileHeaderLayout {
+        status,
+        mark,
+        shortcut,
+        monogram,
+        name,
+        game,
+        tag,
+        select_target: RectF::new(0.0, 0.0, focus_target.x, height),
+        focus_target,
+    }
+}
+
 /// Política única de visibilidade de `WKWebView`s (fonte da verdade para AppKit e testes).
 ///
 /// Diretriz #260 / #262:
@@ -821,6 +961,105 @@ mod tests {
         assert!(!quit.keep_sessions_running);
         assert!(!quit.keep_activity_assertion);
         assert!(quit.terminate_app);
+    }
+
+    #[test]
+    fn selection_ring_stays_in_padding_and_gap_without_covering_other_tiles() {
+        // 860 × 540 com barra expandida (220), compacta (56) e oculta; mais uma janela larga.
+        for (w, h) in [
+            (640.0, 496.0),
+            (804.0, 496.0),
+            (860.0, 496.0),
+            (1240.0, 736.0),
+        ] {
+            for count in 1..=4 {
+                let tiles = compute_grid_tile_rects(w, h, count, 8.0, 8.0, 28.0, 1.0);
+                for tile in &tiles {
+                    let ring = grid_selection_ring_frame(tile.tile_frame, 2.0);
+                    assert!(ring.x >= 0.0 && ring.y >= 0.0);
+                    assert!(ring.right() <= w && ring.top() <= h);
+                    for other in tiles.iter().filter(|t| t.slot_index != tile.slot_index) {
+                        assert!(!ring.intersects(other.tile_frame));
+                        let other_ring = grid_selection_ring_frame(other.tile_frame, 2.0);
+                        assert!(!ring.intersects(other_ring));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_header_keeps_fixed_parts_and_never_overlaps() {
+        let long = TileHeaderContent {
+            has_shortcut: true,
+            tag_width: Some(48.0),
+            name_width: 320.0,
+            game_width: 260.0,
+        };
+        // Quadro mais estreito (308, janela mínima com barra expandida) até o mais largo.
+        for width in [96.0, 120.0, 200.0, 306.0, 398.0, 612.0, 1222.0] {
+            for content in [
+                long,
+                TileHeaderContent {
+                    has_shortcut: false,
+                    tag_width: None,
+                    name_width: 40.0,
+                    game_width: 60.0,
+                },
+            ] {
+                let layout = compute_tile_header_layout(width, 27.0, content);
+                let parts = layout.visible_parts();
+                for (name, rect) in &parts {
+                    assert!(
+                        rect.x >= 0.0 && rect.right() <= width,
+                        "{name} fora em {width}"
+                    );
+                    assert!(
+                        rect.y >= 0.0 && rect.top() <= 27.0,
+                        "{name} fora em {width}"
+                    );
+                }
+                for (i, (a_name, a)) in parts.iter().enumerate() {
+                    for (b_name, b) in &parts[i + 1..] {
+                        assert!(!a.intersects(*b), "{a_name} cobre {b_name} em {width}");
+                    }
+                }
+                assert_eq!(layout.focus_target.width, 28.0_f64.min(width));
+                assert_eq!(layout.select_target.right(), layout.focus_target.x);
+                if width >= 120.0 {
+                    assert_eq!(layout.shortcut.is_some(), content.has_shortcut);
+                }
+                if width >= 200.0 {
+                    assert!(layout.monogram.is_some() && layout.name.is_some());
+                }
+            }
+        }
+
+        // No quadro mínimo (306 de cabeçalho) a etiqueta e o jogo cabem ao lado da conta.
+        let narrow = compute_tile_header_layout(306.0, 27.0, long);
+        assert!(narrow.tag.is_some());
+        assert!(narrow.name.unwrap().width >= TILE_MIN_NAME_WIDTH);
+        // O jogo sai antes da conta: abaixo do mínimo, a conta ocupa o espaço.
+        let tight = compute_tile_header_layout(200.0, 27.0, long);
+        assert!(tight.game.is_none());
+        assert!(tight.tag.is_none());
+        assert!(tight.name.unwrap().width > 0.0);
+        // Nome curto: o jogo vem logo depois e usa só a própria largura.
+        let short = compute_tile_header_layout(
+            612.0,
+            27.0,
+            TileHeaderContent {
+                has_shortcut: true,
+                tag_width: None,
+                name_width: 50.0,
+                game_width: 70.0,
+            },
+        );
+        let game = short.game.expect("jogo visível");
+        let name = short.name.expect("conta visível");
+        assert_eq!(name.width, 50.0);
+        assert_eq!(game.x, name.right() + TILE_HEADER_GAP);
+        assert_eq!(game.width, 70.0);
     }
 
     #[test]

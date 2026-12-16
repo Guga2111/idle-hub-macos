@@ -250,3 +250,92 @@ Capturas da janela real, em Dark Aqua:
 - [oculta com o seletor de conta](2026-12-16-barra-lateral/oculta-larga.png);
 - [Grade com ⌘1–⌘4 no grupo atual](2026-12-16-barra-lateral/grade-expandida-larga.png);
 - [lista longa a 860 pt](2026-12-16-barra-lateral/overflow-estreita.png), com 4 jogos e 10 sessões.
+
+## 6. Moldura e cabeçalhos dos quadros da Grade (#276)
+
+Base `17bba1625a0087a4d64b7908adfb7062b81c8b27`, com o [tema da #274](../../app/src/macos_app/theme.rs), a [barra lateral da #275](../../app/src/macos_app/sidebar.rs) e a [especificação da #273](../design/2026-12-15-foco-grade/especificacao.md) (§ 4, § 6 e § 10). Os quadros ficam em [`grid.rs`](../../app/src/macos_app/grid.rs). A geometria do cabeçalho e do anel fica em [`layout.rs`](../../app/src/layout.rs), coberta por testes.
+
+### 6.1 Comportamento
+
+- **Moldura:** quadro com raio 10 e contorno de 1 pt em `tile-border`. O fundo do quadro é o do cabeçalho, e a WebView cobre o resto, com os cantos inferiores arredondados. A seleção ganha anel de 2 pt em `accent` por fora do quadro. O anel cabe no `GRID_PADDING` e na metade do `GRID_GAP`, sem cobrir outro quadro.
+- **Cabeçalho:** a faixa vai do contorno superior até o topo da WebView, sem nada por baixo do jogo. Da esquerda para a direita: estado · ✓ · ⌘N · monograma do jogo · conta · jogo … etiqueta · ⤢.
+  - Ponto, ✓, ⌘N, monograma e ⤢ têm lugar fixo. Só a conta e o jogo encolhem, e o jogo sai antes da conta.
+  - A etiqueta (`2/3`, `Login`, `Atenção`) é a mesma da linha da conta.
+  - Num quadro muito estreito (painel de lives aberto com 4 quadros), o monograma e depois o ⌘N saem antes de cobrir o ⤢.
+- **Seleção:** anel, véu `tile-header-selected` composto sobre `tile-header`, ✓ e nome em semibold. O ⌘N usa `accent-soft`/`accent-text`. Há também o valor acessível “…, selecionado”.
+- **⌘N:** o rótulo do quadro vem de `shortcut_account_ids`, a mesma fonte da lista, do trilho e do menu. Com até 4 sessões, a Grade mistura jogos, e as contas de outro grupo ficam sem ⌘N. O subtítulo da barra superior cita os jogos dos quadros, não só o grupo atual.
+- **Focar:**
+  - Pelo ponteiro: o clique no cabeçalho seleciona e mantém a Grade, com o teclado indo para o jogo. O duplo clique e o ⤢ (alvo de 28 × 28) focam.
+  - Pelo teclado: os ⤢ entram na ordem de Tab depois da barra lateral, na ordem dos quadros. O quadro em si não recebe foco. Com o ⤢ em foco, Espaço foca a conta. ⌘N seguido de ⌘⌥1 (ou ⌘G) faz o mesmo pelo menu.
+- **Acessibilidade:** o quadro é um `group` “Quadro n: {conta}” com o estado no valor. O ⤢ é “Focar {conta}”, com a ajuda “Duplo clique no cabeçalho faz o mesmo”. O nome completo, o jogo, o estado e o ⌘N ficam na dica do cabeçalho.
+- **WebViews:** trocar de modo, de estado da barra lateral ou de tamanho só muda frames e a máscara de cantos da camada. As instâncias são as mesmas.
+
+### 6.2 Desvios da especificação
+
+| Especificação | Implementação | Motivo |
+| --- | --- | --- |
+| Faixa de 26 pt no quadro com **Tentar agora** / **Abrir cofre** | Etiqueta de estado no cabeçalho, como na linha da conta | A faixa pertence aos estados da sessão, fora desta tarefa. As ações seguem na barra lateral e no menu da conta. |
+| RAM no cabeçalho a partir de 300 pt | Sem leitura de RAM | A leitura é da #279 |
+| Véu `tile-header-selected` translúcido | Cor opaca já composta (`#dae4f4` / `#252e3d`) | O quadro arredonda o fundo, e o véu não vaza pelos cantos. É o mesmo par usado na tabela de contraste. |
+| Monograma não citado no cabeçalho | Monograma de 18 pt antes do nome | Identifica o jogo mesmo quando o nome do jogo sai por falta de largura |
+
+### 6.3 Execução
+
+Em macOS 26.6 (Apple Silicon), com Rust 1.100.1:
+
+```sh
+cd app
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+python3 scripts/validate_focus_grid_frames.py --bin target/release/idle-hub --out /tmp/validation_276.json --shots /tmp/shots_276
+python3 scripts/validate_focus_grid_menubar.py --bin target/release/idle-hub --out /tmp/validation_262.json
+python3 scripts/validate_sidebar_redesign.py --bin target/release/idle-hub --out /tmp/validation_275.json
+```
+
+Formatação e Clippy passaram, e os 96 testes também. Os novos testes cobrem:
+
+- o anel dentro da área e fora dos outros quadros, de 1 a 4 quadros, nas larguras da barra expandida, compacta e oculta;
+- as peças do cabeçalho sem sobreposição e dentro dele, de 96 a 1222 pt;
+- o jogo saindo antes da conta;
+- os comandos novos do socket.
+
+O socket de controle ganhou três comandos de teste:
+
+- `pointer_click` põe na fila do app cliques reais (`NSEvent`, simples ou duplo) no centro de um controle e confere antes que nada o cobre no hit-testing;
+- `post_key` põe na fila teclas reais, que passam pelo menu e pelo first responder;
+- `focus_control` move o foco do teclado.
+
+O status passou a trazer `grid_area`, `window_number`, `window_on_screen` e, por quadro, os frames do anel, do cabeçalho e de cada peça.
+
+O [`validate_focus_grid_frames.py`](../../app/scripts/validate_focus_grid_frames.py) usa o isolamento da suíte #275: `--state-dir` e socket temporários, Keychain de teste, `--skip-activation-for-testing` e o hub em `127.0.0.1:9`. Resultado: **passou (exit 0)**.
+
+| Cenário | Verificações |
+| --- | --- |
+| A: 1 a 4 sessões, Evolve (título e conta longos) + Trimps | 24 combinações: 1–4 sessões × expandida, compacta e oculta × 860 × 540 e 1240 × 780, com uma conta de cada jogo selecionada. Quadros e anéis dentro da área dos jogos. Nenhum quadro, anel ou peça do cabeçalho sobreposto. Cabeçalho encostado na WebView. Conta, jogo, monograma, ✓, anel, rótulos acessíveis e ⌘N conferidos. Lista, Grade e menu com o mesmo ⌘N. |
+| A: espaço da barra lateral | A largura somada dos quadros cresceu de expandida para compacta e de compacta para oculta. Com 4 quadros em 860 pt: 308, 390 e 418 pt. |
+| A: identidade | As 4 WebViews (`webview_instance_id` 1–4) e um marcador só em RAM JS por conta ficaram iguais após cada troca de barra, de tamanho e de Foco ↔ Grade. Uma recarga apagaria o marcador. |
+| B: Focar, 2 + 2 sessões, a 1240 pt expandida e a 860 pt compacta | O clique real no cabeçalho 3 selecionou, manteve a Grade e mandou o teclado para o jogo. O duplo clique no cabeçalho 2 e o clique no ⤢ 4 focaram. Ordem de Tab: barra superior → barra lateral → `grid:0..3:focus`. Espaço no ⤢ 1 focou. ⌘2 selecionou na Grade, e ⌘⌥1 focou a mesma conta. As WebViews e os marcadores ficaram intactos. |
+
+### 6.4 Regressão das suítes #262 e #275
+
+O [`validate_focus_grid_menubar.py`](../../app/scripts/validate_focus_grid_menubar.py) agora roda isolado, sem a cópia temporária descrita em 5.4:
+
+- abre o app com Keychain e cofre de teste, `--skip-activation-for-testing` e o hub em `127.0.0.1:9`;
+- conta com a tabela `catalog_snapshot`;
+- exige `visibilityState=visible` na Grade quando a janela aparece na tela (`window_on_screen`, de `NSWindow.occlusionState`). Coberta por outra janela, a leitura vai para `grid_visibility_warnings_window_occluded`.
+
+Resultado: **passou (exit 0)**. Isso inclui Foco ↔ Grade com as mesmas 4 WebViews, PIDs e estado em RAM, o botão Focar, ⌘1–⌘4, ⌘[ e ⌘], Tab e Shift-Tab, minimizado, sem janela, Sair e o reinício em Grade. Nesta execução, a janela do teste ficou coberta, e as 4 leituras da Grade foram registradas como aviso.
+
+O `validate_sidebar_redesign.py` também passou (exit 0), com o mesmo `shortcut_label` por quadro no status.
+
+### 6.5 Capturas
+
+Capturas da janela real, em Dark Aqua:
+
+- [4 quadros, expandida, 860 pt](2026-12-16-foco-grade-quadros/quatro-expandida-estreita.png), com o Trimps como grupo atual: as contas do Evolve ficam sem ⌘N;
+- [4 quadros, compacta, 1240 pt](2026-12-16-foco-grade-quadros/quatro-compacta-larga.png);
+- [4 quadros, oculta, 1240 pt](2026-12-16-foco-grade-quadros/quatro-oculta-larga.png);
+- [2 quadros, expandida, 860 pt](2026-12-16-foco-grade-quadros/duas-expandida-estreita.png);
+- [4 quadros com o Evolve como grupo atual](2026-12-16-foco-grade-quadros/quatro-grupo-atual-larga.png).

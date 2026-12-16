@@ -67,7 +67,9 @@ pub(super) const TOOLBAR: Color = opaque(0xf8f8f9, 0x26262a);
 pub(super) const PLATE: Color = opaque(0xffffff, 0x36363c);
 pub(super) const CONTROL: Color = opaque(0xffffff, 0x3a3a40);
 pub(super) const TILE_HEADER: Color = opaque(0xf1f1f3, 0x232327);
-pub(super) const GAME_PLACEHOLDER: Color = opaque(0xe3e4e8, 0x141416);
+/// `tile-header` + véu `tile-header-selected` (`accent` a 10%), já composto: o quadro
+/// arredonda o fundo, e o véu não vaza pelos cantos.
+pub(super) const TILE_HEADER_SELECTED: Color = opaque(0xdae4f4, 0x252e3d);
 pub(super) const SEPARATOR: Color = translucent((0x000000, 0.10), (0xffffff, 0.09));
 pub(super) const SIDEBAR_EDGE: Color = translucent((0x000000, 0.09), (0x000000, 0.60));
 const CONTROL_BORDER: Color = translucent((0x000000, 0.14), (0xffffff, 0.10));
@@ -440,13 +442,6 @@ pub(super) fn session_image(state: &SessionHealthState, size: f64) -> Option<Ret
         .symbolConfiguration()
         .configurationByApplyingConfiguration(&config);
     Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
-}
-
-pub(super) fn set_session_symbol(button: &NSButton, state: &SessionHealthState) {
-    if let Some(image) = session_image(state, MARK_SIZE) {
-        button.setImage(Some(&image));
-        button.setImagePosition(NSCellImagePosition::ImageLeft);
-    }
 }
 
 pub(super) fn invalidate_controls(view: &NSView) {
