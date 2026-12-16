@@ -7,12 +7,19 @@
 //! O TopIdle aceita também `playerIdentifier` (ID, nick ou código do jogador).
 //! O hub **nunca** o envia: o link identifica apenas o jogo, sem dado de conta
 //! de jogo, perfil, dispositivo ou usuário do hub. [`validate_topidle_link`] é
-//! a guarda aplicada antes de entregar qualquer link ao navegador padrão, e só
-//! aceita os dois formatos públicos acima, sem parâmetros extras.
+//! a guarda aplicada antes de carregar qualquer link no painel lateral ou de
+//! entregá-lo ao navegador padrão, e só aceita os dois formatos públicos acima,
+//! sem parâmetros extras.
+//!
+//! Depois de carregada, a página navega dentro do painel conforme
+//! [`is_allowed_topidle_panel_navigation`]: o próprio TopIdle e os provedores do
+//! login dele; o resto vai para o navegador padrão.
 
 use std::fmt;
 
 use url::Url;
+
+use crate::url_policy::secure_web_host;
 
 /// Host oficial do TopIdle (sem `www`, como nos links da documentação).
 pub const TOPIDLE_HOST: &str = "topidle.com";
@@ -23,6 +30,18 @@ pub const TOPIDLE_RANKING_URL: &str = "https://topidle.com/jogos-idle-lancados";
 const RANKING_PATH: &str = "/jogos-idle-lancados";
 const GAME_PATH_PREFIX: &str = "/jogo/";
 const VOTE_QUERY: &str = "votar=1";
+
+/// Hosts que o quadro principal (e as janelas de login) do painel podem abrir com
+/// uma página do TopIdle. Levantados só com GET públicos, sem logar:
+/// - `discord.com`: **Entrar com Discord** redireciona o quadro principal de
+///   `topidle.com/api/auth/discord/start` para `discord.com/oauth2/authorize`, que
+///   volta para `topidle.com/api/auth/discord/callback`;
+/// - `accounts.google.com`: o botão **Continuar com o Google** (Google Identity
+///   Services) abre a escolha da conta em uma janela de `accounts.google.com`.
+///
+/// Comparação exata (sem subdomínios): `www.discord.com` ou `mail.google.com`, por
+/// exemplo, não fazem parte do login e vão para o navegador padrão.
+pub const TOPIDLE_PANEL_HOSTS: &[&str] = &[TOPIDLE_HOST, "discord.com", "accounts.google.com"];
 
 /// Mesmo limite do servidor (`server/src/catalog.rs`).
 pub const MAX_TOPIDLE_SLUG_CHARS: usize = 100;
@@ -131,6 +150,12 @@ pub fn validate_topidle_link(raw: &str) -> Result<String, TopIdleLinkError> {
         return Err(TopIdleLinkError::UnexpectedQuery);
     }
     Ok(url.into())
+}
+
+/// Decide se o painel pode abrir `url` no quadro principal ou em uma janela de
+/// login: somente HTTPS na porta padrão, sem credenciais, em [`TOPIDLE_PANEL_HOSTS`].
+pub fn is_allowed_topidle_panel_navigation(url: &str) -> bool {
+    secure_web_host(url).is_some_and(|host| TOPIDLE_PANEL_HOSTS.contains(&host.as_str()))
 }
 
 #[cfg(test)]
@@ -283,6 +308,62 @@ mod tests {
                 Err(TopIdleLinkError::UnexpectedPath),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn panel_navigation_allows_topidle_and_its_login_providers() {
+        for url in [
+            TOPIDLE_RANKING_URL,
+            "https://topidle.com/jogo/idledex?votar=1",
+            "https://topidle.com/",
+            "https://topidle.com/conta?aba=votos#x",
+            "https://TOPIDLE.com./jogos-idle-lancados",
+            "https://topidle.com/api/auth/discord/start?next=%2Fjogo%2Fidledex",
+            "https://topidle.com/api/auth/discord/callback?code=abc&state=xyz",
+            "https://discord.com/oauth2/authorize?response_type=code&scope=identify+email",
+            "https://discord.com/login?redirect_to=%2Foauth2%2Fauthorize",
+            "https://accounts.google.com/gsi/select?client_id=x",
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=x",
+            "https://accounts.google.com:443/v3/signin/identifier",
+        ] {
+            assert!(is_allowed_topidle_panel_navigation(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn panel_navigation_sends_everything_else_to_the_browser() {
+        for url in [
+            // Esquema, credenciais e porta.
+            "http://topidle.com/",
+            "http://discord.com/oauth2/authorize",
+            "https://topidle.com:8443/",
+            "https://u:p@topidle.com/",
+            "https://topidle.com@evil.example/",
+            "javascript:alert(1)",
+            "about:blank",
+            "data:text/html,oi",
+            "file:///etc/passwd",
+            "not a url",
+            // Parecidos e subdomínios fora da lista exata.
+            "https://www.topidle.com/",
+            "https://topidle.com.evil.example/",
+            "https://evil-topidle.com/",
+            "https://discord.com.evil.example/oauth2/authorize",
+            "https://www.discord.com/oauth2/authorize",
+            "https://discord.gg/idledex",
+            "https://cdn.discordapp.com/x.png",
+            "https://google.com/",
+            "https://mail.google.com/",
+            "https://accounts.google.com.evil.example/",
+            // Links externos das páginas do TopIdle.
+            "https://www.youtube.com/watch?v=x",
+            "https://store.steampowered.com/app/1",
+            "https://idledex.com/",
+            "https://wa.me/?text=oi",
+            "https://x.com/topidle",
+        ] {
+            assert!(!is_allowed_topidle_panel_navigation(url), "{url}");
         }
     }
 }
