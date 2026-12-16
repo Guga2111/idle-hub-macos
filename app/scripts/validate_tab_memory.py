@@ -57,9 +57,12 @@ def front(app: IdleHub) -> None:
     pid = app.status()["pid"]
     subprocess.run(["osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'], capture_output=True)
     deadline = time.monotonic() + 5
-    while not app.status()["window_on_screen"] and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        st = app.status()
+        if st.get("window_on_screen", st["window_visible"]):
+            return
         time.sleep(0.2)
-    check(app.status()["window_on_screen"], "janela de teste não apareceu na tela (coberta por outra janela?)")
+    raise Failure("janela de teste não apareceu na tela (coberta por outra janela?)")
 
 
 def accounts(st: dict[str, Any]) -> dict[str, dict[str, Any]]:

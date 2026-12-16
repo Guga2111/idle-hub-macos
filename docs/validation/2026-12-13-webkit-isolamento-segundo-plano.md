@@ -251,3 +251,111 @@ Com base nas medições em Apple Silicon (Apple M4, 16 GB RAM, macOS 26.6), fica
 2. **Aplicar `WKInactiveSchedulingPolicy::None` por padrão** e manter asserção `NSProcessInfo` com `NSActivityOptions::UserInitiatedAllowingIdleSystemSleep` apenas enquanto houver pelo menos 1 sessão ativa (liberando a asserção quando 0 sessões estiverem abertas para manter o consumo em `0,00% CPU` / `0,00 POWER`).
 3. **Ocultar todas as `WKWebView`s (`setHidden(true)`) ao fechar a janela para a barra de menus (`orderOut`)**, evitando que WebViews fora de tela consumam 60 fps de GPU/`rAF`, e restaurar somente as vistas visíveis do layout ativo (foco ou grade) ao reabrir a janela.
 4. **Não reutilizar nem expor endpoints de controle interno na origem web dos jogos:** toda comunicação interna do hub permanece nativa no processo AppKit/Rust.
+
+## 8. Comparativo do app antes e depois do redesign (#278)
+
+### 8.1 Builds e protocolo
+
+| Build `release` do `idle-hub` | SHA medido |
+| --- | --- |
+| Antes do redesign ([referência da #272](../design/2026-12-15-foco-grade/README.md)) | `d50b76721b32ed84fdaadfe0d69d7460c26f8b74` |
+| Redesign integrado até #277, incluindo o indicador da #279 | `46c1f0ba879f537cc7f0b439ee3e9357922837d5` |
+
+Medição local de 16/12/2026 no mesmo Mac, Apple M4 (arm64), 16 GiB, macOS 26.6 (25G72), ligado à tomada, com a janela no monitor principal de 1920 × 1080 pt a 180 Hz. Ambos os builds usaram Rust 1.100.1, o mesmo `Cargo.lock` e `cargo build --release --locked`. Cada processo começou com SQLite e socket temporários, perfis WebKit novos, serviços de Keychain de teste, hub inacessível em `127.0.0.1:9` e `--skip-activation-for-testing`. O painel de lives ficou fechado. A política de segundo plano foi `none` com a asserção de atividade padrão do app.
+
+- Para medir a **abertura sem sessão**, o cronômetro começa imediatamente antes do `Popen`. O helper consulta o WindowServer em intervalos de 10 ms até aparecer a primeira janela de camada 0 do processo. A medição ocorre antes do redimensionamento e da abertura do jogo. O processo usa estado novo em cada execução e o cache do sistema operacional permanece disponível entre execuções.
+- A **carga** foi Evolve Idle 1.4.10 em `https://pmotschmann.github.io/Evolve/`, com perfis novos sem interação e a mesma sequência de estados para cada build. A janela ficou com 1240 × 780 pt nas posições X 80 e Y 60. Em Foco, uma conta fica visível. Na Grade, todas ficam visíveis. Para segundo plano, a janela em Grade foi minimizada, restaurada e então recolhida à barra de menus pelo manipulador do botão de fechar. O script espera a página real carregar e registra título, visibilidade, viewport e tamanho do save antes e depois de cada coleta. A área disponível ao jogo varia com a interface de cada build.
+- Cada coleta em **regime estacionário** teve 8 s de estabilização e 12 amostras a aproximadamente 1 Hz. A memória física vem do `ri_phys_footprint` de `proc_pid_rusage` em bytes, convertida para MiB. CPU (`100% = 1 núcleo`), `POWER` (índice de impacto energético do macOS) e wakeups vêm do `top -c d` após descarte da primeira leitura, que serve de referência para os deltas. A coleta é externa ao app e soma seus processos mesmo quando o indicador da #279 está parado.
+- Para **atribuir os processos**, o script cruza o PID conhecido de cada WebContent com os processos WebKit criados após o início da execução. Exige exatamente um WebContent por sessão, um GPU e um Networking compartilhados quando há sessões. Em repouso, só o processo do app entra na soma. O script verifica que a atribuição permaneceu igual no início e no fim da coleta.
+- Para **comparar a amostragem do indicador**, o build redesenhado mantém 4 sessões abertas em Foco e alterna a sidebar na ordem expandida → oculta → oculta → expandida. O trilho compacto é medido separadamente, pois ainda oferece RAM em dicas e no valor acessível. Os contadores internos da #279 confirmam se ocorreram amostras, e a leitura externa continua somando app, GPU, rede e todas as abas em cada estado.
+
+```sh
+# Em cada checkout, definir o SHA do build em IDLE_HUB_GIT_SHA.
+cd app
+cargo build --release --locked
+cd ..
+python3 app/scripts/measure_redesign.py --base "$BASE_BIN" --candidate "$REDESIGN_BIN" \
+  --out "$RESULTADOS" --pass-number 1
+python3 app/scripts/measure_redesign.py --base "$BASE_BIN" --candidate "$REDESIGN_BIN" \
+  --out "$RESULTADOS" --pass-number 2
+```
+
+### 8.2 Amostras e capturas
+
+Os JSONs registram cada intervalo com PID, função do processo, bytes de memória física, CPU, `POWER` e wakeups. Cada cenário inclui estado da janela, geometria quando visível e observações do jogo. No redesign, os contadores internos da #279 também ficam registrados antes e depois de cada coleta. Na primeira rodada, o ensaio de quatro sessões do redesign foi repetido após uma interrupção de visibilidade. O comparativo usa a repetição completa.
+
+| Sessões | Base → redesign | Redesign → base |
+| ---: | --- | --- |
+| 0 | [Base](2026-12-16-desempenho-redesign/p1-base-0.json) · [Redesign](2026-12-16-desempenho-redesign/p1-redesign-0.json) | [Redesign](2026-12-16-desempenho-redesign/p2-redesign-0.json) · [Base](2026-12-16-desempenho-redesign/p2-base-0.json) |
+| 1 | [Base](2026-12-16-desempenho-redesign/p1-base-1.json) · [Redesign](2026-12-16-desempenho-redesign/p1-redesign-1.json) | [Redesign](2026-12-16-desempenho-redesign/p2-redesign-1.json) · [Base](2026-12-16-desempenho-redesign/p2-base-1.json) |
+| 4 | [Base](2026-12-16-desempenho-redesign/p1-base-4.json) · [Redesign](2026-12-16-desempenho-redesign/p1-redesign-4.json) | [Redesign](2026-12-16-desempenho-redesign/p2-redesign-4.json) · [Base](2026-12-16-desempenho-redesign/p2-base-4.json) |
+
+| Capturas de janela da primeira rodada | Base | Redesign |
+| --- | --- | --- |
+| 0 sessões | [Foco](2026-12-16-desempenho-redesign/base-0-foco.png) | [Foco](2026-12-16-desempenho-redesign/redesign-0-foco.png) |
+| 1 sessão | [Foco](2026-12-16-desempenho-redesign/base-1-foco.png) · [Grade](2026-12-16-desempenho-redesign/base-1-grade.png) | [Foco](2026-12-16-desempenho-redesign/redesign-1-foco.png) · [Grade](2026-12-16-desempenho-redesign/redesign-1-grade.png) |
+| 4 sessões | [Foco](2026-12-16-desempenho-redesign/base-4-foco.png) · [Grade](2026-12-16-desempenho-redesign/base-4-grade.png) | [Foco](2026-12-16-desempenho-redesign/redesign-4-foco.png) · [Grade](2026-12-16-desempenho-redesign/redesign-4-grade.png) |
+| Indicador da #279 em Foco, 4 sessões | — | [Expandida](2026-12-16-desempenho-redesign/redesign-4-ram-visivel-a.png) · [Trilho compacto](2026-12-16-desempenho-redesign/redesign-4-ram-trilho.png) · [Oculta](2026-12-16-desempenho-redesign/redesign-4-ram-oculta-a.png) |
+
+Os estados minimizado e recolhido ficam demonstrados nos JSONs, com `window_bounds: null`, e Evolve `hidden` nas sessões.
+
+### 8.3 Memória, CPU e energia
+
+Cada cenário reúne 24 intervalos por revisão. A memória média por cenário separa o app do conjunto WebKit. A faixa mostra o mínimo e o máximo da soma por intervalo. CPU e `POWER` são médias da soma de todos os PIDs atribuídos. A seta vai da base ao redesign.
+
+| Sessões | Estado | Base app / WebKit / total (MiB) | Redesign app / WebKit / total (MiB) | Faixa total base → redesign (MiB) | CPU total (%) | `POWER` total |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Foco | 30,2 / 0,0 / 30,2 | 31,0 / 0,0 / 31,0 | 29,5–31,5 → 29,8–31,3 | 0,35 → 0,44 | 0,35 → 0,46 |
+| 1 | Foco | 37,0 / 183,4 / 220,4 | 38,1 / 183,8 / 221,9 | 211,7–239,8 → 216,0–247,3 | 1,96 → 3,76 | 2,35 → 4,54 |
+| 1 | Grade | 37,5 / 195,7 / 233,2 | 38,4 / 192,3 / 230,7 | 218,5–250,5 → 213,2–245,4 | 1,92 → 2,30 | 2,60 → 2,91 |
+| 1 | Minimizada | 37,9 / 211,0 / 248,9 | 38,7 / 191,8 / 230,4 | 225,4–276,2 → 181,2–243,7 | 1,95 → 2,33 | 2,56 → 3,16 |
+| 1 | Barra de menus | 37,5 / 222,0 / 259,5 | 38,5 / 191,4 / 229,9 | 226,1–294,3 → 225,5–234,4 | 2,14 → 2,36 | 2,68 → 3,18 |
+| 4 | Foco | 40,6 / 532,6 / 573,2 | 41,0 / 529,0 / 569,9 | 559,6–590,9 → 549,2–595,0 | 7,29 → 8,53 | 8,69 → 10,38 |
+| 4 | Grade | 40,6 / 498,7 / 539,3 | 41,9 / 537,6 / 579,5 | 524,2–570,2 → 567,1–591,5 | 7,65 → 7,61 | 9,06 → 9,66 |
+| 4 | Minimizada | 39,4 / 509,7 / 549,1 | 41,8 / 550,1 / 591,9 | 538,7–555,9 → 579,7–613,8 | 9,21 → 9,51 | 11,51 → 12,15 |
+| 4 | Barra de menus | 39,2 / 510,7 / 549,9 | 41,6 / 538,8 / 580,4 | 539,2–565,0 → 536,4–616,0 | 9,07 → 8,98 | 10,90 → 11,61 |
+
+Os picos totais do redesign ficaram em **31,3 MiB de 40 MiB** sem sessões, **247,3 MiB de 300 MiB** com um jogo e **616,0 MiB de 900 MiB** com quatro sessões. Nenhuma amostra das duas revisões excedeu os limites de RAM.
+
+A abertura sem sessão foi medida seis vezes por revisão durante a matriz. A mediana foi de 215 ms na base (197–676 ms) e 445 ms no redesign (201–745 ms). Como a posição na sequência variou, o ensaio dedicado intercalou os builds na ordem base → redesign → redesign → base, em três blocos e com estado novo a cada lançamento. As medianas foram de 224 ms na base (185–830 ms) e 253 ms no redesign (237–286 ms), uma diferença de 29 ms. O primeiro lançamento da base teve 830 ms. O tempo inclui processo, inicialização AppKit e observação no WindowServer. [Amostras dos 12 lançamentos intercalados](2026-12-16-desempenho-redesign/diagnostico-abertura.json).
+
+Em Foco com uma sessão, a primeira rodada concentrou no redesign quatro picos do processo do app entre 4,4% e 12,6% de CPU. A CPU média total foi de 1,57% → 5,22% na primeira rodada e de 2,35% → 2,31% na segunda. Com quatro sessões em Foco, a direção também se inverteu, de 6,03% → 9,17% e de 8,56% → 7,88%. O WebKit responde por aproximadamente 1,00 dos 1,24 pontos de diferença na média conjunta com quatro sessões. Na Grade e na barra de menus, as médias de CPU total com quatro sessões ficaram a até 0,09 ponto de distância.
+
+Com quatro sessões, os principais aumentos de memória foram na Grade (+40,2 MiB) e na janela minimizada (+42,8 MiB). O WebContent respondeu por +39,8 MiB e +40,7 MiB respectivamente. O processo do app cresceu +1,3 e +2,4 MiB nesses estados. Na minimização o indicador registrou zero amostras em ambas as rodadas. Em Foco, com as mesmas quatro sessões e o indicador ativo, a média total caiu 3,3 MiB em relação à base.
+
+### 8.4 Custo da leitura de RAM por aba (#279)
+
+Quatro sessões em Foco no build redesenhado. A comparação reúne 48 intervalos com a sidebar expandida, 48 com a sidebar oculta e 24 no trilho compacto. Cada bloco tem 12 intervalos externos de aproximadamente 1 s.
+
+| Sidebar | MiB médios app / WebKit / total | Total mín.–máx. (MiB) | CPU app (%) | CPU total (%) | `POWER` total | Amostras internas por bloco |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Expandida, RAM no rodapé | 41,6 / 534,4 / 576,0 | 562,3–593,7 | 0,53 | 7,48 | 9,46 | 3 / 3 / 3 / 3 |
+| Oculta | 40,9 / 530,6 / 571,5 | 557,0–588,4 | 0,49 | 7,07 | 9,41 | 0 / 0 / 0 / 0 |
+| Trilho compacto, RAM acessível | 41,1 / 529,4 / 570,5 | 564,3–575,6 | 0,54 | 7,45 | 10,02 | 3 / 3 |
+
+Expandir a sidebar em relação a ocultá-la coincidiu com +0,04 ponto percentual de CPU do app, +0,41 ponto de CPU total e +4,5 MiB totais (+0,7 MiB no app). Esse delta inclui a mudança de viewport do Evolve de 1240 × 708 para 996 × 708. Na última amostra de cada bloco expandido, a leitura interna consumiu 49–87 µs e a aplicação à interface consumiu 241–593 µs. Essas duas etapas somaram 290–677 µs na respectiva amostra. O trilho mantém o temporizador pelas dicas e valores acessíveis. Minimizar ou recolher a janela também zerou o contador durante as coletas correspondentes.
+
+### 8.5 Investigação da memória com quatro sessões
+
+Cada execução de diagnóstico abriu quatro perfis novos e mediu Foco → Grade → minimizada com os mesmos 8 s de estabilização e 12 intervalos por estado. Primeiro foi repetido o release do redesign. Depois, um build temporário da mesma revisão retirou apenas as duas chamadas a `grid::round_game_corners` em `app/src/macos_app.rs`. Por último, o release original foi medido com janela de 1207 × 824 pt para equiparar o viewport do jogo ao da base. Em Foco, ambos os viewports ficaram em 963 × 752. Na Grade, ficaram em 467–468 × 335 por conta. O build temporário serviu para testar o recorte da camada, e a matriz principal mantém o tamanho de janela fixo de 1240 × 780 pt.
+
+| Diagnóstico | Foco WebContent / total (MiB) | Grade WebContent / total (MiB) | Minimizada WebContent / total (MiB) |
+| --- | ---: | ---: | ---: |
+| [Redesign original, 1240 × 780](2026-12-16-desempenho-redesign/diagnostico-redesign-controle.json) | 436,2 / 568,5 | 416,0 / 543,0 | 414,3 / 539,7 |
+| [Sem recorte, 1240 × 780](2026-12-16-desempenho-redesign/diagnostico-sem-recorte.json) | 416,6 / 543,7 | 408,7 / 533,3 | 410,6 / 535,8 |
+| [Redesign com viewport pareado, 1207 × 824](2026-12-16-desempenho-redesign/diagnostico-viewport-pareado.json) | 441,4 / 574,3 | 409,7 / 537,5 | 413,7 / 540,9 |
+
+O release original repetido ficou em 543,0 MiB na Grade e 539,7 MiB minimizado. Foi cerca de 37 e 52 MiB abaixo das próprias médias na matriz principal, respectivamente. A diferença na Grade entre o controle e a variante sem recorte foi de 9,7 MiB, menor que a diferença entre execuções do mesmo release. Equiparar o viewport alterou a média total em −5,6 MiB na Grade e +1,2 MiB minimizado em relação ao controle. Os ensaios confirmaram a variação concentrada em WebContent. A origem do aumento visto na matriz principal ficou indeterminada, e o controle adicional colocou o próprio redesign na faixa da base.
+
+### 8.6 Verificações locais
+
+Executados com Rust 1.100.1, diretórios de build temporários e estado de teste isolado.
+
+| Comando | Resultado |
+| --- | --- |
+| `cargo build --release --locked` em cada checkout | Builds locais de base e redesign compilados |
+| `cargo fmt --check` em `app/` | Passou |
+| `cargo clippy --all-targets --locked -- -D warnings` em `app/` | Passou |
+| `cargo test --locked` em `app/` | 105 testes aprovados |
+| `python3 -m py_compile app/scripts/measure_redesign.py app/scripts/validate_sidebar_redesign.py app/scripts/validate_tab_memory.py` | Passou |
+| `python3 app/scripts/validate_tab_memory.py --bin "$REDESIGN_BIN" --out "$VALIDACAO_279"` | Cenários A, B e C aprovados |

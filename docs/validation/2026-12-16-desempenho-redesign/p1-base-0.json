@@ -1,0 +1,124 @@
+{
+  "binary": "/private/tmp/idle278.pHUu2i/target-base/release/idle-hub",
+  "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+  "launch_ms": 676.26,
+  "scenarios": {
+    "foco": {
+      "sessions": 0,
+      "mode": "focus",
+      "window_state": "visible",
+      "sidebar": "expanded",
+      "window_bounds": {
+        "X": 80,
+        "Height": 780,
+        "Y": 60,
+        "Width": 1240
+      },
+      "pids": {
+        "34980": "App"
+      },
+      "before_indicator": null,
+      "after_indicator": null,
+      "before_games": [],
+      "after_games": [],
+      "samples": [
+        {
+          "34980": {
+            "phys_bytes": 31523680,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31523680,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31523680,
+            "cpu_pct": 7.4,
+            "power": 7.4,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31540064,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31490912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31490912,
+            "cpu_pct": 1.0,
+            "power": 1.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31556448,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31556448,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31556448,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31556448,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31556448,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "34980": {
+            "phys_bytes": 31458144,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          }
+        }
+      ]
+    }
+  }
+}

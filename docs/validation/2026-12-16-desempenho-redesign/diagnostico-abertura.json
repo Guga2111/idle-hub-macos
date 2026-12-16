@@ -1,0 +1,74 @@
+[
+  {
+    "index": 0,
+    "build": "base",
+    "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+    "launch_ms": 829.62
+  },
+  {
+    "index": 1,
+    "build": "redesign",
+    "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+    "launch_ms": 285.72
+  },
+  {
+    "index": 2,
+    "build": "redesign",
+    "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+    "launch_ms": 263.81
+  },
+  {
+    "index": 3,
+    "build": "base",
+    "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+    "launch_ms": 248.18
+  },
+  {
+    "index": 4,
+    "build": "base",
+    "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+    "launch_ms": 223.25
+  },
+  {
+    "index": 5,
+    "build": "redesign",
+    "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+    "launch_ms": 253.73
+  },
+  {
+    "index": 6,
+    "build": "redesign",
+    "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+    "launch_ms": 237.19
+  },
+  {
+    "index": 7,
+    "build": "base",
+    "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+    "launch_ms": 224.53
+  },
+  {
+    "index": 8,
+    "build": "base",
+    "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+    "launch_ms": 184.52
+  },
+  {
+    "index": 9,
+    "build": "redesign",
+    "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+    "launch_ms": 252.48
+  },
+  {
+    "index": 10,
+    "build": "redesign",
+    "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+    "launch_ms": 241.69
+  },
+  {
+    "index": 11,
+    "build": "base",
+    "git_sha": "d50b76721b32ed84fdaadfe0d69d7460c26f8b74",
+    "launch_ms": 222.74
+  }
+]

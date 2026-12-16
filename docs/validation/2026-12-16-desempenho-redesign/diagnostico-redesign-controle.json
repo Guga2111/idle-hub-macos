@@ -1,0 +1,1966 @@
+{
+  "git_sha": "46c1f0ba879f537cc7f0b439ee3e9357922837d5",
+  "launch_ms": 217.21,
+  "scenarios": {
+    "foco": {
+      "sessions": 4,
+      "mode": "focus",
+      "window_state": "visible",
+      "sidebar": "expanded",
+      "window_bounds": {
+        "X": 80,
+        "Height": 780,
+        "Y": 60,
+        "Width": 1240
+      },
+      "pids": {
+        "48826": "App",
+        "48829": "GPU",
+        "48830": "Networking",
+        "48831": "WebContent",
+        "48832": "WebContent",
+        "48833": "WebContent",
+        "48835": "WebContent"
+      },
+      "before_indicator": {
+        "samples": 10,
+        "processes_measured": 7,
+        "last_sample_micros": 94,
+        "mean_sample_micros": 39,
+        "max_sample_micros": 112,
+        "last_apply_micros": 709,
+        "starts": 1,
+        "stops": 0
+      },
+      "after_indicator": {
+        "samples": 13,
+        "processes_measured": 7,
+        "last_sample_micros": 81,
+        "mean_sample_micros": 44,
+        "max_sample_micros": 112,
+        "last_apply_micros": 660,
+        "starts": 1,
+        "stops": 0
+      },
+      "before_games": [
+        {
+          "ready": "complete",
+          "save_bytes": 5305,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5291,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5298,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5309,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "hidden"
+        }
+      ],
+      "after_games": [
+        {
+          "ready": "complete",
+          "save_bytes": 5306,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5293,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5301,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5308,
+          "title": "Evolve",
+          "viewport": [
+            996,
+            708
+          ],
+          "visibility": "hidden"
+        }
+      ],
+      "samples": [
+        {
+          "48826": {
+            "phys_bytes": 42763320,
+            "cpu_pct": 0.6,
+            "power": 2.2,
+            "idle_wakeups": 44
+          },
+          "48829": {
+            "phys_bytes": 77038480,
+            "cpu_pct": 0.6,
+            "power": 0.7,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 17711800,
+            "cpu_pct": 0.0,
+            "power": 0.1,
+            "idle_wakeups": 3
+          },
+          "48831": {
+            "phys_bytes": 111608600,
+            "cpu_pct": 1.3,
+            "power": 1.6,
+            "idle_wakeups": 9
+          },
+          "48832": {
+            "phys_bytes": 110773040,
+            "cpu_pct": 1.4,
+            "power": 1.6,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 109904688,
+            "cpu_pct": 1.1,
+            "power": 1.5,
+            "idle_wakeups": 10
+          },
+          "48835": {
+            "phys_bytes": 115639088,
+            "cpu_pct": 1.2,
+            "power": 1.5,
+            "idle_wakeups": 8
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42714168,
+            "cpu_pct": 0.7,
+            "power": 2.2,
+            "idle_wakeups": 33
+          },
+          "48829": {
+            "phys_bytes": 74531728,
+            "cpu_pct": 0.8,
+            "power": 1.0,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 17679032,
+            "cpu_pct": 0.0,
+            "power": 0.1,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 111084312,
+            "cpu_pct": 1.7,
+            "power": 2.0,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 109986608,
+            "cpu_pct": 1.5,
+            "power": 1.7,
+            "idle_wakeups": 5
+          },
+          "48833": {
+            "phys_bytes": 109511472,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 4
+          },
+          "48835": {
+            "phys_bytes": 115098416,
+            "cpu_pct": 1.3,
+            "power": 1.6,
+            "idle_wakeups": 7
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42714168,
+            "cpu_pct": 0.9,
+            "power": 3.1,
+            "idle_wakeups": 47
+          },
+          "48829": {
+            "phys_bytes": 76088208,
+            "cpu_pct": 0.7,
+            "power": 0.8,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 17679032,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 111084312,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 109855536,
+            "cpu_pct": 2.7,
+            "power": 2.9,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 109691696,
+            "cpu_pct": 1.3,
+            "power": 1.4,
+            "idle_wakeups": 4
+          },
+          "48835": {
+            "phys_bytes": 115409712,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42714168,
+            "cpu_pct": 0.7,
+            "power": 1.5,
+            "idle_wakeups": 16
+          },
+          "48829": {
+            "phys_bytes": 76891024,
+            "cpu_pct": 0.7,
+            "power": 0.8,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 17679032,
+            "cpu_pct": 0.1,
+            "power": 0.2,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 111133464,
+            "cpu_pct": 2.3,
+            "power": 2.6,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 110068528,
+            "cpu_pct": 1.4,
+            "power": 1.5,
+            "idle_wakeups": 2
+          },
+          "48833": {
+            "phys_bytes": 109921072,
+            "cpu_pct": 1.3,
+            "power": 1.4,
+            "idle_wakeups": 3
+          },
+          "48835": {
+            "phys_bytes": 115786544,
+            "cpu_pct": 2.2,
+            "power": 2.3,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43172920,
+            "cpu_pct": 0.8,
+            "power": 2.7,
+            "idle_wakeups": 42
+          },
+          "48829": {
+            "phys_bytes": 78201744,
+            "cpu_pct": 0.9,
+            "power": 1.0,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 19006136,
+            "cpu_pct": 0.1,
+            "power": 0.1,
+            "idle_wakeups": 1
+          },
+          "48831": {
+            "phys_bytes": 113705752,
+            "cpu_pct": 1.7,
+            "power": 2.0,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 114410288,
+            "cpu_pct": 2.6,
+            "power": 2.9,
+            "idle_wakeups": 5
+          },
+          "48833": {
+            "phys_bytes": 117916464,
+            "cpu_pct": 1.8,
+            "power": 2.1,
+            "idle_wakeups": 6
+          },
+          "48835": {
+            "phys_bytes": 121307952,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43156536,
+            "cpu_pct": 0.7,
+            "power": 2.4,
+            "idle_wakeups": 37
+          },
+          "48829": {
+            "phys_bytes": 78201744,
+            "cpu_pct": 0.8,
+            "power": 1.0,
+            "idle_wakeups": 5
+          },
+          "48830": {
+            "phys_bytes": 18940600,
+            "cpu_pct": 0.0,
+            "power": 0.1,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 113738520,
+            "cpu_pct": 1.8,
+            "power": 2.2,
+            "idle_wakeups": 9
+          },
+          "48832": {
+            "phys_bytes": 114983728,
+            "cpu_pct": 1.2,
+            "power": 1.4,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 118047536,
+            "cpu_pct": 2.0,
+            "power": 2.5,
+            "idle_wakeups": 9
+          },
+          "48835": {
+            "phys_bytes": 121766704,
+            "cpu_pct": 2.8,
+            "power": 3.2,
+            "idle_wakeups": 9
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43156536,
+            "cpu_pct": 0.6,
+            "power": 2.6,
+            "idle_wakeups": 44
+          },
+          "48829": {
+            "phys_bytes": 75875216,
+            "cpu_pct": 0.7,
+            "power": 0.7,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18924216,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 113705752,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 115032880,
+            "cpu_pct": 1.0,
+            "power": 1.1,
+            "idle_wakeups": 2
+          },
+          "48833": {
+            "phys_bytes": 115917616,
+            "cpu_pct": 0.9,
+            "power": 1.2,
+            "idle_wakeups": 6
+          },
+          "48835": {
+            "phys_bytes": 119751472,
+            "cpu_pct": 1.1,
+            "power": 1.3,
+            "idle_wakeups": 4
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43156536,
+            "cpu_pct": 0.5,
+            "power": 1.0,
+            "idle_wakeups": 12
+          },
+          "48829": {
+            "phys_bytes": 78218128,
+            "cpu_pct": 0.4,
+            "power": 0.6,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 18924216,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 113722136,
+            "cpu_pct": 0.8,
+            "power": 1.0,
+            "idle_wakeups": 4
+          },
+          "48832": {
+            "phys_bytes": 115262256,
+            "cpu_pct": 0.8,
+            "power": 1.2,
+            "idle_wakeups": 8
+          },
+          "48833": {
+            "phys_bytes": 114590512,
+            "cpu_pct": 1.1,
+            "power": 1.3,
+            "idle_wakeups": 4
+          },
+          "48835": {
+            "phys_bytes": 115458864,
+            "cpu_pct": 0.7,
+            "power": 1.0,
+            "idle_wakeups": 6
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43140152,
+            "cpu_pct": 0.6,
+            "power": 1.8,
+            "idle_wakeups": 27
+          },
+          "48829": {
+            "phys_bytes": 78087056,
+            "cpu_pct": 0.7,
+            "power": 0.9,
+            "idle_wakeups": 4
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.1,
+            "power": 0.3,
+            "idle_wakeups": 4
+          },
+          "48831": {
+            "phys_bytes": 115622680,
+            "cpu_pct": 3.5,
+            "power": 3.9,
+            "idle_wakeups": 7
+          },
+          "48832": {
+            "phys_bytes": 115376944,
+            "cpu_pct": 1.5,
+            "power": 1.7,
+            "idle_wakeups": 5
+          },
+          "48833": {
+            "phys_bytes": 114524976,
+            "cpu_pct": 3.9,
+            "power": 4.2,
+            "idle_wakeups": 7
+          },
+          "48835": {
+            "phys_bytes": 115458864,
+            "cpu_pct": 1.6,
+            "power": 1.9,
+            "idle_wakeups": 6
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43140152,
+            "cpu_pct": 0.7,
+            "power": 1.3,
+            "idle_wakeups": 12
+          },
+          "48829": {
+            "phys_bytes": 78087056,
+            "cpu_pct": 0.8,
+            "power": 0.8,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.1,
+            "power": 0.2,
+            "idle_wakeups": 3
+          },
+          "48831": {
+            "phys_bytes": 113804056,
+            "cpu_pct": 1.6,
+            "power": 1.8,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 115671856,
+            "cpu_pct": 1.9,
+            "power": 2.2,
+            "idle_wakeups": 5
+          },
+          "48833": {
+            "phys_bytes": 115802928,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 4
+          },
+          "48835": {
+            "phys_bytes": 115393328,
+            "cpu_pct": 1.5,
+            "power": 1.6,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43074616,
+            "cpu_pct": 0.6,
+            "power": 2.1,
+            "idle_wakeups": 32
+          },
+          "48829": {
+            "phys_bytes": 78103440,
+            "cpu_pct": 0.7,
+            "power": 0.9,
+            "idle_wakeups": 4
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 1
+          },
+          "48831": {
+            "phys_bytes": 113656600,
+            "cpu_pct": 1.6,
+            "power": 1.9,
+            "idle_wakeups": 7
+          },
+          "48832": {
+            "phys_bytes": 116458288,
+            "cpu_pct": 1.4,
+            "power": 1.6,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 114901808,
+            "cpu_pct": 1.5,
+            "power": 1.9,
+            "idle_wakeups": 10
+          },
+          "48835": {
+            "phys_bytes": 115376944,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43074616,
+            "cpu_pct": 1.0,
+            "power": 2.5,
+            "idle_wakeups": 33
+          },
+          "48829": {
+            "phys_bytes": 78103440,
+            "cpu_pct": 0.7,
+            "power": 0.8,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 113656600,
+            "cpu_pct": 2.2,
+            "power": 2.4,
+            "idle_wakeups": 4
+          },
+          "48832": {
+            "phys_bytes": 116736816,
+            "cpu_pct": 1.5,
+            "power": 1.9,
+            "idle_wakeups": 8
+          },
+          "48833": {
+            "phys_bytes": 114852656,
+            "cpu_pct": 1.8,
+            "power": 2.1,
+            "idle_wakeups": 6
+          },
+          "48835": {
+            "phys_bytes": 115393328,
+            "cpu_pct": 2.7,
+            "power": 3.0,
+            "idle_wakeups": 6
+          }
+        }
+      ]
+    },
+    "grade": {
+      "sessions": 4,
+      "mode": "grid",
+      "window_state": "visible",
+      "sidebar": "expanded",
+      "window_bounds": {
+        "X": 80,
+        "Height": 780,
+        "Y": 60,
+        "Width": 1240
+      },
+      "pids": {
+        "48826": "App",
+        "48829": "GPU",
+        "48830": "Networking",
+        "48831": "WebContent",
+        "48832": "WebContent",
+        "48833": "WebContent",
+        "48835": "WebContent"
+      },
+      "before_indicator": {
+        "samples": 14,
+        "processes_measured": 7,
+        "last_sample_micros": 76,
+        "mean_sample_micros": 46,
+        "max_sample_micros": 112,
+        "last_apply_micros": 650,
+        "starts": 1,
+        "stops": 0
+      },
+      "after_indicator": {
+        "samples": 17,
+        "processes_measured": 7,
+        "last_sample_micros": 61,
+        "mean_sample_micros": 48,
+        "max_sample_micros": 112,
+        "last_apply_micros": 498,
+        "starts": 1,
+        "stops": 0
+      },
+      "before_games": [
+        {
+          "ready": "complete",
+          "save_bytes": 5311,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5300,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5308,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5318,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        }
+      ],
+      "after_games": [
+        {
+          "ready": "complete",
+          "save_bytes": 5308,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5298,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5308,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5316,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "visible"
+        }
+      ],
+      "samples": [
+        {
+          "48826": {
+            "phys_bytes": 44483616,
+            "cpu_pct": 0.6,
+            "power": 1.4,
+            "idle_wakeups": 22
+          },
+          "48829": {
+            "phys_bytes": 71517072,
+            "cpu_pct": 0.4,
+            "power": 0.5,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105546544,
+            "cpu_pct": 3.1,
+            "power": 3.4,
+            "idle_wakeups": 7
+          },
+          "48832": {
+            "phys_bytes": 113804080,
+            "cpu_pct": 1.0,
+            "power": 1.1,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 106185520,
+            "cpu_pct": 1.2,
+            "power": 1.5,
+            "idle_wakeups": 7
+          },
+          "48835": {
+            "phys_bytes": 106300208,
+            "cpu_pct": 2.5,
+            "power": 2.7,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 44467232,
+            "cpu_pct": 0.9,
+            "power": 1.9,
+            "idle_wakeups": 22
+          },
+          "48829": {
+            "phys_bytes": 71517072,
+            "cpu_pct": 0.5,
+            "power": 0.5,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 106955568,
+            "cpu_pct": 1.9,
+            "power": 2.2,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 114230064,
+            "cpu_pct": 1.2,
+            "power": 1.5,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 106185520,
+            "cpu_pct": 3.7,
+            "power": 3.8,
+            "idle_wakeups": 3
+          },
+          "48835": {
+            "phys_bytes": 107873096,
+            "cpu_pct": 2.1,
+            "power": 2.4,
+            "idle_wakeups": 6
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 44434464,
+            "cpu_pct": 0.7,
+            "power": 1.8,
+            "idle_wakeups": 25
+          },
+          "48829": {
+            "phys_bytes": 70058896,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.1,
+            "power": 0.2,
+            "idle_wakeups": 3
+          },
+          "48831": {
+            "phys_bytes": 107217712,
+            "cpu_pct": 1.5,
+            "power": 1.7,
+            "idle_wakeups": 5
+          },
+          "48832": {
+            "phys_bytes": 116343600,
+            "cpu_pct": 5.5,
+            "power": 5.8,
+            "idle_wakeups": 7
+          },
+          "48833": {
+            "phys_bytes": 106939184,
+            "cpu_pct": 2.4,
+            "power": 2.6,
+            "idle_wakeups": 5
+          },
+          "48835": {
+            "phys_bytes": 107840328,
+            "cpu_pct": 1.6,
+            "power": 1.7,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 44434464,
+            "cpu_pct": 0.7,
+            "power": 1.7,
+            "idle_wakeups": 21
+          },
+          "48829": {
+            "phys_bytes": 70042512,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.2,
+            "idle_wakeups": 4
+          },
+          "48831": {
+            "phys_bytes": 107217712,
+            "cpu_pct": 6.5,
+            "power": 6.8,
+            "idle_wakeups": 7
+          },
+          "48832": {
+            "phys_bytes": 119522096,
+            "cpu_pct": 1.9,
+            "power": 2.0,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 106955568,
+            "cpu_pct": 1.8,
+            "power": 2.3,
+            "idle_wakeups": 10
+          },
+          "48835": {
+            "phys_bytes": 107905864,
+            "cpu_pct": 2.5,
+            "power": 2.8,
+            "idle_wakeups": 6
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 44434464,
+            "cpu_pct": 0.7,
+            "power": 1.9,
+            "idle_wakeups": 28
+          },
+          "48829": {
+            "phys_bytes": 70042512,
+            "cpu_pct": 0.5,
+            "power": 0.7,
+            "idle_wakeups": 4
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 1
+          },
+          "48831": {
+            "phys_bytes": 106365744,
+            "cpu_pct": 1.9,
+            "power": 2.5,
+            "idle_wakeups": 13
+          },
+          "48832": {
+            "phys_bytes": 118260528,
+            "cpu_pct": 1.8,
+            "power": 2.0,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 106971952,
+            "cpu_pct": 1.8,
+            "power": 2.3,
+            "idle_wakeups": 9
+          },
+          "48835": {
+            "phys_bytes": 107905864,
+            "cpu_pct": 1.8,
+            "power": 2.2,
+            "idle_wakeups": 8
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43811872,
+            "cpu_pct": 1.0,
+            "power": 2.3,
+            "idle_wakeups": 28
+          },
+          "48829": {
+            "phys_bytes": 69976976,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 104481584,
+            "cpu_pct": 1.2,
+            "power": 1.3,
+            "idle_wakeups": 3
+          },
+          "48832": {
+            "phys_bytes": 118784816,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 106971952,
+            "cpu_pct": 1.5,
+            "power": 1.6,
+            "idle_wakeups": 2
+          },
+          "48835": {
+            "phys_bytes": 107922248,
+            "cpu_pct": 1.6,
+            "power": 1.8,
+            "idle_wakeups": 4
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43811872,
+            "cpu_pct": 0.5,
+            "power": 1.4,
+            "idle_wakeups": 20
+          },
+          "48829": {
+            "phys_bytes": 69993360,
+            "cpu_pct": 0.4,
+            "power": 0.4,
+            "idle_wakeups": 0
+          },
+          "48830": {
+            "phys_bytes": 18825912,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 104366896,
+            "cpu_pct": 2.0,
+            "power": 2.1,
+            "idle_wakeups": 1
+          },
+          "48832": {
+            "phys_bytes": 119112496,
+            "cpu_pct": 1.0,
+            "power": 1.2,
+            "idle_wakeups": 3
+          },
+          "48833": {
+            "phys_bytes": 106955568,
+            "cpu_pct": 1.1,
+            "power": 1.1,
+            "idle_wakeups": 1
+          },
+          "48835": {
+            "phys_bytes": 107840328,
+            "cpu_pct": 3.7,
+            "power": 3.7,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43779104,
+            "cpu_pct": 0.6,
+            "power": 1.7,
+            "idle_wakeups": 24
+          },
+          "48829": {
+            "phys_bytes": 70009744,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 2
+          },
+          "48830": {
+            "phys_bytes": 18875064,
+            "cpu_pct": 0.3,
+            "power": 0.4,
+            "idle_wakeups": 3
+          },
+          "48831": {
+            "phys_bytes": 104842032,
+            "cpu_pct": 1.0,
+            "power": 1.2,
+            "idle_wakeups": 4
+          },
+          "48832": {
+            "phys_bytes": 122471216,
+            "cpu_pct": 6.8,
+            "power": 7.1,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 107594544,
+            "cpu_pct": 1.6,
+            "power": 2.0,
+            "idle_wakeups": 10
+          },
+          "48835": {
+            "phys_bytes": 108938056,
+            "cpu_pct": 1.7,
+            "power": 1.9,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43779104,
+            "cpu_pct": 0.7,
+            "power": 1.5,
+            "idle_wakeups": 18
+          },
+          "48829": {
+            "phys_bytes": 70009744,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 18924216,
+            "cpu_pct": 0.0,
+            "power": 0.1,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 104825648,
+            "cpu_pct": 1.2,
+            "power": 1.5,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 118063920,
+            "cpu_pct": 1.8,
+            "power": 2.0,
+            "idle_wakeups": 3
+          },
+          "48833": {
+            "phys_bytes": 107578160,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 3
+          },
+          "48835": {
+            "phys_bytes": 108315464,
+            "cpu_pct": 1.7,
+            "power": 2.0,
+            "idle_wakeups": 6
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43779104,
+            "cpu_pct": 0.7,
+            "power": 2.0,
+            "idle_wakeups": 29
+          },
+          "48829": {
+            "phys_bytes": 70009744,
+            "cpu_pct": 0.5,
+            "power": 0.5,
+            "idle_wakeups": 0
+          },
+          "48830": {
+            "phys_bytes": 18842296,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 104842032,
+            "cpu_pct": 1.2,
+            "power": 1.7,
+            "idle_wakeups": 9
+          },
+          "48832": {
+            "phys_bytes": 108938032,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 107578160,
+            "cpu_pct": 1.9,
+            "power": 2.2,
+            "idle_wakeups": 5
+          },
+          "48835": {
+            "phys_bytes": 108315464,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 7
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43779104,
+            "cpu_pct": 1.0,
+            "power": 2.1,
+            "idle_wakeups": 23
+          },
+          "48829": {
+            "phys_bytes": 70009744,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18842296,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 104891184,
+            "cpu_pct": 2.1,
+            "power": 2.3,
+            "idle_wakeups": 4
+          },
+          "48832": {
+            "phys_bytes": 108938032,
+            "cpu_pct": 1.2,
+            "power": 1.2,
+            "idle_wakeups": 1
+          },
+          "48833": {
+            "phys_bytes": 107578160,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 7
+          },
+          "48835": {
+            "phys_bytes": 108299080,
+            "cpu_pct": 2.5,
+            "power": 2.7,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 43811872,
+            "cpu_pct": 0.6,
+            "power": 2.1,
+            "idle_wakeups": 31
+          },
+          "48829": {
+            "phys_bytes": 70009744,
+            "cpu_pct": 0.5,
+            "power": 0.6,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 18842296,
+            "cpu_pct": 0.1,
+            "power": 0.3,
+            "idle_wakeups": 3
+          },
+          "48831": {
+            "phys_bytes": 104956720,
+            "cpu_pct": 1.8,
+            "power": 2.0,
+            "idle_wakeups": 5
+          },
+          "48832": {
+            "phys_bytes": 108954416,
+            "cpu_pct": 2.2,
+            "power": 2.4,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 107561776,
+            "cpu_pct": 2.0,
+            "power": 2.3,
+            "idle_wakeups": 7
+          },
+          "48835": {
+            "phys_bytes": 108299080,
+            "cpu_pct": 2.4,
+            "power": 2.6,
+            "idle_wakeups": 5
+          }
+        }
+      ]
+    },
+    "minimizada": {
+      "sessions": 4,
+      "mode": "grid",
+      "window_state": "minimized",
+      "sidebar": "expanded",
+      "window_bounds": null,
+      "pids": {
+        "48826": "App",
+        "48829": "GPU",
+        "48830": "Networking",
+        "48831": "WebContent",
+        "48832": "WebContent",
+        "48833": "WebContent",
+        "48835": "WebContent"
+      },
+      "before_indicator": {
+        "samples": 17,
+        "processes_measured": 7,
+        "last_sample_micros": 61,
+        "mean_sample_micros": 48,
+        "max_sample_micros": 112,
+        "last_apply_micros": 498,
+        "starts": 1,
+        "stops": 1
+      },
+      "after_indicator": {
+        "samples": 17,
+        "processes_measured": 7,
+        "last_sample_micros": 61,
+        "mean_sample_micros": 48,
+        "max_sample_micros": 112,
+        "last_apply_micros": 498,
+        "starts": 1,
+        "stops": 1
+      },
+      "before_games": [
+        {
+          "ready": "complete",
+          "save_bytes": 5311,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5302,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5307,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5318,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        }
+      ],
+      "after_games": [
+        {
+          "ready": "complete",
+          "save_bytes": 5311,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5299,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5308,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        },
+        {
+          "ready": "complete",
+          "save_bytes": 5319,
+          "title": "Evolve",
+          "viewport": [
+            484,
+            313
+          ],
+          "visibility": "hidden"
+        }
+      ],
+      "samples": [
+        {
+          "48826": {
+            "phys_bytes": 42976288,
+            "cpu_pct": 0.6,
+            "power": 1.3,
+            "idle_wakeups": 21
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.4,
+            "power": 0.4,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.1,
+            "power": 0.1,
+            "idle_wakeups": 1
+          },
+          "48831": {
+            "phys_bytes": 106332976,
+            "cpu_pct": 2.7,
+            "power": 2.9,
+            "idle_wakeups": 5
+          },
+          "48832": {
+            "phys_bytes": 108643120,
+            "cpu_pct": 1.1,
+            "power": 1.2,
+            "idle_wakeups": 3
+          },
+          "48833": {
+            "phys_bytes": 108200752,
+            "cpu_pct": 1.0,
+            "power": 1.3,
+            "idle_wakeups": 7
+          },
+          "48835": {
+            "phys_bytes": 109609800,
+            "cpu_pct": 2.1,
+            "power": 2.2,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42959904,
+            "cpu_pct": 0.7,
+            "power": 2.0,
+            "idle_wakeups": 29
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.5,
+            "power": 0.5,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.1,
+            "power": 0.2,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 105939760,
+            "cpu_pct": 1.3,
+            "power": 1.4,
+            "idle_wakeups": 2
+          },
+          "48832": {
+            "phys_bytes": 108610352,
+            "cpu_pct": 2.2,
+            "power": 2.4,
+            "idle_wakeups": 4
+          },
+          "48833": {
+            "phys_bytes": 108184368,
+            "cpu_pct": 2.4,
+            "power": 2.6,
+            "idle_wakeups": 4
+          },
+          "48835": {
+            "phys_bytes": 109544264,
+            "cpu_pct": 1.4,
+            "power": 1.6,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42927136,
+            "cpu_pct": 0.8,
+            "power": 2.0,
+            "idle_wakeups": 26
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.6,
+            "power": 0.6,
+            "idle_wakeups": 0
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105939760,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 108626736,
+            "cpu_pct": 1.8,
+            "power": 1.9,
+            "idle_wakeups": 2
+          },
+          "48833": {
+            "phys_bytes": 108217136,
+            "cpu_pct": 2.0,
+            "power": 2.3,
+            "idle_wakeups": 5
+          },
+          "48835": {
+            "phys_bytes": 109478728,
+            "cpu_pct": 1.8,
+            "power": 2.0,
+            "idle_wakeups": 4
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42910752,
+            "cpu_pct": 0.7,
+            "power": 2.3,
+            "idle_wakeups": 35
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.5,
+            "power": 0.7,
+            "idle_wakeups": 4
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105906992,
+            "cpu_pct": 1.5,
+            "power": 1.7,
+            "idle_wakeups": 4
+          },
+          "48832": {
+            "phys_bytes": 108626736,
+            "cpu_pct": 1.5,
+            "power": 1.9,
+            "idle_wakeups": 9
+          },
+          "48833": {
+            "phys_bytes": 108184368,
+            "cpu_pct": 1.5,
+            "power": 1.6,
+            "idle_wakeups": 2
+          },
+          "48835": {
+            "phys_bytes": 109445960,
+            "cpu_pct": 1.6,
+            "power": 1.6,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42910752,
+            "cpu_pct": 0.7,
+            "power": 3.0,
+            "idle_wakeups": 48
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.6,
+            "power": 0.6,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105923376,
+            "cpu_pct": 1.2,
+            "power": 1.3,
+            "idle_wakeups": 1
+          },
+          "48832": {
+            "phys_bytes": 108577584,
+            "cpu_pct": 1.4,
+            "power": 1.7,
+            "idle_wakeups": 8
+          },
+          "48833": {
+            "phys_bytes": 108167984,
+            "cpu_pct": 3.7,
+            "power": 3.9,
+            "idle_wakeups": 3
+          },
+          "48835": {
+            "phys_bytes": 109445960,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42927136,
+            "cpu_pct": 0.6,
+            "power": 2.0,
+            "idle_wakeups": 29
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.4,
+            "power": 0.5,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.1,
+            "power": 0.1,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105939760,
+            "cpu_pct": 2.1,
+            "power": 2.2,
+            "idle_wakeups": 3
+          },
+          "48832": {
+            "phys_bytes": 108577584,
+            "cpu_pct": 1.4,
+            "power": 1.5,
+            "idle_wakeups": 2
+          },
+          "48833": {
+            "phys_bytes": 107873072,
+            "cpu_pct": 2.7,
+            "power": 2.8,
+            "idle_wakeups": 2
+          },
+          "48835": {
+            "phys_bytes": 109478728,
+            "cpu_pct": 1.9,
+            "power": 1.9,
+            "idle_wakeups": 1
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42910752,
+            "cpu_pct": 0.5,
+            "power": 0.5,
+            "idle_wakeups": 0
+          },
+          "48829": {
+            "phys_bytes": 69682064,
+            "cpu_pct": 0.4,
+            "power": 0.4,
+            "idle_wakeups": 0
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.1,
+            "power": 0.1,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105939760,
+            "cpu_pct": 1.6,
+            "power": 1.6,
+            "idle_wakeups": 0
+          },
+          "48832": {
+            "phys_bytes": 108593968,
+            "cpu_pct": 4.9,
+            "power": 4.9,
+            "idle_wakeups": 0
+          },
+          "48833": {
+            "phys_bytes": 107873072,
+            "cpu_pct": 1.2,
+            "power": 1.2,
+            "idle_wakeups": 0
+          },
+          "48835": {
+            "phys_bytes": 109658952,
+            "cpu_pct": 1.2,
+            "power": 1.2,
+            "idle_wakeups": 0
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42910752,
+            "cpu_pct": 0.7,
+            "power": 1.1,
+            "idle_wakeups": 8
+          },
+          "48829": {
+            "phys_bytes": 69698448,
+            "cpu_pct": 0.6,
+            "power": 0.6,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.0,
+            "power": 0.1,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 105939760,
+            "cpu_pct": 1.2,
+            "power": 1.4,
+            "idle_wakeups": 3
+          },
+          "48832": {
+            "phys_bytes": 108659504,
+            "cpu_pct": 1.3,
+            "power": 1.5,
+            "idle_wakeups": 5
+          },
+          "48833": {
+            "phys_bytes": 107873072,
+            "cpu_pct": 1.2,
+            "power": 1.3,
+            "idle_wakeups": 2
+          },
+          "48835": {
+            "phys_bytes": 109822792,
+            "cpu_pct": 2.6,
+            "power": 2.9,
+            "idle_wakeups": 5
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42927136,
+            "cpu_pct": 0.7,
+            "power": 1.9,
+            "idle_wakeups": 27
+          },
+          "48829": {
+            "phys_bytes": 69698448,
+            "cpu_pct": 0.5,
+            "power": 0.7,
+            "idle_wakeups": 4
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105956144,
+            "cpu_pct": 1.4,
+            "power": 1.5,
+            "idle_wakeups": 3
+          },
+          "48832": {
+            "phys_bytes": 108593968,
+            "cpu_pct": 1.9,
+            "power": 2.1,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 107889456,
+            "cpu_pct": 1.3,
+            "power": 1.7,
+            "idle_wakeups": 8
+          },
+          "48835": {
+            "phys_bytes": 109658952,
+            "cpu_pct": 1.3,
+            "power": 1.8,
+            "idle_wakeups": 11
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42910752,
+            "cpu_pct": 0.5,
+            "power": 1.1,
+            "idle_wakeups": 13
+          },
+          "48829": {
+            "phys_bytes": 69698448,
+            "cpu_pct": 0.3,
+            "power": 0.5,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 18809528,
+            "cpu_pct": 0.0,
+            "power": 0.0,
+            "idle_wakeups": 0
+          },
+          "48831": {
+            "phys_bytes": 105857816,
+            "cpu_pct": 4.7,
+            "power": 4.8,
+            "idle_wakeups": 3
+          },
+          "48832": {
+            "phys_bytes": 108577584,
+            "cpu_pct": 1.4,
+            "power": 1.7,
+            "idle_wakeups": 6
+          },
+          "48833": {
+            "phys_bytes": 107889456,
+            "cpu_pct": 1.7,
+            "power": 2.0,
+            "idle_wakeups": 5
+          },
+          "48835": {
+            "phys_bytes": 109429576,
+            "cpu_pct": 2.1,
+            "power": 2.3,
+            "idle_wakeups": 3
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42943520,
+            "cpu_pct": 0.8,
+            "power": 1.9,
+            "idle_wakeups": 24
+          },
+          "48829": {
+            "phys_bytes": 69976976,
+            "cpu_pct": 0.6,
+            "power": 0.8,
+            "idle_wakeups": 3
+          },
+          "48830": {
+            "phys_bytes": 18875064,
+            "cpu_pct": 0.2,
+            "power": 0.3,
+            "idle_wakeups": 2
+          },
+          "48831": {
+            "phys_bytes": 112739096,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 111952688,
+            "cpu_pct": 2.6,
+            "power": 2.9,
+            "idle_wakeups": 8
+          },
+          "48833": {
+            "phys_bytes": 109577008,
+            "cpu_pct": 2.3,
+            "power": 2.5,
+            "idle_wakeups": 5
+          },
+          "48835": {
+            "phys_bytes": 111166280,
+            "cpu_pct": 1.5,
+            "power": 1.8,
+            "idle_wakeups": 7
+          }
+        },
+        {
+          "48826": {
+            "phys_bytes": 42894368,
+            "cpu_pct": 0.5,
+            "power": 1.8,
+            "idle_wakeups": 29
+          },
+          "48829": {
+            "phys_bytes": 69944208,
+            "cpu_pct": 0.4,
+            "power": 0.4,
+            "idle_wakeups": 1
+          },
+          "48830": {
+            "phys_bytes": 18875064,
+            "cpu_pct": 0.0,
+            "power": 0.2,
+            "idle_wakeups": 3
+          },
+          "48831": {
+            "phys_bytes": 111919896,
+            "cpu_pct": 2.3,
+            "power": 2.6,
+            "idle_wakeups": 6
+          },
+          "48832": {
+            "phys_bytes": 112214832,
+            "cpu_pct": 1.3,
+            "power": 1.7,
+            "idle_wakeups": 8
+          },
+          "48833": {
+            "phys_bytes": 110805808,
+            "cpu_pct": 1.2,
+            "power": 1.6,
+            "idle_wakeups": 7
+          },
+          "48835": {
+            "phys_bytes": 111051592,
+            "cpu_pct": 1.4,
+            "power": 1.5,
+            "idle_wakeups": 4
+          }
+        }
+      ]
+    }
+  }
+}
