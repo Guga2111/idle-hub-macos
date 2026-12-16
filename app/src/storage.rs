@@ -17,6 +17,7 @@ const SELECTED_ACCOUNT_KEY: &str = "selected_account_id";
 const VIEW_MODE_KEY: &str = "view_mode";
 const SIDEBAR_MODE_KEY: &str = "sidebar_mode";
 const SIDEBAR_LAST_VISIBLE_KEY: &str = "sidebar_last_visible";
+const WEB_PANEL_DATA_STORE_KEY: &str = "web_panel_data_store_uuid";
 const MAX_STORED_SESSION_EVENTS: i64 = 1_000;
 
 pub struct HubStorage {
@@ -418,6 +419,36 @@ impl HubStorage {
         set_selected_account_tx(&tx, account_id)?;
         tx.commit().map_err(map_db_err)?;
         Ok(())
+    }
+
+    /// Perfil WebKit do painel lateral (TopIdle e lives): gerado na primeira
+    /// abertura e o mesmo dali em diante, para o login continuar guardado. Fica
+    /// fora de `account_profiles`, então nunca é o perfil de um jogo nem é
+    /// removido junto com uma conta.
+    pub fn web_panel_data_store_uuid(&mut self) -> Result<Uuid, HubError> {
+        let tx = self.conn.transaction().map_err(map_db_err)?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                [WEB_PANEL_DATA_STORE_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+        let uuid = match stored {
+            Some(raw) => parse_uuid(&raw)?,
+            None => {
+                let uuid = Uuid::new_v4();
+                tx.execute(
+                    "INSERT INTO app_state (key, value) VALUES (?1, ?2)",
+                    params![WEB_PANEL_DATA_STORE_KEY, uuid.to_string()],
+                )
+                .map_err(map_db_err)?;
+                uuid
+            }
+        };
+        tx.commit().map_err(map_db_err)?;
+        Ok(uuid)
     }
 
     pub fn get_view_mode(&self) -> Result<ViewMode, HubError> {
@@ -962,6 +993,37 @@ mod tests {
                 "session_events"
             ]
         );
+    }
+
+    #[test]
+    fn web_panel_profile_is_stable_across_reopen_and_not_a_game_profile() {
+        let dir =
+            std::env::temp_dir().join(format!("idle-hub-panel-test-{}", Uuid::new_v4().simple()));
+        let db_path = dir.join("idle-hub.sqlite3");
+        let (panel, account) = {
+            let mut storage = HubStorage::open(&db_path).unwrap();
+            let panel = storage.web_panel_data_store_uuid().unwrap();
+            assert_eq!(storage.web_panel_data_store_uuid().unwrap(), panel);
+            let url = validate_game_url("https://pmotschmann.github.io/Evolve/").unwrap();
+            let account = storage
+                .create_account_session(&url, Some("Evolve"), Some("Conta"))
+                .unwrap()
+                .1;
+            (panel, account)
+        };
+
+        let mut reopened = HubStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.web_panel_data_store_uuid().unwrap(), panel);
+        assert_ne!(account.data_store_uuid, panel);
+        assert!(reopened
+            .list_accounts()
+            .unwrap()
+            .iter()
+            .all(|acc| acc.data_store_uuid != panel));
+        // Excluir a conta remove o perfil dela, nunca o do painel.
+        reopened.delete_account(account.id).unwrap();
+        assert_eq!(reopened.web_panel_data_store_uuid().unwrap(), panel);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -146,6 +146,28 @@ pub fn validate_game_url(raw: &str) -> Result<ValidatedGameUrl, UrlValidationErr
     })
 }
 
+/// Host normalizado (minúsculas, sem ponto final) de um endereço que um painel web
+/// do hub pode carregar: somente `https://`, sem usuário/senha e na porta padrão.
+/// As políticas de navegação dos painéis (lives e TopIdle) comparam este host com
+/// as listas oficiais delas; qualquer outra forma devolve `None`.
+pub fn secure_web_host(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    normalized_host(&parsed)
+}
+
+/// Host em minúsculas e sem o ponto final de FQDN (`twitch.tv.` → `twitch.tv`).
+pub fn normalized_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 fn normalize_group_host(host: &str) -> String {
     let lower = host.to_ascii_lowercase();
     let trimmed_dot = lower.trim_end_matches('.');
@@ -228,6 +250,32 @@ mod tests {
 
         let ftp_err = validate_game_url("ftp://example.com/game").unwrap_err();
         assert_eq!(ftp_err, UrlValidationError::UnsupportedScheme("ftp".into()));
+    }
+
+    #[test]
+    fn secure_web_host_accepts_only_plain_https() {
+        assert_eq!(
+            secure_web_host("https://TopIdle.com./jogo/x?votar=1").as_deref(),
+            Some("topidle.com")
+        );
+        assert_eq!(
+            secure_web_host("https://topidle.com:443/").as_deref(),
+            Some("topidle.com")
+        );
+        for bad in [
+            "http://topidle.com/",
+            "https://topidle.com:8443/",
+            "https://u:p@topidle.com/",
+            "https://user@topidle.com/",
+            "javascript:alert(1)",
+            "about:blank",
+            "data:text/html,oi",
+            "file:///etc/passwd",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(secure_web_host(bad), None, "{bad}");
+        }
     }
 
     #[test]

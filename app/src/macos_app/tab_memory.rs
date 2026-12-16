@@ -218,7 +218,7 @@ impl AppDelegate {
             ));
             add_services(&entry.webview);
         }
-        if let Some(live) = self.ivars().live_session.borrow().as_ref() {
+        if let Some(live) = self.ivars().panel_session.borrow().as_ref() {
             input.live_panel = Some(webkit_process(&live.webview, WebKitProcess::WebContent));
             add_services(&live.webview);
         }

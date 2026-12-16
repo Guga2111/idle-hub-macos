@@ -7,9 +7,9 @@ Versão gratuita do **Idle Hub** para macOS (cumulativa pós-MVP): um hub nativo
 ## Novidades desta versão (`0.2.0` — cumulativa pós-MVP)
 
 - **Catálogo curado de jogos (`⌘K`):** consulta `GET /api/v1/catalog` no serviço do hub com revalidação por `ETag`/`304`, mantém cache local em SQLite para consulta offline (com aviso discreto), exibe status e observações de compatibilidade testada e permite **Adicionar conta** respeitando o limite de 4 sessões simultâneas por jogo.
-- **Votação oficial no TopIdle e ranking mensal:** fichas com vínculo verificado (como **Foliary**) exibem **Votar no TopIdle**, abrindo `https://topidle.com/jogo/<id>?votar=1` no navegador padrão levando apenas o identificador do jogo (sem dados da conta, perfil ou dispositivo). O topo do catálogo também oferece **Ranking mensal do TopIdle ↗** (`https://topidle.com/jogos-idle-lancados`).
+- **Votação oficial no TopIdle e ranking mensal:** fichas com vínculo verificado (como **Foliary**) exibem **Votar no TopIdle**, abrindo `https://topidle.com/jogo/<id>?votar=1` no painel lateral, ao lado do jogo, levando apenas o identificador do jogo (sem dados da conta, perfil ou dispositivo). O topo do catálogo também oferece **Ranking mensal do TopIdle** (`https://topidle.com/jogos-idle-lancados`), que abre no mesmo painel. **⌘+clique** em qualquer um dos dois abre o link no navegador padrão. O login no TopIdle (Discord ou Google) fica salvo entre aberturas, em um perfil WebKit próprio do painel, separado dos perfis de jogo.
 - **Cofre local de logins nas Chaves do macOS (`⌘⇧L`):** salva usuário, senha e nota por conta de jogo exclusivamente no Keychain de login local (`com.idlehub.macos.game-login`, fora do iCloud e fora do SQLite), exige Touch ID ou senha do Mac (`LAContext`) para revelar ou copiar a senha, marca a cópia como oculta e limpa a área de transferência após 60 s, sem autopreenchimento na WebView.
-- **Painel lateral de lives da Twitch e da Kick (`⌘⌥L`):** carrega o player oficial de canais da Twitch ou da Kick ao lado dos jogos sem recarregar as sessões ativas, em sessão WebKit não persistente e somente após ação explícita (**Assistir**), com botão **Abrir no navegador**.
+- **Painel lateral de lives da Twitch e da Kick (`⌘⌥L`):** carrega o player oficial de canais da Twitch ou da Kick ao lado dos jogos sem recarregar as sessões ativas, somente após ação explícita (**Assistir**), com botão **Abrir no navegador**. O painel usa o mesmo perfil persistente do TopIdle, então o login da Twitch e da Kick também fica salvo; links para outros sites vão para o navegador padrão.
 - **Redesign de Foco e Grade e consumo de memória por aba:** interface AppKit adaptada a aparência clara e escura, barra lateral em três estados (expandida, trilho compacto `⌥⌘S` e oculta `⌃⌘S`), quadros da Grade redesenhados com anel de seleção e foco rápido (`⤢`), e leitura de memória física (RAM) por aba e total medido do aplicativo.
 - **Estabilidade:** corrigido fechamento inesperado ao selecionar ou encerrar sessões diretamente pela barra lateral.
 
@@ -83,7 +83,7 @@ Para atualizar mantendo grupos, contas, histórico e saves locais:
 | `⌘T` | Abrir painel **Nova aba** |
 | `⌘K` | Abrir ou fechar o **Catálogo de jogos** |
 | `⌘⇧L` | Abrir o **Cofre de login** da conta selecionada |
-| `⌘⌥L` | Abrir ou fechar o **Painel de lives** (Twitch / Kick) |
+| `⌘⌥L` | Abrir ou fechar o **painel lateral** (lives da Twitch / Kick e páginas do TopIdle) |
 | `⌘G` | Alternar entre visão em **Foco** e **Grade** (sem recarregar sessões) |
 | `⌘⌥1` / `⌘⌥2` | Ir diretamente para **Foco** ou **Grade** |
 | `⌃⌘S` | Mostrar ou ocultar a barra lateral |
@@ -91,7 +91,7 @@ Para atualizar mantendo grupos, contas, histórico e saves locais:
 | `⌘1` a `⌘4` | Selecionar rapidamente as sessões ativas 1 a 4 do grupo atual |
 | `⌘[` / `⌘]` | Navegar para a sessão anterior / próxima |
 | `⌘Y` | Abrir ou fechar o **Histórico de sessões** |
-| `Esc` | Fechar o painel aberto (Nova aba, Histórico, Catálogo ou Cofre) |
+| `Esc` | Fechar o painel aberto (Nova aba, Histórico, Catálogo ou Cofre); com o foco nos controles do painel lateral, fecha a janela de login aberta nele ou o próprio painel |
 | `⌘W` | Fechar a janela mantendo o hub e as sessões ativos na **barra de menus** |
 | `⌘⇧W` | Encerrar a sessão da conta selecionada (mantendo o perfil salvo para reabrir depois) |
 | `⌘M` | Minimizar a janela mantendo as sessões ativas em segundo plano |
@@ -120,5 +120,5 @@ O Idle Hub aceita **qualquer URL HTTPS**. Abaixo estão os jogos do catálogo cu
 - **Jogos baseados exclusivamente em `requestAnimationFrame` (`rAF`):** para economizar bateria e CPU, o Idle Hub oculta explicitamente as `WKWebView`s quando a janela é minimizada ou fechada para a barra de menus — o que reduz o consumo de CPU/energia em até ~88–91% (`#260`). Jogos que avançam lógica em **Web Worker**, **WebSocket** ou **`setInterval`** seguem progredindo normalmente em segundo plano; jogos cujo loop de progresso dependa exclusivamente de `requestAnimationFrame` (60 fps visível) podem pausar ou desacelerar enquanto fora de tela.
 - **Suspensão do Mac (sleep):** o Idle Hub evita App Nap enquanto há pelo menos uma sessão ativa, mas **não bloqueia** a suspensão ociosa normal do Mac. Quando o Mac acorda da suspensão, todas as sessões ativas são reavaliadas automaticamente (recuperando quedas e alertando sessões expiradas sem recarregar sessões saudáveis — `#263`).
 - **Privacidade dos dados dos jogos e do cofre:** cookies, saves e dados de navegação dos jogos ficam exclusivamente no seu Mac, gerenciados pelo WebKit por perfil. O banco SQLite local guarda apenas metadados do hub, a última versão do catálogo e o histórico de eventos de conexão, sem cookies nem senhas (`#261`, `#263`, `#267`, `#269`). Credenciais salvas no cofre ficam somente nas Chaves locais do macOS (fora do iCloud).
-- **Catálogo remoto e modo offline:** o catálogo depende do endpoint `GET /api/v1/catalog` publicado no servidor do hub. Enquanto o servidor estiver indisponível ou sem o endpoint, o app exibe a última versão salva localmente (ou aviso discreto caso nunca tenha sido baixado) mantendo **Ranking mensal do TopIdle ↗** e abertura manual (`⌘T`) totalmente operacionais.
+- **Catálogo remoto e modo offline:** o catálogo depende do endpoint `GET /api/v1/catalog` publicado no servidor do hub. Enquanto o servidor estiver indisponível ou sem o endpoint, o app exibe a última versão salva localmente (ou aviso discreto caso nunca tenha sido baixado) mantendo **Ranking mensal do TopIdle** e abertura manual (`⌘T`) totalmente operacionais.
 - **Regras multi-conta:** o hub impõe o limite técnico de até 4 sessões simultâneas por jogo, mas cabe ao jogador respeitar os termos de uso de cada jogo quanto ao uso de múltiplas contas.

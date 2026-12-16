@@ -39,12 +39,28 @@ pub enum ControlCommand {
         #[serde(default)]
         submit: bool,
     },
-    /// Aciona **Votar no TopIdle** na ficha `game_id` (com
+    /// Aciona **Votar no TopIdle** na ficha `game_id`: abre no painel lateral, ou
+    /// no navegador padrão com `in_browser` (o ⌘+clique; com
     /// `--capture-browser-url-for-testing`, só registra o link).
     VoteOnTopidle {
         game_id: String,
+        #[serde(default)]
+        in_browser: bool,
     },
-    OpenTopidleRanking,
+    /// **Ranking mensal do TopIdle**: painel lateral, ou navegador com `in_browser`.
+    OpenTopidleRanking {
+        #[serde(default)]
+        in_browser: bool,
+    },
+    /// Clica **Abrir no navegador** no painel lateral.
+    OpenWebPanelInBrowser,
+    /// Gancho de teste do perfil do painel: com `value`, grava um cookie
+    /// persistente `name` de `topidle.com` no perfil do painel; sempre responde
+    /// se o cookie existe no perfil do painel e em cada perfil de jogo aberto.
+    WebPanelCookieForTesting {
+        name: String,
+        value: Option<String>,
+    },
     OpenLivePanel,
     /// Simula colar o link no painel de lives e clicar em **Assistir**.
     PlayLiveChannel {
@@ -478,9 +494,26 @@ mod tests {
         let vote: ControlCommand =
             serde_json::from_str(r#"{"cmd":"vote_on_topidle","game_id":"trimps"}"#).unwrap();
         match vote {
-            ControlCommand::VoteOnTopidle { game_id } => assert_eq!(game_id, "trimps"),
+            ControlCommand::VoteOnTopidle {
+                game_id,
+                in_browser,
+            } => {
+                assert_eq!(game_id, "trimps");
+                assert!(!in_browser, "o clique simples abre no painel");
+            }
             other => panic!("esperava VoteOnTopidle, obtido {other:?}"),
         }
+        let vote_browser: ControlCommand = serde_json::from_str(
+            r#"{"cmd":"vote_on_topidle","game_id":"trimps","in_browser":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            vote_browser,
+            ControlCommand::VoteOnTopidle {
+                in_browser: true,
+                ..
+            }
+        ));
         let save_login: ControlCommand = serde_json::from_str(
             r#"{"cmd":"save_game_login","account_id":"abc","username":"jogador","password":"S3nh@-do-socket","note":"nota-do-socket"}"#,
         )
@@ -516,7 +549,32 @@ mod tests {
 
         let ranking: ControlCommand =
             serde_json::from_str(r#"{"cmd":"open_topidle_ranking"}"#).unwrap();
-        assert!(matches!(ranking, ControlCommand::OpenTopidleRanking));
+        assert!(matches!(
+            ranking,
+            ControlCommand::OpenTopidleRanking { in_browser: false }
+        ));
+        let ranking_browser: ControlCommand =
+            serde_json::from_str(r#"{"cmd":"open_topidle_ranking","in_browser":true}"#).unwrap();
+        assert!(matches!(
+            ranking_browser,
+            ControlCommand::OpenTopidleRanking { in_browser: true }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ControlCommand>(r#"{"cmd":"open_web_panel_in_browser"}"#)
+                .unwrap(),
+            ControlCommand::OpenWebPanelInBrowser
+        ));
+        match serde_json::from_str::<ControlCommand>(
+            r#"{"cmd":"web_panel_cookie_for_testing","name":"idle_hub_e2e","value":"1"}"#,
+        )
+        .unwrap()
+        {
+            ControlCommand::WebPanelCookieForTesting { name, value } => {
+                assert_eq!(name, "idle_hub_e2e");
+                assert_eq!(value.as_deref(), Some("1"));
+            }
+            other => panic!("esperava WebPanelCookieForTesting, obtido {other:?}"),
+        }
 
         let wake: ControlCommand = serde_json::from_str(r#"{"cmd":"trigger_wake"}"#).unwrap();
         assert!(matches!(wake, ControlCommand::TriggerWake));

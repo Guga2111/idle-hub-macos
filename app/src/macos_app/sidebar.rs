@@ -1906,6 +1906,16 @@ impl AppDelegate {
                 return Some(as_view(view));
             }
         }
+        if let Some(panel) = self.ivars().live_panel_controls.get() {
+            let view: Option<&NSView> = match name {
+                "panel.url" => Some(&panel.url_field),
+                "panel.browser" => Some(&panel.browser_button),
+                _ => None,
+            };
+            if let Some(view) = view {
+                return Some(as_view(view));
+            }
+        }
         if let Some(sb) = self.ivars().sidebar_controls.get() {
             let view: Option<&NSView> = match name {
                 "sidebar.compact" => Some(&sb.compact_button),

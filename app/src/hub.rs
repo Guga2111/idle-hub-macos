@@ -41,6 +41,7 @@ pub struct HubManager {
     last_selected_by_group: HashMap<Uuid, Uuid>,
     view_mode: ViewMode,
     sidebar: SidebarState,
+    web_panel_data_store_uuid: Uuid,
 }
 
 impl HubManager {
@@ -59,6 +60,7 @@ impl HubManager {
         let stored_selected = storage.get_selected_account_id()?;
         let view_mode = storage.get_view_mode()?;
         let sidebar = storage.get_sidebar_state()?;
+        let web_panel_data_store_uuid = storage.web_panel_data_store_uuid()?;
 
         let resolved_selected = stored_selected
             .filter(|id| accounts.iter().any(|acc| acc.id == *id && acc.is_active))
@@ -75,6 +77,7 @@ impl HubManager {
             last_selected_by_group: HashMap::new(),
             view_mode,
             sidebar,
+            web_panel_data_store_uuid,
         };
         if let Some(account) =
             resolved_selected.and_then(|id| accounts.into_iter().find(|acc| acc.id == id))
@@ -82,6 +85,11 @@ impl HubManager {
             hub.note_selected(&account);
         }
         Ok(hub)
+    }
+
+    /// Perfil WebKit persistente do painel lateral, separado de todos os perfis de jogo.
+    pub fn web_panel_data_store_uuid(&self) -> Uuid {
+        self.web_panel_data_store_uuid
     }
 
     /// Registra a conta selecionada; o grupo atual passa a ser o dela.

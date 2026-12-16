@@ -12,7 +12,7 @@ use std::fmt;
 
 use url::{ParseError, Url};
 
-use crate::url_policy::MAX_URL_LEN;
+use crate::url_policy::{normalized_host, secure_web_host, MAX_URL_LEN};
 
 const TWITCH_CHANNEL_MAX_LEN: usize = 25;
 const KICK_CHANNEL_MAX_LEN: usize = 40;
@@ -317,19 +317,7 @@ pub fn parse_live_channel_link(raw: &str) -> Result<LiveChannel, LiveLinkError> 
 /// Somente HTTPS na porta padrão e no domínio oficial do serviço carregado
 /// (incluindo subdomínios, como `player.kick.com` ou `id.twitch.tv`).
 pub fn is_allowed_panel_navigation(service: LiveService, url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    parsed.scheme() == "https"
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.port().is_none()
-        && normalized_host(&parsed).is_some_and(|host| service.owns_host(&host))
-}
-
-fn normalized_host(url: &Url) -> Option<String> {
-    let host = url.host_str()?.trim_end_matches('.');
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    secure_web_host(url).is_some_and(|host| service.owns_host(&host))
 }
 
 fn path_segments(url: &Url) -> Vec<&str> {

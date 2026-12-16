@@ -22,16 +22,19 @@ use objc2_app_kit::{
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSActivityOptions, NSData, NSError, NSHTTPURLResponse, NSInteger,
-    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
-    NSTimer, NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest,
+    ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSData, NSDate, NSDictionary, NSError,
+    NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath,
+    NSHTTPCookieSecure, NSHTTPCookieValue, NSHTTPURLResponse, NSInteger, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer,
+    NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest,
     NSURLSessionAuthChallengeDisposition, NSURL, NSUUID,
 };
 use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 use objc2_web_kit::{
     WKContentWorld, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKNavigationResponsePolicy, WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+    WKWebsiteDataStore, WKWindowFeatures,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -71,7 +74,10 @@ use crate::recovery::{
     is_recoverable_http_status, FailureKind, LoginRequiredReason, NavigationErrorClass,
     PageAuthSnapshot, RecoveryAction, RecoveryConfig, RecoveryManager, WakeProbeResult,
 };
-use crate::topidle::{validate_topidle_link, TOPIDLE_RANKING_URL};
+use crate::topidle::{
+    is_allowed_topidle_panel_navigation, validate_topidle_link, TOPIDLE_RANKING_URL,
+};
+use crate::url_policy::secure_web_host;
 
 #[path = "macos_app/grid.rs"]
 mod grid;
@@ -99,6 +105,7 @@ const COPIED_PASSWORD_CLEAR_SECS: u64 = 60;
 /// (convenção nspasteboard.org): a senha copiada não entra no histórico deles.
 const CONCEALED_PASTEBOARD_TYPE: &str = "org.nspasteboard.ConcealedType";
 const LIVE_PANEL_HEADER_HEIGHT: f64 = 150.0;
+const LIVE_PANEL_TITLE: &str = "Lives · Twitch e Kick";
 const LIVE_PANEL_IDLE_MESSAGE: &str =
     "Cole o link de um canal e clique em Assistir. Nada é reproduzido antes disso.";
 const SIGKILL_NUM: i32 = 9;
@@ -184,10 +191,11 @@ struct ActiveWebView {
     webview: Retained<WKWebView>,
 }
 
-/// Controles do painel de lives (à direita da área dos jogos).
+/// Controles do painel lateral (à direita da área dos jogos): lives e páginas do TopIdle.
 struct LivePanelControls {
     divider: Retained<NSBox>,
-    panel: Retained<NSView>,
+    panel: Retained<SidePanelView>,
+    title_label: Retained<NSTextField>,
     url_field: Retained<NSTextField>,
     browser_button: Retained<NSButton>,
     status_label: Retained<NSTextField>,
@@ -195,16 +203,86 @@ struct LivePanelControls {
     placeholder_label: Retained<NSTextField>,
 }
 
-/// WebView do painel de lives.
+/// Página exibida no painel lateral.
+enum PanelPage {
+    Live(LiveChannel),
+    /// Página pública do TopIdle (votação de um jogo ou ranking mensal). `url` já
+    /// passou por [`validate_topidle_link`]: HTTPS, host oficial, sem dado de conta.
+    TopIdle {
+        url: String,
+        title: String,
+    },
+}
+
+impl PanelPage {
+    fn site(&self) -> PanelSite {
+        match self {
+            Self::Live(channel) => PanelSite::Live(channel.service()),
+            Self::TopIdle { .. } => PanelSite::TopIdle,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Live(channel) => channel.label(),
+            Self::TopIdle { title, .. } => format!("TopIdle · {title}"),
+        }
+    }
+
+    /// Endereço carregado no painel.
+    fn load_url(&self) -> String {
+        match self {
+            Self::Live(channel) => channel.panel_url(),
+            Self::TopIdle { url, .. } => url.clone(),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Live(_) => "live",
+            Self::TopIdle { .. } => "topidle",
+        }
+    }
+}
+
+/// Política de navegação do painel para o site carregado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelSite {
+    Live(LiveService),
+    TopIdle,
+}
+
+impl PanelSite {
+    /// Se o quadro principal (ou uma janela de login) do painel pode abrir `url`.
+    fn allows(self, url: &str) -> bool {
+        match self {
+            Self::Live(service) => is_allowed_panel_navigation(service, url),
+            Self::TopIdle => is_allowed_topidle_panel_navigation(url),
+        }
+    }
+
+    /// O que o painel abre com este site, para a mensagem de navegação bloqueada.
+    fn allowed_pages(self) -> String {
+        match self {
+            Self::Live(service) => format!("páginas oficiais da {}", service.display_name()),
+            Self::TopIdle => "o TopIdle e o login dele (Discord e Google)".to_string(),
+        }
+    }
+}
+
+/// WebView do painel lateral.
 ///
 /// Fica fora de `webviews` de propósito: não entra nos comandos de controle, na
-/// recuperação nem na visibilidade das sessões de jogo, e usa um
-/// `WKWebsiteDataStore` não persistente próprio, sem scripts nem handlers do hub.
-struct LiveSession {
-    channel: LiveChannel,
+/// recuperação nem na visibilidade das sessões de jogo. Usa o perfil persistente
+/// do painel ([`HubManager::web_panel_data_store_uuid`]), separado dos perfis de
+/// jogo, sem scripts nem handlers do hub.
+struct PanelSession {
+    page: PanelPage,
     webview: Retained<WKWebView>,
-    playback_failed: bool,
-    _navigation_delegate: Retained<LivePanelNavigationDelegate>,
+    /// Janela de login aberta pela página (por exemplo, a do Google), sobre a página.
+    popup: Option<Retained<WKWebView>>,
+    load_failed: bool,
+    navigation_delegate: Retained<PanelNavigationDelegate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,8 +429,34 @@ impl LoginFeedback {
 }
 
 /// Link externo entregue ao navegador padrão (`NSWorkspace`).
-struct OpenedExternalLink {
+/// Onde um link do TopIdle abre: no painel lateral (clique) ou no navegador
+/// padrão (⌘+clique e **Abrir no navegador**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopIdleTarget {
+    Panel,
+    Browser,
+}
+
+impl TopIdleTarget {
+    fn from_in_browser(in_browser: bool) -> Self {
+        if in_browser {
+            Self::Browser
+        } else {
+            Self::Panel
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Panel => "panel",
+            Self::Browser => "browser",
+        }
+    }
+}
+
+struct OpenedTopIdleLink {
     url: String,
+    target: TopIdleTarget,
     default_browser_app_path: Option<String>,
 }
 
@@ -442,24 +546,34 @@ struct RuntimeContext {
     _control_server: Option<ControlServer>,
 }
 
-struct LivePanelNavigationDelegateIvars {
+struct PanelNavigationDelegateIvars {
     owner: Weak<AppDelegate>,
-    service: LiveService,
+    site: PanelSite,
+}
+
+fn navigation_action_url(navigation_action: &WKNavigationAction) -> String {
+    let request = unsafe { navigation_action.request() };
+    request
+        .URL()
+        .and_then(|url| url.absoluteString())
+        .map(|url| url.to_string())
+        .unwrap_or_default()
 }
 
 define_class!(
-    /// Delegate de navegação exclusivo da WebView do painel de lives.
+    /// Delegate de navegação e de janelas da WebView do painel lateral.
     ///
-    /// Restringe o quadro principal ao domínio oficial do serviço carregado e
-    /// informa falhas ao hub para oferecer **Abrir no navegador**.
+    /// Restringe o quadro principal e as janelas de login ao site carregado
+    /// ([`PanelSite::allows`]); links do usuário para outros hosts vão para o
+    /// navegador padrão. Informa falhas ao hub para oferecer **Abrir no navegador**.
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
-    #[ivars = LivePanelNavigationDelegateIvars]
-    struct LivePanelNavigationDelegate;
+    #[ivars = PanelNavigationDelegateIvars]
+    struct PanelNavigationDelegate;
 
-    unsafe impl NSObjectProtocol for LivePanelNavigationDelegate {}
+    unsafe impl NSObjectProtocol for PanelNavigationDelegate {}
 
-    unsafe impl WKNavigationDelegate for LivePanelNavigationDelegate {
+    unsafe impl WKNavigationDelegate for PanelNavigationDelegate {
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn web_view_decide_policy_for_navigation_action(
             &self,
@@ -467,27 +581,28 @@ define_class!(
             navigation_action: &WKNavigationAction,
             decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
-            // Subquadros (players e anúncios incorporados) seguem a política de origem do
-            // WebKit; o quadro principal e pedidos de nova janela ficam no domínio oficial.
-            let targets_subframe = unsafe { navigation_action.targetFrame() }
+            // Subquadros (players, botões de login e anúncios incorporados) seguem a
+            // política de origem do WebKit; o quadro principal e pedidos de nova janela
+            // (`target=_blank`, sem quadro de destino) ficam no site do painel.
+            let target_frame = unsafe { navigation_action.targetFrame() };
+            let targets_subframe = target_frame
+                .as_ref()
                 .is_some_and(|frame| unsafe { !frame.isMainFrame() });
-            let allowed = targets_subframe || {
-                let request = unsafe { navigation_action.request() };
-                let url = request
-                    .URL()
-                    .and_then(|url| url.absoluteString())
-                    .map(|url| url.to_string())
-                    .unwrap_or_default();
-                is_allowed_panel_navigation(self.ivars().service, &url)
-            };
+            let url = navigation_action_url(navigation_action);
+            let allowed = targets_subframe || self.ivars().site.allows(&url);
             decision_handler.call((if allowed {
                 WKNavigationActionPolicy::Allow
             } else {
                 WKNavigationActionPolicy::Cancel
             },));
             if !allowed {
+                // Clique em link (ou `target=_blank`) é gesto do usuário: segue no
+                // navegador padrão. Redirecionamentos e scripts só são bloqueados.
+                let user_link = target_frame.is_none()
+                    || unsafe { navigation_action.navigationType() }
+                        == WKNavigationType::LinkActivated;
                 if let Some(owner) = self.ivars().owner.load() {
-                    owner.handle_live_navigation_blocked(self.ivars().service);
+                    owner.handle_panel_navigation_blocked(self.ivars().site, &url, user_link);
                 }
             }
         }
@@ -495,7 +610,7 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
         fn web_view_decide_policy_for_navigation_response(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             navigation_response: &WKNavigationResponse,
             decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
         ) {
@@ -513,62 +628,92 @@ define_class!(
             }
             decision_handler.call((WKNavigationResponsePolicy::Allow,));
             if let (Some(code), Some(owner)) = (http_error, self.ivars().owner.load()) {
-                owner.handle_live_playback_unavailable(format!("o serviço respondeu HTTP {code}"));
+                owner
+                    .handle_panel_load_failed(web_view, format!("o serviço respondeu HTTP {code}"));
             }
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
         fn web_view_did_finish_navigation(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             _navigation: Option<&WKNavigation>,
         ) {
             if let Some(owner) = self.ivars().owner.load() {
-                owner.handle_live_did_finish();
+                owner.handle_panel_did_finish(web_view);
             }
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn web_view_did_fail_provisional_navigation(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             _navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.report_navigation_error(error);
+            self.report_navigation_error(web_view, error);
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn web_view_did_fail_navigation(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             _navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.report_navigation_error(error);
+            self.report_navigation_error(web_view, error);
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-        fn web_view_web_content_process_did_terminate(&self, _web_view: &WKWebView) {
+        fn web_view_web_content_process_did_terminate(&self, web_view: &WKWebView) {
             if let Some(owner) = self.ivars().owner.load() {
-                owner.handle_live_playback_unavailable(
+                owner.handle_panel_load_failed(
+                    web_view,
                     "o processo do WebKit do painel foi encerrado".to_string(),
                 );
             }
         }
     }
+
+    unsafe impl WKUIDelegate for PanelNavigationDelegate {
+        /// `window.open` e `target=_blank`: janelas do próprio site (login do Google,
+        /// por exemplo) abrem sobre a página no painel, com a configuração recebida,
+        /// como o WebKit exige para manter `window.opener`; as demais vão para o
+        /// navegador padrão.
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn web_view_create_web_view(
+            &self,
+            _web_view: &WKWebView,
+            configuration: &WKWebViewConfiguration,
+            navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            let url = navigation_action_url(navigation_action);
+            self.ivars()
+                .owner
+                .load()
+                .and_then(|owner| owner.open_panel_popup(self.ivars().site, configuration, &url))
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn web_view_did_close(&self, web_view: &WKWebView) {
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.close_panel_popup(web_view);
+            }
+        }
+    }
 );
 
-impl LivePanelNavigationDelegate {
-    fn new(mtm: MainThreadMarker, owner: &AppDelegate, service: LiveService) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(LivePanelNavigationDelegateIvars {
+impl PanelNavigationDelegate {
+    fn new(mtm: MainThreadMarker, owner: &AppDelegate, site: PanelSite) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PanelNavigationDelegateIvars {
             owner: Weak::new(owner),
-            service,
+            site,
         });
         unsafe { msg_send![super(this), init] }
     }
 
-    fn report_navigation_error(&self, error: &NSError) {
+    fn report_navigation_error(&self, web_view: &WKWebView, error: &NSError) {
         let domain = error.domain().to_string();
         let code = error.code() as i64;
         let description = error.localizedDescription().to_string();
@@ -576,9 +721,82 @@ impl LivePanelNavigationDelegate {
             classify_wk_navigation_error(&domain, code, &description)
         {
             if let Some(owner) = self.ivars().owner.load() {
-                owner.handle_live_playback_unavailable(summary);
+                owner.handle_panel_load_failed(web_view, summary);
             }
         }
+    }
+}
+
+define_class!(
+    /// Contêiner do painel lateral: **Esc** com o foco nos controles nativos do
+    /// painel (campo, botões) fecha a janela de login sobreposta ou o painel, como o
+    /// botão **Fechar**. Com o foco na página, o Esc é da página
+    /// (diálogos do TopIdle, player), e nada muda para os jogos.
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct SidePanelView;
+
+    impl SidePanelView {
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let is_plain_esc = event.r#type() == NSEventType::KeyDown
+                && event.keyCode() == 53
+                && (event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask)
+                    .is_empty();
+            if is_plain_esc && !self.isHiddenOrHasHiddenAncestor() && self.focus_in_native_controls() {
+                let mtm = MainThreadMarker::from(self);
+                unsafe {
+                    NSApplication::sharedApplication(mtm).sendAction_to_from(
+                        sel!(closeWebPanel:),
+                        None,
+                        Some(self),
+                    )
+                }
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+    }
+);
+
+impl SidePanelView {
+    fn new_with_frame(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// O first responder (ou o campo dono do editor de texto ativo) é um controle
+    /// nativo do painel, fora de qualquer `WKWebView`.
+    fn focus_in_native_controls(&self) -> bool {
+        let Some(responder) = self.window().and_then(|window| window.firstResponder()) else {
+            return false;
+        };
+        let mut view: Option<Retained<NSView>> = responder.downcast::<NSView>().ok();
+        if let Some(editor) = view.as_ref() {
+            let responds: bool =
+                unsafe { msg_send![&**editor, respondsToSelector: sel!(delegate)] };
+            if responds {
+                let delegate: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&**editor, delegate] };
+                if let Some(field) = delegate.and_then(|d| d.downcast::<NSView>().ok()) {
+                    view = Some(field);
+                }
+            }
+        }
+        let Some(view) = view else {
+            return false;
+        };
+        if !view.isDescendantOf(self) {
+            return false;
+        }
+        let mut current = Some(view);
+        while let Some(v) = current {
+            if v.isKindOfClass(WKWebView::class()) {
+                return false;
+            }
+            current = unsafe { v.superview() };
+        }
+        true
     }
 }
 
@@ -620,7 +838,12 @@ struct AppDelegateIvars {
     catalog_cards: RefCell<Vec<CatalogCardActions>>,
     activation_controls: OnceCell<ActivationControls>,
     live_panel_controls: OnceCell<LivePanelControls>,
-    live_session: RefCell<Option<LiveSession>>,
+    panel_session: RefCell<Option<PanelSession>>,
+    /// Perfil persistente do painel, criado no primeiro uso e mantido até o fim do
+    /// processo para o WebKit gravar os cookies (login) em disco ao sair.
+    web_panel_data_store: OnceCell<Retained<WKWebsiteDataStore>>,
+    /// Links entregues ao navegador padrão com `--capture-browser-url-for-testing`.
+    captured_browser_urls: RefCell<Vec<String>>,
     showing_live_panel: Cell<bool>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
@@ -1225,7 +1448,8 @@ define_class!(
             if let Some(obj) = sender {
                 let tag: isize = unsafe { msg_send![obj, tag] };
                 if let Ok(index) = usize::try_from(tag) {
-                    if let Err(err) = self.vote_on_topidle_from_catalog(index) {
+                    let target = self.topidle_target_for_click();
+                    if let Err(err) = self.vote_on_topidle_from_catalog(index, target) {
                         eprintln!("[idle-hub] votar no TopIdle: {err}");
                     }
                 }
@@ -1234,7 +1458,8 @@ define_class!(
 
         #[unsafe(method(openTopIdleRanking:))]
         fn action_open_topidle_ranking(&self, _sender: Option<&AnyObject>) {
-            if let Err(err) = self.open_topidle_link(TOPIDLE_RANKING_URL) {
+            let target = self.topidle_target_for_click();
+            if let Err(err) = self.open_topidle_ranking(target) {
                 eprintln!("[idle-hub] ranking do TopIdle: {err}");
             }
         }
@@ -1251,6 +1476,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method(closeWebPanel:))]
+        fn action_close_web_panel(&self, _sender: Option<&AnyObject>) {
+            self.close_panel_top_layer();
+        }
+
         #[unsafe(method(playLiveChannel:))]
         fn action_play_live_channel(&self, _sender: Option<&AnyObject>) {
             self.play_live_channel_from_field();
@@ -1258,7 +1488,7 @@ define_class!(
 
         #[unsafe(method(openLiveInBrowser:))]
         fn action_open_live_in_browser(&self, _sender: Option<&AnyObject>) {
-            self.open_live_channel_in_browser();
+            self.open_panel_page_in_browser();
         }
 
         #[unsafe(method(reevaluateSessionsNow:))]
@@ -1383,7 +1613,9 @@ impl AppDelegate {
             catalog_cards: RefCell::new(Vec::new()),
             activation_controls: OnceCell::new(),
             live_panel_controls: OnceCell::new(),
-            live_session: RefCell::new(None),
+            panel_session: RefCell::new(None),
+            web_panel_data_store: OnceCell::new(),
+            captured_browser_urls: RefCell::new(Vec::new()),
             showing_live_panel: Cell::new(false),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
@@ -2218,8 +2450,8 @@ impl AppDelegate {
         );
         divider.setBoxType(NSBoxType::Separator);
 
-        let panel = NSView::initWithFrame(
-            NSView::alloc(mtm),
+        let panel = SidePanelView::new_with_frame(
+            mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
         );
 
@@ -2237,23 +2469,24 @@ impl AppDelegate {
 
         let title_label = make_label(
             mtm,
-            "Lives · Twitch e Kick",
+            LIVE_PANEL_TITLE,
             NSRect::new(NSPoint::new(14.0, 116.0), NSSize::new(width - 120.0, 22.0)),
             &NSFont::boldSystemFontOfSize(14.0),
             &NSColor::labelColor(),
         );
         title_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         header.addSubview(&title_label);
 
         let close_button = self.make_button(
             mtm,
             "Fechar",
             NSRect::new(NSPoint::new(width - 92.0, 112.0), NSSize::new(78.0, 28.0)),
-            sel!(toggleLivePanel:),
+            sel!(closeWebPanel:),
             -1,
         );
         close_button.setToolTip(Some(ns_string!(
-            "Fechar o painel e liberar a reprodução (⌘⌥L)"
+            "Fechar a janela de login aberta ou o painel, liberando a página ou a reprodução (Esc ou ⌘⌥L)"
         )));
         close_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         header.addSubview(&close_button);
@@ -2291,7 +2524,7 @@ impl AppDelegate {
             -1,
         );
         browser_button.setToolTip(Some(ns_string!(
-            "Abrir a página oficial do canal no navegador padrão"
+            "Abrir no navegador padrão a página exibida no painel (ou o canal do link)"
         )));
         header.addSubview(&browser_button);
 
@@ -2325,7 +2558,7 @@ impl AppDelegate {
         );
         let placeholder_label = make_wrapping_label(
             mtm,
-            "Aceita links de twitch.tv e kick.com. A live roda em uma sessão separada das contas de jogo e é encerrada ao fechar o painel.",
+            "Aceita links de twitch.tv e kick.com. A votação e o ranking do TopIdle (⌘K) também abrem aqui. O painel usa um perfil próprio, separado das contas de jogo, que guarda o login; fechar o painel encerra a página.",
             NSRect::new(
                 NSPoint::new(24.0, (body_height * 0.5 - 40.0).max(0.0)),
                 NSSize::new(width - 48.0, 80.0),
@@ -2352,6 +2585,7 @@ impl AppDelegate {
         LivePanelControls {
             divider,
             panel,
+            title_label,
             url_field,
             browser_button,
             status_label,
@@ -2371,12 +2605,13 @@ impl AppDelegate {
         }
     }
 
-    /// Fecha o painel e libera a WebView da live (e o processo WebContent dela).
+    /// Fecha o painel e libera a WebView (e o processo WebContent dela). O perfil
+    /// do painel, com o login, continua salvo.
     fn close_live_panel(&self) {
         if !self.ivars().showing_live_panel.replace(false) {
             return;
         }
-        self.release_live_webview();
+        self.release_panel_webview();
         self.set_live_status(LIVE_PANEL_IDLE_MESSAGE, LiveStatusTone::Info, false);
         self.after_live_panel_toggle();
         self.focus_active_surface();
@@ -2397,22 +2632,62 @@ impl AppDelegate {
                 controls
                     .url_field
                     .setStringValue(&NSString::from_str(&channel.browser_url()));
-                self.start_live_webview(channel);
+                self.start_panel_webview(PanelPage::Live(channel));
             }
             Err(err) => self.set_live_status(&err.to_string(), LiveStatusTone::Error, false),
         }
     }
 
-    fn start_live_webview(&self, channel: LiveChannel) {
+    /// Perfil WebKit persistente do painel: o mesmo UUID a cada abertura (guardado
+    /// no estado do hub), nunca o de uma conta de jogo.
+    fn web_panel_data_store(&self) -> Option<Retained<WKWebsiteDataStore>> {
+        if let Some(store) = self.ivars().web_panel_data_store.get() {
+            return Some(store.clone());
+        }
+        let uuid = self
+            .ivars()
+            .context
+            .borrow()
+            .as_ref()?
+            .hub
+            .web_panel_data_store_uuid();
+        let mtm = MainThreadMarker::from(self);
+        let ns_uuid = NSUUID::from_bytes(*uuid.as_bytes());
+        let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&ns_uuid, mtm) };
+        Some(
+            self.ivars()
+                .web_panel_data_store
+                .get_or_init(|| store)
+                .clone(),
+        )
+    }
+
+    fn web_panel_data_store_uuid(&self) -> Option<Uuid> {
+        self.ivars()
+            .context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.hub.web_panel_data_store_uuid())
+    }
+
+    fn start_panel_webview(&self, page: PanelPage) {
         let mtm = MainThreadMarker::from(self);
         let Some(controls) = self.ivars().live_panel_controls.get() else {
             return;
         };
-        self.release_live_webview();
+        let Some(data_store) = self.web_panel_data_store() else {
+            self.set_live_status(
+                "Perfil do painel indisponível.",
+                LiveStatusTone::Error,
+                true,
+            );
+            return;
+        };
+        self.release_panel_webview();
 
-        // Sessão WebKit própria e não persistente: nenhum cookie ou armazenamento é
-        // compartilhado com os perfis dos jogos nem gravado em disco.
-        let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+        // Perfil próprio do painel: cookies e armazenamento ficam fora dos perfis
+        // dos jogos e persistem entre aberturas (o login do TopIdle, da Twitch ou da
+        // Kick continua salvo). Nenhum script ou handler do hub é injetado.
         let wk_config = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe {
             wk_config.setWebsiteDataStore(&data_store);
@@ -2424,9 +2699,10 @@ impl AppDelegate {
                 &wk_config,
             )
         };
-        let delegate = LivePanelNavigationDelegate::new(mtm, self, channel.service());
+        let delegate = PanelNavigationDelegate::new(mtm, self, page.site());
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         }
         webview.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
@@ -2435,58 +2711,220 @@ impl AppDelegate {
         controls.placeholder_label.setHidden(true);
         controls.body.addSubview(&webview);
 
-        let panel_url = channel.panel_url();
+        let load_url = page.load_url();
+        let title = match &page {
+            PanelPage::Live(_) => LIVE_PANEL_TITLE.to_string(),
+            PanelPage::TopIdle { .. } => page.label(),
+        };
+        controls
+            .title_label
+            .setStringValue(&NSString::from_str(&title));
         self.set_live_status(
-            &format!("Carregando {}…", channel.label()),
+            &format!("Carregando {}…", page.label()),
             LiveStatusTone::Info,
             false,
         );
-        *self.ivars().live_session.borrow_mut() = Some(LiveSession {
-            channel,
+        *self.ivars().panel_session.borrow_mut() = Some(PanelSession {
+            page,
             webview: webview.clone(),
-            playback_failed: false,
-            _navigation_delegate: delegate,
+            popup: None,
+            load_failed: false,
+            navigation_delegate: delegate,
         });
 
-        if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&panel_url)) {
+        if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&load_url)) {
             let request = NSURLRequest::requestWithURL(&ns_url);
             let _ = unsafe { webview.loadRequest(&request) };
         }
         self.mark_memory_dirty(None);
     }
 
-    /// Remove a WebView da live da hierarquia e solta a última referência a ela,
-    /// encerrando mídia, rede e o processo WebContent associado.
-    fn release_live_webview(&self) {
-        let Some(session) = self.ivars().live_session.borrow_mut().take() else {
+    /// Remove a WebView do painel (e a janela de login, se aberta) da hierarquia e
+    /// solta a última referência a ela, encerrando mídia, rede e o processo
+    /// WebContent associado.
+    fn release_panel_webview(&self) {
+        let Some(session) = self.ivars().panel_session.borrow_mut().take() else {
             return;
         };
-        unsafe {
-            session.webview.setNavigationDelegate(None);
-            session.webview.stopLoading();
-            session
-                .webview
-                .pauseAllMediaPlaybackWithCompletionHandler(None);
-            session
-                .webview
-                .closeAllMediaPresentationsWithCompletionHandler(None);
+        for webview in session
+            .popup
+            .iter()
+            .chain(std::iter::once(&session.webview))
+        {
+            unsafe {
+                webview.setNavigationDelegate(None);
+                webview.setUIDelegate(None);
+                webview.stopLoading();
+                webview.pauseAllMediaPlaybackWithCompletionHandler(None);
+                webview.closeAllMediaPresentationsWithCompletionHandler(None);
+            }
         }
-        if let (Some(window), Some(controls)) = (
-            self.ivars().window.get(),
-            self.ivars().live_panel_controls.get(),
-        ) {
-            let webview_has_focus = window.firstResponder().is_some_and(|responder| {
-                responder
-                    .downcast_ref::<NSView>()
-                    .is_some_and(|view| view.isDescendantOf(&session.webview))
-            });
-            if webview_has_focus {
-                let _ = window.makeFirstResponder(Some(&controls.url_field));
+        if let Some(controls) = self.ivars().live_panel_controls.get() {
+            if let Some(window) = self.ivars().window.get() {
+                let webview_has_focus = window.firstResponder().is_some_and(|responder| {
+                    responder.downcast_ref::<NSView>().is_some_and(|view| {
+                        view.isDescendantOf(&session.webview)
+                            || session
+                                .popup
+                                .as_ref()
+                                .is_some_and(|popup| view.isDescendantOf(popup))
+                    })
+                });
+                if webview_has_focus {
+                    let _ = window.makeFirstResponder(Some(&controls.url_field));
+                }
             }
             controls.placeholder_label.setHidden(false);
+            controls
+                .title_label
+                .setStringValue(&NSString::from_str(LIVE_PANEL_TITLE));
+        }
+        if let Some(popup) = &session.popup {
+            popup.removeFromSuperview();
         }
         session.webview.removeFromSuperview();
         self.mark_memory_dirty(None);
+    }
+
+    /// Janela pedida pela página do painel (`window.open` ou `target=_blank`).
+    /// Hosts do site carregado abrem sobre a página, no próprio painel; os demais,
+    /// no navegador padrão.
+    fn open_panel_popup(
+        &self,
+        site: PanelSite,
+        configuration: &WKWebViewConfiguration,
+        url: &str,
+    ) -> Option<Retained<WKWebView>> {
+        if !site.allows(url) {
+            self.handle_panel_navigation_blocked(site, url, true);
+            return None;
+        }
+        if matches!(site, PanelSite::Live(_)) {
+            // Uma janela nova cobriria o player: o link segue no navegador padrão.
+            self.open_link_outside_panel(url);
+            return None;
+        }
+        let mtm = MainThreadMarker::from(self);
+        let controls = self.ivars().live_panel_controls.get()?;
+        let delegate = {
+            let session = self.ivars().panel_session.borrow();
+            session.as_ref()?.navigation_delegate.clone()
+        };
+        let popup = unsafe {
+            WKWebView::initWithFrame_configuration(
+                WKWebView::alloc(mtm),
+                controls.body.bounds(),
+                configuration,
+            )
+        };
+        unsafe {
+            popup.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            popup.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        }
+        popup.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        let previous = self
+            .ivars()
+            .panel_session
+            .borrow_mut()
+            .as_mut()?
+            .popup
+            .replace(popup.clone());
+        if let Some(previous) = previous {
+            Self::discard_popup(&previous);
+        }
+        controls.body.addSubview(&popup);
+        self.set_live_status(
+            "Janela de login aberta no painel. Ela fecha sozinha ao concluir; Fechar (ou Esc) volta para a página.",
+            LiveStatusTone::Info,
+            false,
+        );
+        self.mark_memory_dirty(None);
+        Some(popup)
+    }
+
+    /// `window.close()` da janela de login: volta para a página do painel.
+    fn close_panel_popup(&self, web_view: &WKWebView) {
+        let (popup, main) = {
+            let mut session = self.ivars().panel_session.borrow_mut();
+            let Some(session) = session.as_mut() else {
+                return;
+            };
+            if !session
+                .popup
+                .as_ref()
+                .is_some_and(|popup| std::ptr::eq(&**popup, web_view))
+            {
+                return;
+            }
+            (session.popup.take(), session.webview.clone())
+        };
+        if let Some(popup) = popup {
+            let popup_had_focus = self.ivars().window.get().is_some_and(|window| {
+                window.firstResponder().is_some_and(|responder| {
+                    responder
+                        .downcast_ref::<NSView>()
+                        .is_some_and(|view| view.isDescendantOf(&popup))
+                })
+            });
+            Self::discard_popup(&popup);
+            if popup_had_focus {
+                if let Some(window) = self.ivars().window.get() {
+                    let _ = window.makeFirstResponder(Some(&main));
+                }
+            }
+        }
+        self.handle_panel_did_finish(&main);
+        self.mark_memory_dirty(None);
+    }
+
+    fn discard_popup(popup: &WKWebView) {
+        unsafe {
+            popup.setNavigationDelegate(None);
+            popup.setUIDelegate(None);
+            popup.stopLoading();
+        }
+        popup.removeFromSuperview();
+    }
+
+    /// `webview` é a página principal do painel (não a janela de login).
+    fn is_panel_main_webview(&self, webview: &WKWebView) -> bool {
+        self.ivars()
+            .panel_session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| std::ptr::eq(&*session.webview, webview))
+    }
+
+    /// **Abrir no navegador** do painel: a página exibida vai para o navegador
+    /// padrão (o mesmo link validado do TopIdle ou a página oficial do canal); sem
+    /// página do TopIdle, vale o canal informado no campo.
+    fn open_panel_page_in_browser(&self) {
+        let topidle_url = match self.ivars().panel_session.borrow().as_ref() {
+            Some(PanelSession {
+                page: PanelPage::TopIdle { url, .. },
+                ..
+            }) => Some(url.clone()),
+            _ => None,
+        };
+        let Some(url) = topidle_url else {
+            self.open_live_channel_in_browser();
+            return;
+        };
+        match self.open_topidle_link(&url, None, TopIdleTarget::Browser) {
+            Ok(_) => self.set_live_status(
+                "Página do TopIdle aberta no navegador padrão.",
+                LiveStatusTone::Info,
+                false,
+            ),
+            Err(err) => self.set_live_status(
+                &format!("Não foi possível abrir o navegador padrão do macOS ({err})."),
+                LiveStatusTone::Error,
+                true,
+            ),
+        }
     }
 
     fn open_live_channel_in_browser(&self) {
@@ -2516,47 +2954,157 @@ impl AppDelegate {
         }
     }
 
-    fn handle_live_did_finish(&self) {
-        let label = {
-            let session = self.ivars().live_session.borrow();
+    fn handle_panel_did_finish(&self, webview: &WKWebView) {
+        let message = {
+            let session = self.ivars().panel_session.borrow();
             match session.as_ref() {
-                Some(session) if !session.playback_failed => session.channel.label(),
+                Some(session)
+                    if !session.load_failed
+                        && session.popup.is_none()
+                        && std::ptr::eq(&*session.webview, webview) =>
+                {
+                    match &session.page {
+                        PanelPage::Live(channel) => format!(
+                            "{} no painel. Use os controles do player para pausar ou ajustar o volume.",
+                            channel.label()
+                        ),
+                        PanelPage::TopIdle { .. } => format!(
+                            "{} no painel. O login fica salvo no perfil do painel; ⌘+clique ou Abrir no navegador usa o navegador padrão.",
+                            session.page.label()
+                        ),
+                    }
+                }
                 _ => return,
             }
         };
-        self.set_live_status(
-            &format!(
-                "{label} no painel. Use os controles do player para pausar ou ajustar o volume."
-            ),
-            LiveStatusTone::Info,
-            false,
-        );
+        self.set_live_status(&message, LiveStatusTone::Info, false);
     }
 
-    fn handle_live_playback_unavailable(&self, reason: String) {
-        {
-            let mut session = self.ivars().live_session.borrow_mut();
+    fn handle_panel_load_failed(&self, webview: &WKWebView, reason: String) {
+        if !self.is_panel_main_webview(webview) {
+            return;
+        }
+        let is_live = {
+            let mut session = self.ivars().panel_session.borrow_mut();
             let Some(session) = session.as_mut() else {
                 return;
             };
-            session.playback_failed = true;
+            session.load_failed = true;
+            matches!(session.page, PanelPage::Live(_))
+        };
+        let message = if is_live {
+            format!("Reprodução interna indisponível ({reason}). Use Abrir no navegador.")
+        } else {
+            format!(
+                "Não foi possível carregar o TopIdle no painel ({reason}). Use Abrir no navegador."
+            )
+        };
+        self.set_live_status(&message, LiveStatusTone::Error, true);
+    }
+
+    /// Navegação recusada pela política do painel. Um link do usuário para fora do
+    /// site carregado segue no navegador padrão (só `https://`); o resto é bloqueado.
+    fn handle_panel_navigation_blocked(&self, site: PanelSite, url: &str, user_link: bool) {
+        if user_link && self.open_link_outside_panel(url) {
+            return;
         }
         self.set_live_status(
-            &format!("Reprodução interna indisponível ({reason}). Use Abrir no navegador."),
+            &format!(
+                "O painel só abre {}. Use Abrir no navegador para continuar fora do hub.",
+                site.allowed_pages()
+            ),
             LiveStatusTone::Error,
             true,
         );
     }
 
-    fn handle_live_navigation_blocked(&self, service: LiveService) {
-        self.set_live_status(
-            &format!(
-                "O painel só abre páginas oficiais da {}. Use Abrir no navegador para continuar fora do hub.",
-                service.display_name()
-            ),
-            LiveStatusTone::Error,
-            true,
+    /// Gancho de teste (`web_panel_cookie_for_testing`): com `value`, grava no perfil
+    /// do painel um cookie persistente `name` de `topidle.com`; depois procura o
+    /// cookie no perfil do painel e no de cada jogo aberto, para provar que o perfil
+    /// do painel persiste entre aberturas e não se mistura com os jogos.
+    fn web_panel_cookie_for_testing(
+        &self,
+        name: String,
+        value: Option<String>,
+        reply_tx: mpsc::Sender<ControlResponse>,
+    ) {
+        let (Some(panel_store), Some(panel_uuid)) = (
+            self.web_panel_data_store(),
+            self.web_panel_data_store_uuid(),
+        ) else {
+            let _ = reply_tx.send(ControlResponse::err("perfil do painel indisponível"));
+            return;
+        };
+        let mut profiles = vec![CookieProbe {
+            kind: "web_panel",
+            account_id: None,
+            data_store_uuid: panel_uuid,
+            store: panel_store.clone(),
+        }];
+        profiles.extend(
+            self.ivars()
+                .webviews
+                .borrow()
+                .values()
+                .map(|active| CookieProbe {
+                    kind: "game",
+                    account_id: Some(active.account_id),
+                    data_store_uuid: active.data_store_uuid,
+                    store: active.data_store.clone(),
+                }),
         );
+        profiles.reverse();
+        let Some(value) = value else {
+            probe_cookie(profiles, name, Vec::new(), reply_tx);
+            return;
+        };
+        let Some(cookie) = persistent_test_cookie(&name, &value) else {
+            let _ = reply_tx.send(ControlResponse::err("cookie de teste inválido"));
+            return;
+        };
+        let pending = Cell::new(Some((profiles, name, reply_tx)));
+        let stored = RcBlock::new(move || {
+            if let Some((profiles, name, reply_tx)) = pending.take() {
+                probe_cookie(profiles, name, Vec::new(), reply_tx);
+            }
+        });
+        unsafe {
+            panel_store
+                .httpCookieStore()
+                .setCookie_completionHandler(&cookie, Some(&stored));
+        }
+    }
+
+    /// Entrega ao navegador padrão um link que a página do painel abriu para fora
+    /// dele (somente `https://`, sem credenciais nem porta).
+    fn open_link_outside_panel(&self, url: &str) -> bool {
+        let Some(host) = secure_web_host(url) else {
+            return false;
+        };
+        let (_, opened) = self.open_url_in_default_browser(url);
+        if opened {
+            self.set_live_status(
+                &format!("Link de {host} aberto no navegador padrão."),
+                LiveStatusTone::Info,
+                false,
+            );
+        }
+        opened
+    }
+
+    /// **Fechar** (e Esc) do painel: fecha primeiro a janela de login sobreposta,
+    /// se houver; senão, o painel.
+    fn close_panel_top_layer(&self) {
+        let popup = self
+            .ivars()
+            .panel_session
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.popup.clone());
+        match popup {
+            Some(popup) => self.close_panel_popup(&popup),
+            None => self.close_live_panel(),
+        }
     }
 
     /// Atualiza o estado do painel; `offer_browser` destaca **Abrir no navegador**.
@@ -3071,6 +3619,10 @@ impl AppDelegate {
             .and_then(|u| u.path())
             .map(|p| p.to_string());
         let opened = if capture_only {
+            self.ivars()
+                .captured_browser_urls
+                .borrow_mut()
+                .push(url_str.to_string());
             true
         } else {
             ws.openURL(&ns_url)
@@ -3899,7 +4451,7 @@ impl AppDelegate {
         self.stop_link_listener();
         self.cancel_all_retry_timers();
         self.stop_memory_sampling();
-        self.release_live_webview();
+        self.release_panel_webview();
         let _ = self.ivars().recovery.borrow_mut().on_app_shutdown();
 
         if self
@@ -5510,31 +6062,101 @@ impl AppDelegate {
         Some(prefill)
     }
 
+    /// ⌘+clique nos botões do TopIdle abre no navegador padrão; o clique simples,
+    /// no painel lateral.
+    fn topidle_target_for_click(&self) -> TopIdleTarget {
+        let mtm = MainThreadMarker::from(self);
+        let command_held = NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .is_some_and(|event| {
+                event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command)
+            });
+        if command_held {
+            TopIdleTarget::Browser
+        } else {
+            TopIdleTarget::Panel
+        }
+    }
+
     /// **Votar no TopIdle**: abre o link oficial do jogo da ficha `index` no
-    /// navegador padrão; o usuário confirma o voto no próprio TopIdle.
-    fn vote_on_topidle_from_catalog(&self, index: usize) -> Result<OpenedExternalLink, String> {
-        let vote_url = self
+    /// painel (ou no navegador padrão); o usuário confirma o voto no próprio TopIdle.
+    fn vote_on_topidle_from_catalog(
+        &self,
+        index: usize,
+        target: TopIdleTarget,
+    ) -> Result<OpenedTopIdleLink, String> {
+        let (vote_url, game_name) = self
             .ivars()
             .catalog_cards
             .borrow()
             .get(index)
-            .and_then(|card| card.topidle_vote_url.clone())
+            .and_then(|card| {
+                Some((
+                    card.topidle_vote_url.clone()?,
+                    card.add_account.game_name.clone(),
+                ))
+            })
             .ok_or_else(|| "a ficha não tem vínculo com o TopIdle".to_string())?;
-        self.open_topidle_link(&vote_url)
+        self.open_topidle_link(&vote_url, Some(&format!("Votação de {game_name}")), target)
     }
 
-    /// Único caminho de links do TopIdle até o navegador padrão: revalida o
-    /// link (HTTPS, host oficial, sem dados de conta) antes do `NSWorkspace`.
-    fn open_topidle_link(&self, raw: &str) -> Result<OpenedExternalLink, String> {
+    fn open_topidle_ranking(&self, target: TopIdleTarget) -> Result<OpenedTopIdleLink, String> {
+        self.open_topidle_link(TOPIDLE_RANKING_URL, Some("Ranking mensal"), target)
+    }
+
+    /// Único caminho de links do TopIdle até o painel ou o navegador padrão:
+    /// revalida o link (HTTPS, host oficial, sem dados de conta) antes de carregar
+    /// a página no painel ou de entregá-lo ao `NSWorkspace`.
+    fn open_topidle_link(
+        &self,
+        raw: &str,
+        title: Option<&str>,
+        target: TopIdleTarget,
+    ) -> Result<OpenedTopIdleLink, String> {
         let url = validate_topidle_link(raw).map_err(|err| err.to_string())?;
-        let (default_browser_app_path, opened) = self.open_url_in_default_browser(&url);
-        if !opened {
-            return Err(format!("o navegador padrão não abriu {url}"));
-        }
-        Ok(OpenedExternalLink {
+        let default_browser_app_path = match target {
+            TopIdleTarget::Browser => {
+                let (app_path, opened) = self.open_url_in_default_browser(&url);
+                if !opened {
+                    return Err(format!("o navegador padrão não abriu {url}"));
+                }
+                app_path
+            }
+            TopIdleTarget::Panel => {
+                self.show_topidle_in_panel(&url, title.unwrap_or("TopIdle"))?;
+                None
+            }
+        };
+        Ok(OpenedTopIdleLink {
             url,
+            target,
             default_browser_app_path,
         })
+    }
+
+    /// Abre o painel lateral (se fechado) com a página do TopIdle ao lado do jogo.
+    /// As sessões de jogo não são recarregadas: só a área dos jogos é redimensionada.
+    fn show_topidle_in_panel(&self, url: &str, title: &str) -> Result<(), String> {
+        if !self.ivars().showing_live_panel.get() {
+            self.open_live_panel();
+        }
+        self.start_panel_webview(PanelPage::TopIdle {
+            url: url.to_string(),
+            title: title.to_string(),
+        });
+        let webview = self
+            .ivars()
+            .panel_session
+            .borrow()
+            .as_ref()
+            .map(|session| session.webview.clone())
+            .ok_or_else(|| "painel lateral indisponível".to_string())?;
+        if let Some(window) = self.ivars().window.get() {
+            let _ = window.makeFirstResponder(Some(&webview));
+        }
+        Ok(())
     }
 
     fn rebuild_catalog_panel(&self) {
@@ -5633,18 +6255,21 @@ impl AppDelegate {
         // Ranking mensal completo do TopIdle, sempre visível no catálogo.
         let ranking_button = self.make_button(
             mtm,
-            "Ranking mensal do TopIdle ↗",
+            "Ranking mensal do TopIdle",
             NSRect::new(NSPoint::new(pad_x, y), NSSize::new(220.0, 28.0)),
             sel!(openTopIdleRanking:),
             -1,
         );
         ranking_button.setToolTip(Some(&NSString::from_str(&format!(
-            "Abrir o ranking mensal completo no navegador padrão ({TOPIDLE_RANKING_URL})"
+            "Abrir o ranking mensal completo no painel lateral; ⌘+clique abre no navegador padrão ({TOPIDLE_RANKING_URL})"
         ))));
+        ranking_button.setAccessibilityHelp(Some(ns_string!(
+            "Abrir o ranking mensal do TopIdle no painel. Comando e clique abrem no navegador padrão."
+        )));
         doc_view.addSubview(&ranking_button);
         let ranking_hint = make_label(
             mtm,
-            "Votos são confirmados no próprio TopIdle, no navegador padrão.",
+            "Abre no painel ao lado do jogo; ⌘+clique abre no navegador. Votos são confirmados no TopIdle.",
             NSRect::new(
                 NSPoint::new(pad_x + 230.0, y + 6.0),
                 NSSize::new((inner_w - 230.0).max(120.0), 16.0),
@@ -5795,7 +6420,15 @@ impl AppDelegate {
                         index as isize,
                     );
                     vote_button.setToolTip(Some(&NSString::from_str(&format!(
-                        "Abrir a votação de {} no TopIdle pelo navegador padrão",
+                        "Abrir a votação de {} no painel; ⌘+clique abre no navegador padrão",
+                        game.name
+                    ))));
+                    vote_button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                        "Votar em {} no TopIdle",
+                        game.name
+                    ))));
+                    vote_button.setAccessibilityHelp(Some(&NSString::from_str(&format!(
+                        "Abrir a votação de {} no painel. Comando e clique abrem no navegador padrão.",
                         game.name
                     ))));
                     doc_view.addSubview(&vote_button);
@@ -7121,6 +7754,15 @@ impl AppDelegate {
                 || delegate_ptr.is_some_and(|d| std::ptr::eq(d, view_ptr))
         };
 
+        if let Some(panel) = self.ivars().live_panel_controls.get() {
+            if matches_view(&panel.url_field) {
+                return "panel_url_field".to_string();
+            }
+            if matches_view(&panel.browser_button) {
+                return "panel_browser_button".to_string();
+            }
+        }
+
         if let Some(act) = self.ivars().activation_controls.get() {
             if matches_view(&act.hub_url_field) {
                 return "activation_hub_url_field".to_string();
@@ -7356,7 +7998,7 @@ impl AppDelegate {
         if play {
             self.play_live_channel_from_field();
         } else {
-            self.open_live_channel_in_browser();
+            self.open_panel_page_in_browser();
         }
         ControlResponse::ok(json!({
             "live_status": controls.status_label.stringValue().to_string(),
@@ -7492,7 +8134,10 @@ impl AppDelegate {
                     }
                 }
             }
-            ControlCommand::VoteOnTopidle { game_id } => {
+            ControlCommand::VoteOnTopidle {
+                game_id,
+                in_browser,
+            } => {
                 if self.ivars().overlay.get() != MainOverlay::Catalog {
                     self.open_catalog_panel();
                 }
@@ -7505,15 +8150,33 @@ impl AppDelegate {
                 };
                 let result = match index {
                     Some(idx) => self
-                        .vote_on_topidle_from_catalog(idx)
+                        .vote_on_topidle_from_catalog(
+                            idx,
+                            TopIdleTarget::from_in_browser(in_browser),
+                        )
                         .map_err(|err| format!("jogo '{game_id}': {err}")),
                     None => Err(format!("jogo '{game_id}' não está no catálogo exibido")),
                 };
                 let _ = envelope.reply_tx.send(opened_link_response(result));
             }
-            ControlCommand::OpenTopidleRanking => {
-                let result = self.open_topidle_link(TOPIDLE_RANKING_URL);
+            ControlCommand::OpenTopidleRanking { in_browser } => {
+                let result = self.open_topidle_ranking(TopIdleTarget::from_in_browser(in_browser));
                 let _ = envelope.reply_tx.send(opened_link_response(result));
+            }
+            ControlCommand::OpenWebPanelInBrowser => {
+                self.open_panel_page_in_browser();
+                let status = self
+                    .ivars()
+                    .live_panel_controls
+                    .get()
+                    .map(|controls| controls.status_label.stringValue().to_string());
+                let _ = envelope.reply_tx.send(ControlResponse::ok(json!({
+                    "live_status": status,
+                    "status": self.build_status_json(),
+                })));
+            }
+            ControlCommand::WebPanelCookieForTesting { name, value } => {
+                self.web_panel_cookie_for_testing(name, value, envelope.reply_tx);
             }
             ControlCommand::RetrySession { account_id } => {
                 let Ok(uuid) = Uuid::parse_str(&account_id) else {
@@ -8109,19 +8772,43 @@ impl AppDelegate {
         let notification_status = self.ivars().notifier.borrow().as_ref().map(|n| n.status());
         let activation_snapshot = self.ivars().activation.borrow().snapshot();
         let live_panel_json = {
-            let session = self.ivars().live_session.borrow();
+            let session = self.ivars().panel_session.borrow();
             let web_pid: Option<i32> = session.as_ref().map(|session| {
                 match webkit_process(&session.webview, WebKitProcess::WebContent) {
                     crate::memory::ProcessLookup::Pid(pid) => pid,
                     _ => 0,
                 }
             });
+            let channel = session.as_ref().and_then(|s| match &s.page {
+                PanelPage::Live(channel) => Some(channel.label()),
+                PanelPage::TopIdle { .. } => None,
+            });
+            let current_url = session.as_ref().and_then(|s| {
+                unsafe { s.webview.URL() }
+                    .and_then(|url| url.absoluteString())
+                    .map(|url| url.to_string())
+            });
             json!({
                 "open": self.ivars().showing_live_panel.get(),
                 "webview_loaded": session.is_some(),
-                "channel": session.as_ref().map(|s| s.channel.label()),
-                "panel_url": session.as_ref().map(|s| s.channel.panel_url()),
-                "playback_failed": session.as_ref().map(|s| s.playback_failed),
+                "page_kind": session.as_ref().map(|s| s.page.kind()),
+                "title": self
+                    .ivars()
+                    .live_panel_controls
+                    .get()
+                    .map(|controls| controls.title_label.stringValue().to_string()),
+                "channel": channel,
+                "panel_url": session.as_ref().map(|s| s.page.load_url()),
+                "current_url": current_url,
+                "loading": session.as_ref().map(|s| unsafe { s.webview.isLoading() }),
+                "popup_open": session.as_ref().map(|s| s.popup.is_some()),
+                "playback_failed": session.as_ref().map(|s| s.load_failed),
+                "status_text": self
+                    .ivars()
+                    .live_panel_controls
+                    .get()
+                    .map(|controls| controls.status_label.stringValue().to_string()),
+                "data_store_uuid": self.web_panel_data_store_uuid().map(|uuid| uuid.to_string()),
                 "web_pid": web_pid,
             })
         };
@@ -8183,6 +8870,7 @@ impl AppDelegate {
             .map(|view| ns_rect_to_json(view.bounds())));
         // Fora do `json!` acima: o objeto já está no limite de recursão da macro.
         status["live_panel"] = live_panel_json;
+        status["captured_browser_urls"] = json!(*self.ivars().captured_browser_urls.borrow());
         status["sidebar"] = self.sidebar_status_json();
         status["memory"] = self.memory_status_json();
         status
@@ -8346,10 +9034,86 @@ fn macos_keycode_for_key(key: &str) -> u16 {
 }
 
 /// Posiciona o painel do catálogo na área principal (criação e redimensionamento).
-fn opened_link_response(result: Result<OpenedExternalLink, String>) -> ControlResponse {
+/// Perfil WebKit consultado por `web_panel_cookie_for_testing`.
+struct CookieProbe {
+    kind: &'static str,
+    account_id: Option<Uuid>,
+    data_store_uuid: Uuid,
+    store: Retained<WKWebsiteDataStore>,
+}
+
+/// Cookie persistente (expira em um ano) de `topidle.com`, só para testes. Usa
+/// `Expires`: `Max-Age` só vale para cookies da versão 1 e, sem ela, o cookie
+/// seria de sessão e nunca iria para o disco.
+fn persistent_test_cookie(name: &str, value: &str) -> Option<Retained<NSHTTPCookie>> {
+    let keys: [&NSString; 6] = unsafe {
+        [
+            NSHTTPCookieName,
+            NSHTTPCookieValue,
+            NSHTTPCookieDomain,
+            NSHTTPCookiePath,
+            NSHTTPCookieSecure,
+            NSHTTPCookieExpires,
+        ]
+    };
+    let texts = [name, value, crate::topidle::TOPIDLE_HOST, "/", "TRUE"].map(NSString::from_str);
+    let expires = NSDate::dateWithTimeIntervalSinceNow(365.0 * 24.0 * 3600.0);
+    let mut objects: Vec<&AnyObject> = texts.iter().map(|v| -> &AnyObject { v }).collect();
+    objects.push(&expires);
+    let properties = NSDictionary::from_slices(&keys, &objects);
+    unsafe { NSHTTPCookie::cookieWithProperties(&properties) }
+}
+
+/// Procura o cookie `name` em cada perfil (do fim de `remaining` para o começo) e
+/// responde com o resultado de todos.
+fn probe_cookie(
+    mut remaining: Vec<CookieProbe>,
+    name: String,
+    results: Vec<Value>,
+    reply_tx: mpsc::Sender<ControlResponse>,
+) {
+    let Some(probe) = remaining.pop() else {
+        let _ = reply_tx.send(ControlResponse::ok(json!({
+            "name": name,
+            "profiles": results,
+        })));
+        return;
+    };
+    let cookie_store = unsafe { probe.store.httpCookieStore() };
+    let CookieProbe {
+        kind,
+        account_id,
+        data_store_uuid,
+        ..
+    } = probe;
+    let pending = Cell::new(Some((remaining, name, results, reply_tx)));
+    let fetched = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+        let Some((remaining, name, mut results, reply_tx)) = pending.take() else {
+            return;
+        };
+        let cookies = unsafe { cookies.as_ref() };
+        let found = cookies
+            .iter()
+            .find(|cookie| cookie.name().to_string() == name);
+        results.push(json!({
+            "kind": kind,
+            "account_id": account_id.map(|id| id.to_string()),
+            "data_store_uuid": data_store_uuid.to_string(),
+            "has_cookie": found.is_some(),
+            "value": found.as_ref().map(|cookie| cookie.value().to_string()),
+            "domain": found.as_ref().map(|cookie| cookie.domain().to_string()),
+            "session_only": found.as_ref().map(|cookie| cookie.isSessionOnly()),
+        }));
+        probe_cookie(remaining, name, results, reply_tx);
+    });
+    unsafe { cookie_store.getAllCookies(&fetched) };
+}
+
+fn opened_link_response(result: Result<OpenedTopIdleLink, String>) -> ControlResponse {
     match result {
         Ok(link) => ControlResponse::ok(json!({
             "opened_url": link.url,
+            "opened_in": link.target.as_str(),
             "default_browser_app_path": link.default_browser_app_path,
         })),
         Err(message) => ControlResponse::err(message),
