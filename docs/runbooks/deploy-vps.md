@@ -1,6 +1,6 @@
 # Runbook Operacional — Deploy Manual do Servidor Idle Hub na VPS
 
-**Referência:** [Oriens #271](https://oriens.luisgosampaio.com/tasks?task=271) · [Desenho da primeira versão](../plans/2026-12-13-idle-hub-macos-design.md)  
+**Referência:** [Oriens #271](https://oriens.luisgosampaio.com/tasks?task=271) · [Oriens #280](https://oriens.luisgosampaio.com/tasks?task=280) · [Desenho da primeira versão](../plans/2026-12-13-idle-hub-macos-design.md)  
 **Componentes cobertos:** `server/` (`idle-hub-server`, Rust + Axum + SQLx), `deploy/docker-compose.yml` (`idle-hub-server` + `idle-hub-postgres`), `scripts/deploy.sh`, `.github/workflows/deploy.yml` e proxy HTTPS reverso existente na VPS.
 
 ---
@@ -178,9 +178,26 @@ Saída esperada:
 # 2. Conferir páginas web e assets embutidos por HTTPS
 curl -fsS -I https://idlehub.seudominio.com/login
 curl -fsS -I https://idlehub.seudominio.com/assets/style.css
+
+# 3. Conferir o catálogo público (/api/v1/catalog), ETag, revalidação 304 (forte e fraco) e conteúdo
+BASE="https://idlehub.seudominio.com"
+curl -fsS -I "$BASE/api/v1/catalog"
+ETAG="$(curl -fsS -I "$BASE/api/v1/catalog" | awk -F': ' 'tolower($1)=="etag"{print $2}' | tr -d '\r')"
+echo "ETag=$ETAG"
+curl -sS -o /dev/null -w 'strong_etag=%{http_code}\n' -H "If-None-Match: $ETAG" "$BASE/api/v1/catalog"          # esperado: 304
+curl -sS -o /dev/null -w 'weak_etag=%{http_code}\n' -H "If-None-Match: W/${ETAG#W/}" "$BASE/api/v1/catalog"    # esperado: 304
+curl -fsS "$BASE/api/v1/catalog" | python3 -m json.tool
 ```
 
-3. **Validação funcional de conta e vínculo do Mac por HTTPS:**
+Saída esperada para `/api/v1/catalog`:
+- `HEAD` e `GET` respondem `200 OK` com `content-type: application/json`, `cache-control: public, max-age=300` e `etag` não vazio (pode aparecer como `W/"..."` se o Nginx aplicar `gzip`).
+- Revalidação com `If-None-Match: $ETAG` e com a forma fraca `W/"..."` responde `304 Not Modified` sem corpo.
+- O JSON contém `version` igual a `server/assets/catalog.json` (em `0.2.0`: `"2026-12-15.2"` com `evolve-idle`, `trimps` e `foliary` com `topidle_slug: "foliary-a-colonia-ganha-vida-ba190b"`).
+
+> [!TIP]
+> Quando um ciclo inclui tanto mudanças no servidor quanto nova release do app macOS, execute primeiro **deploy na VPS → verificação acima (`/healthz` + `/api/v1/catalog`) → publicação do `.dmg`** conforme [`docs/runbooks/release-dmg.md`](./release-dmg.md).
+
+4. **Validação funcional de conta e vínculo do Mac por HTTPS:**
    - Abrir `https://idlehub.seudominio.com/cadastro` no navegador padrão, criar ou autenticar uma conta de teste e verificar que os cookies `idle_hub_session` e `idle_hub_csrf` possuem os atributos `HttpOnly`, `SameSite=Lax` e `Secure`.
    - No app macOS `idle-hub`, apontar a URL do servidor para `https://idlehub.seudominio.com`, concluir o vínculo pelo navegador padrão, confirmar o dispositivo listado em `/conta` e validar revogação ou continuidade offline conforme o roteiro de [#265](../validation/2026-12-13-vinculo-mac-navegador.md).
 

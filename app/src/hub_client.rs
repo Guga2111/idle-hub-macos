@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 use crate::catalog::CatalogFetch;
 
+pub const USER_AGENT: &str = concat!("IdleHub-macOS/", env!("CARGO_PKG_VERSION"));
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StartDeviceLinkRequest {
     pub code_challenge: String,
@@ -286,10 +288,8 @@ mod macos_http {
                 Some(ns_string!("application/json")),
                 ns_string!("Accept"),
             );
-            req.setValue_forHTTPHeaderField(
-                Some(ns_string!("IdleHub-macOS/0.1.0")),
-                ns_string!("User-Agent"),
-            );
+            let user_agent = NSString::from_str(USER_AGENT);
+            req.setValue_forHTTPHeaderField(Some(&user_agent), ns_string!("User-Agent"));
 
             if let Some(token) = bearer_token {
                 let auth_val = NSString::from_str(&format!("Bearer {token}"));
@@ -535,5 +535,13 @@ mod tests {
             classify_device_me_response(401, "<html>Proxy Auth Required</html>"),
             Err(HubApiError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn user_agent_matches_cargo_package_version() {
+        assert_eq!(
+            USER_AGENT,
+            format!("IdleHub-macOS/{}", env!("CARGO_PKG_VERSION"))
+        );
     }
 }

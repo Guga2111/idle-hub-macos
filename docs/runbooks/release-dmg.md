@@ -1,6 +1,6 @@
 # Runbook Operacional — Build, Assinatura, Notarização e Publicação do `.dmg`
 
-**Referência:** [Oriens #266](https://oriens.luisgosampaio.com/tasks?task=266) · [Desenho da primeira versão](../plans/2026-12-13-idle-hub-macos-design.md) · [Runbook de deploy do servidor na VPS](./deploy-vps.md)  
+**Referência:** [Oriens #266](https://oriens.luisgosampaio.com/tasks?task=266) · [Oriens #280](https://oriens.luisgosampaio.com/tasks?task=280) · [Desenho da primeira versão](../plans/2026-12-13-idle-hub-macos-design.md) · [Runbook de deploy do servidor na VPS](./deploy-vps.md)  
 **Componentes cobertos:** `app/` (`idle-hub`, `app/Info.plist`, `app/entitlements.plist`), `scripts/package-dmg.sh`, `.github/workflows/ci.yml`, `.github/workflows/release-dmg.yml` e [`docs/release/mvp-dmg.md`](../release/mvp-dmg.md).
 
 ---
@@ -10,7 +10,7 @@
 | Workflow | Gatilhos | O que faz |
 | --- | --- | --- |
 | **CI** (`.github/workflows/ci.yml`) | `push` na `main`, `pull_request`, `workflow_dispatch` | Verifica `server/` em `ubuntu-latest` com PostgreSQL 17 (`fmt`, `clippy`, `CI_REQUIRE_POSTGRES=1 cargo test`, `build`) e `app/` em `macos-15` Apple Silicon (`fmt`, `clippy`, `test`, `build --release`), empacota `Idle-Hub-<versão>-macos-arm64.dmg` em modo `--unsigned-local` (ad-hoc), monta/verifica o `.dmg` e publica o artefato + `.sha256` por 14 dias. |
-| **Release macOS DMG** (`.github/workflows/release-dmg.yml`) | Tag `v*` ou `workflow_dispatch` | Verifica `server/` (PostgreSQL 17) e `app/` (`macos-15` arm64), compila embutindo `IDLE_HUB_DEFAULT_URL` e `IDLE_HUB_GIT_SHA`, assina `Idle Hub.app` e o `.dmg` com **Developer ID Application** + **Hardened Runtime**, notariza e grampeia ambos na Apple (`xcrun notarytool` + `xcrun stapler`), valida com `spctl`, e publica no **GitHub Releases** com notas de release e checksum `.sha256`. |
+| **Release macOS DMG** (`.github/workflows/release-dmg.yml`) | Tag `v*` ou `workflow_dispatch` | Verifica `server/` (PostgreSQL 17) e `app/` (`macos-15` arm64), compila embutindo `IDLE_HUB_DEFAULT_URL` e `IDLE_HUB_GIT_SHA`, assina `Idle Hub.app` e o `.dmg` com **Developer ID Application** + **Hardened Runtime** + notarização Apple (`xcrun notarytool` + `xcrun stapler` + `spctl`) quando os secrets Apple estão configurados — ou em modo open-source *ad-hoc* + Hardened Runtime quando ausentes —, valida integridade/versão no `.dmg` montado e publica no **GitHub Releases** com notas de release (`docs/release/mvp-dmg.md`) e checksum `.sha256`. |
 
 ---
 
@@ -144,21 +144,91 @@ NOTARYTOOL_KEYCHAIN_PROFILE="idle-hub-notary" \
   --default-hub-url "https://idlehub.seudominio.com"
 ```
 
+### 4.3 Como checar versão, bundle, assinatura e checksum do `.dmg`
+
+Execute após gerar um `.dmg` localmente ou após baixar um artefato do CI / GitHub Releases:
+
+```sh
+DMG="dist/Idle-Hub-0.2.0-macos-arm64.dmg"
+EXPECTED_VERSION="0.2.0"
+EXPECTED_SHA="$(git rev-parse HEAD)"   # ou o SHA exato publicado na release
+
+# 1. Conferir integridade do checksum SHA-256 e da imagem UDZO
+(cd "$(dirname "$DMG")" && shasum -a 256 -c "$(basename "$DMG").sha256")
+hdiutil verify "$DMG"
+
+# 2. Montar em modo somente leitura e inspecionar o bundle
+MOUNT_DIR="$(mktemp -d /tmp/idle-hub-check-XXXXXX)"
+trap 'hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true; rmdir "$MOUNT_DIR" 2>/dev/null || true' EXIT
+hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$DMG"
+
+APP_BUNDLE="$MOUNT_DIR/Idle Hub.app"
+test -d "$APP_BUNDLE" && test -L "$MOUNT_DIR/Applications"
+plutil -lint "$APP_BUNDLE/Contents/Info.plist"
+
+# 3. Comparar metadados do bundle com a versão do binário
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")"
+BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")"
+BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")"
+BIN_VER="$("$APP_BUNDLE/Contents/MacOS/idle-hub" --version)"
+ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/idle-hub")"
+
+echo "CFBundleIdentifier=$BUNDLE_ID"
+echo "CFBundleShortVersionString=$BUNDLE_VER (CFBundleVersion=$BUILD_NUM)"
+echo "Binary --version=$BIN_VER"
+echo "Archs=$ARCHS"
+
+test "$BUNDLE_ID" = "com.idlehub.macos"
+test "$BUNDLE_VER" = "$EXPECTED_VERSION"
+test "$BIN_VER" = "idle-hub ${EXPECTED_VERSION} (${EXPECTED_SHA})"
+test "$ARCHS" = "arm64"
+
+# 4. Conferir assinatura e Hardened Runtime
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+codesign -dv --verbose=2 "$APP_BUNDLE" 2>&1 | grep -E 'Identifier|Flags|Signature|Authority'
+```
+
+> [!IMPORTANT]
+> Para que a substituição de uma versão anterior em `/Applications` preserve perfis WebKit, banco SQLite (`~/Library/Application Support/IdleHub/idle-hub.sqlite3`) e itens nas Chaves do macOS (`com.idlehub.macos.device-link` e `com.idlehub.macos.game-login`), **`CFBundleIdentifier` precisa permanecer exatamente `com.idlehub.macos`**.
+
 ---
 
 ## 5. Como publicar uma nova versão no GitHub Releases
 
-1. Atualize a versão em `app/Cargo.toml` (`version = "X.Y.Z"`), `app/Cargo.lock` (se alterado) e `app/Info.plist` (`CFBundleShortVersionString`), além das observações de compatibilidade em [`docs/release/mvp-dmg.md`](../release/mvp-dmg.md).
+### Sequência recomendada (quando há mudanças também no servidor)
+
+Para entregas pós-MVP que dependem de endpoints novos no servidor (como `0.2.0` com `GET /api/v1/catalog`), siga rigorosamente a ordem:
+
+1. **Integrar o PR na `main`** e confirmar o workflow **CI** (`.github/workflows/ci.yml`) 100% verde em `server/` e `app/`.
+2. **Deploy do servidor na VPS** via **Actions → Deploy Server (VPS)** (`.github/workflows/deploy.yml`, na branch `main`) seguindo [`docs/runbooks/deploy-vps.md`](./deploy-vps.md).
+3. **Verificação em produção (somente leitura):** confirmar `GET /healthz` com o SHA exato da `main` e `GET/HEAD /api/v1/catalog` respondendo `200`, `ETag`, `If-None-Match` → `304` (inclusive `W/"..."`) e `version: "2026-12-15.2"` com `foliary`.
+4. **Publicação da release do app (`v0.2.0`)** via `.github/workflows/release-dmg.yml` (acionado pelo responsável autorizado do projeto).
+5. **Conferência pós-release:** validar os artefatos publicados no GitHub Releases (seção 5.1) e executar o checklist no Mac (seção 6).
+
+### Passos de versionamento e disparo do workflow
+
+1. Atualize a versão em `app/Cargo.toml` (`version = "X.Y.Z"`), `app/Cargo.lock` (pacote `idle-hub`) e `app/Info.plist` (`CFBundleShortVersionString` e `CFBundleVersion`), mantendo `CFBundleIdentifier = com.idlehub.macos`, e atualize as notas de release e compatibilidade em [`docs/release/mvp-dmg.md`](../release/mvp-dmg.md). *(O cabeçalho `User-Agent` em `app/src/hub_client.rs` deriva automaticamente de `CARGO_PKG_VERSION`.)*
 2. Integre as alterações na branch `main` e aguarde o workflow **CI** (`.github/workflows/ci.yml`) passar 100% em `server` e `app`.
 3. **Opção recomendada (via tag):** crie e envie a tag correspondente à versão de `app/Cargo.toml`:
    ```sh
    git checkout main
    git pull --ff-only
-   git tag -a v0.1.0 -m "Idle Hub v0.1.0 (MVP macOS Apple Silicon)"
-   git push origin v0.1.0
+   git tag -a v0.2.0 -m "Idle Hub v0.2.0 (macOS Apple Silicon)"
+   git push origin v0.2.0
    ```
-   O workflow **Release macOS DMG** valida automaticamente que `v0.1.0` corresponde a `app/Cargo.toml`, verifica `server/` e `app/`, assina, notariza, valida `spctl` e cria a release no GitHub com o `.dmg`, o `.sha256` e as notas geradas a partir de `docs/release/mvp-dmg.md`.
-4. **Opção alternativa (dry-run ou acionamento manual):** em **Actions → Release macOS DMG → Run workflow** na branch `main`. Use `publish_release: false` se quiser apenas gerar e baixar o `.dmg` assinado/notarizado como artefato antes de publicar publicamente.
+   O workflow **Release macOS DMG** valida automaticamente que `v0.2.0` corresponde a `app/Cargo.toml`, verifica `server/` e `app/`, empacota (assinado/notarizado se houver secrets Developer ID ou ad-hoc open-source caso contrário), valida o `.dmg` montado e cria a release no GitHub com o `.dmg`, o `.sha256` e as notas geradas a partir de `docs/release/mvp-dmg.md`.
+4. **Opção alternativa (dry-run ou acionamento manual):** em **Actions → Release macOS DMG → Run workflow** na branch `main`. Use `publish_release: false` se quiser apenas gerar e baixar o `.dmg` como artefato antes de publicar publicamente.
+
+### 5.1 O que rechecar nos artefatos pós-merge e após publicar a release
+
+Como o SHA do commit de merge na `main` (squash merge) e o `GITHUB_RUN_NUMBER` diferem do build local pré-merge, recheque estes itens nos artefatos produzidos na `main` (CI e GitHub Release):
+
+- [ ] **Commit (SHA) exato:** o `SHA` listado na tabela das notas da release e em `idle-hub --version` corresponde ao commit final da `main` (e ao `git_sha` de `/healthz` em produção após o deploy).
+- [ ] **Checksum SHA-256:** `shasum -a 256 -c Idle-Hub-0.2.0-macos-arm64.dmg.sha256` retorna `: OK` e coincide com o hash publicado nas notas e no digest do asset no GitHub Releases.
+- [ ] **Metadados do `.dmg` montado:** `CFBundleIdentifier == com.idlehub.macos`, `CFBundleShortVersionString == 0.2.0`, `CFBundleVersion == <GITHUB_RUN_NUMBER>`, `lipo -archs == arm64` e `codesign --verify --deep --strict`.
+- [ ] **URL padrão embutida (`IDLE_HUB_DEFAULT_URL`):** ao iniciar o `.app` do `.dmg` publicado em `--state-dir` limpo (sem `--hub-url`), confirmar que aponta para `https://idlehub.luisgosampaio.com`.
+- [ ] **Notas da release geradas (`release-notes.md`):** conferem versão `0.2.0`, novidades pós-MVP, atualização a partir de `v0.1.0` e tabela de compatibilidade com Evolve Idle, Trimps e Foliary.
+- [ ] **Substituição em `/Applications`:** atualizar de `v0.1.0` para `v0.2.0` mantém grupos, contas, perfis WebKit e vínculo (em builds ad-hoc, confirmar o comportamento esperado de Gatekeeper/Keychain).
 
 ---
 
@@ -168,15 +238,17 @@ Em um Mac Apple Silicon limpo (ou conta de usuário macOS nova sem credenciais/b
 
 1. Baixar `Idle-Hub-<versão>-macos-arm64.dmg` e `.sha256` diretamente do GitHub Releases pelo navegador (preservando o atributo de quarentena `com.apple.quarantine` para exercitar o Gatekeeper real).
 2. Confirmar `shasum -a 256 -c Idle-Hub-<versão>-macos-arm64.dmg.sha256` → `OK`.
-3. Confirmar via Terminal:
+3. Se publicado com certificado **Developer ID + notarização**, confirmar via Terminal:
    ```sh
    spctl --assess --type open --context context:primary-signature --verbose=4 Idle-Hub-<versão>-macos-arm64.dmg
    ```
-4. Abrir o `.dmg`, arrastar `Idle Hub.app` para `/Applications` e abrir pelo Finder — confirmar que o Gatekeeper aceita a assinatura notarizada sem aviso de "desenvolvedor não identificado".
+   *(Se publicado em modo open-source ad-hoc, validar a instrução documentada em `docs/release/mvp-dmg.md`: Privacidade e Segurança → Abrir Mesmo Assim ou `xattr -cr "/Applications/Idle Hub.app"`.)*
+4. Abrir o `.dmg`, arrastar `Idle Hub.app` para `/Applications` e abrir pelo Finder. Se houver `v0.1.0` instalada, testar também a substituição confirmando preservação dos perfis e contas salvas.
 5. Na tela inicial de ativação, confirmar que o endereço padrão do servidor já aponta para a URL HTTPS da VPS (`IDLE_HUB_DEFAULT_URL`), concluir cadastro/login e vínculo pelo navegador padrão e confirmar a credencial gravada nas Chaves do macOS.
 6. Autorizar notificações quando solicitado pelo macOS (`UNUserNotificationCenter`).
-7. Abrir 2 contas de um jogo HTTPS (ex.: Evolve Idle), alternar entre Foco e Grade (`⌘G`), fechar a janela (`⌘W`) verificando o ícone na barra de menus, reabrir e encerrar com `⌘Q`.
-8. Reabrir o app sem acesso ao servidor do hub (ou simulando indisponibilidade) e confirmar continuidade local dos perfis salvos.
+7. Abrir o **Catálogo de jogos** (`⌘K`): conferir versão `2026-12-15.2` vinda da VPS, adicionar contas de **Evolve Idle** (validando limite 4/4) e **Trimps**, conferir **Foliary** com **Votar no TopIdle** (abrindo `https://topidle.com/jogo/foliary-a-colonia-ganha-vida-ba190b?votar=1` no navegador padrão sem dados da conta) e **Ranking mensal do TopIdle ↗**.
+8. Alternar entre Foco e Grade (`⌘G`) e os três estados da barra lateral (`⌥⌘S`, `⌃⌘S`), conferir leitura de RAM por aba, fechar a janela (`⌘W`) verificando o ícone na barra de menus, reabrir e encerrar com `⌘Q`.
+9. Reabrir o app sem acesso ao servidor do hub (ou simulando indisponibilidade) e confirmar continuidade local dos perfis salvos e da última cópia em cache do catálogo.
 
 ---
 
