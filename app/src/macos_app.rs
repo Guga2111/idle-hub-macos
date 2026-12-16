@@ -11,14 +11,15 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSFont, NSFontWeightMedium,
-    NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSScrollView, NSSecureTextField, NSStatusBar, NSStatusItem,
-    NSTextAlignment, NSTextField, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFont, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSLineBreakMode, NSMenu,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSSecureTextField, NSStatusBar,
+    NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition, NSVariableStatusItemLength,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSActivityOptions, NSData, NSError, NSHTTPURLResponse, NSInteger,
@@ -72,6 +73,11 @@ use crate::recovery::{
 };
 use crate::topidle::{validate_topidle_link, TOPIDLE_RANKING_URL};
 
+#[path = "macos_app/theme.rs"]
+mod theme;
+
+use theme::{ButtonStyle, GRID_GAP, GRID_PADDING, GRID_TILE_BORDER_INSET, GRID_TILE_HEADER_HEIGHT};
+
 const SIDEBAR_WIDTH: f64 = 276.0;
 const SIDEBAR_HEADER_HEIGHT: f64 = 162.0;
 const SIDEBAR_FOOTER_HEIGHT: f64 = 72.0;
@@ -86,10 +92,6 @@ const COPIED_PASSWORD_CLEAR_SECS: u64 = 60;
 /// Marca de conteúdo sensível respeitada por gerenciadores de área de transferência
 /// (convenção nspasteboard.org): a senha copiada não entra no histórico deles.
 const CONCEALED_PASTEBOARD_TYPE: &str = "org.nspasteboard.ConcealedType";
-const GRID_PADDING: f64 = 8.0;
-const GRID_GAP: f64 = 8.0;
-const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
-const GRID_TILE_BORDER_INSET: f64 = 1.0;
 const LIVE_PANEL_HEADER_HEIGHT: f64 = 150.0;
 const LIVE_PANEL_IDLE_MESSAGE: &str =
     "Cole o link de um canal e clique em Assistir. Nada é reproduzido antes disso.";
@@ -356,7 +358,8 @@ struct CatalogUiState {
 
 struct GridTileControls {
     container: Retained<NSBox>,
-    header_bar: Retained<NSView>,
+    header_bar: Retained<NSBox>,
+    divider: Retained<NSBox>,
     select_button: Retained<NSButton>,
     shortcut_label: Retained<NSTextField>,
     focus_button: Retained<NSButton>,
@@ -421,12 +424,13 @@ struct ActivationControls {
 
 struct SidebarControls {
     subtitle_label: Retained<NSTextField>,
-    add_button: Retained<NSButton>,
-    focus_mode_button: Retained<NSButton>,
-    grid_mode_button: Retained<NSButton>,
-    history_button: Retained<NSButton>,
-    catalog_button: Retained<NSButton>,
-    live_button: Retained<NSButton>,
+    add_button: Retained<theme::Button>,
+    mode_control: Retained<theme::ModeControl>,
+    history_button: Retained<theme::Button>,
+    catalog_button: Retained<theme::Button>,
+    live_button: Retained<theme::Button>,
+    horizontal_dividers: [Retained<NSBox>; 2],
+    selected_plates: RefCell<Vec<Retained<NSBox>>>,
     scroll_view: Retained<NSScrollView>,
     account_status_label: Retained<NSTextField>,
     verify_link_button: Retained<NSButton>,
@@ -687,6 +691,16 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for AppDelegate {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.invalidate_chrome();
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            self.invalidate_chrome();
+        }
+
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> bool {
             self.apply_window_state(WindowState::Hidden);
@@ -933,6 +947,23 @@ define_class!(
         #[unsafe(method(setGridView:))]
         fn action_set_grid_view(&self, _sender: Option<&AnyObject>) {
             let _ = self.set_view_mode(ViewMode::Grid, true);
+        }
+
+        #[unsafe(method(selectViewMode:))]
+        fn select_view_mode(&self, sender: &theme::ModeControl) {
+            let mode = if sender.selectedSegment() == 0 {
+                ViewMode::Focus
+            } else {
+                ViewMode::Grid
+            };
+            let window = sender.window();
+            let restore_focus = window.as_ref().is_some_and(|window| theme::is_first_responder(sender, window));
+            if self.set_view_mode(mode, true).is_err() {
+                self.sync_view_mode_controls();
+            }
+            if let Some(window) = window.filter(|_| restore_focus) {
+                window.makeFirstResponder(Some(sender));
+            }
         }
 
         #[unsafe(method(toggleViewMode:))]
@@ -1212,6 +1243,25 @@ define_class!(
             }
         }
 
+        #[unsafe(method(accessibilityDisplayOptionsDidChange:))]
+        fn accessibility_display_options_did_change(&self, _notification: &NSNotification) {
+            if let Some(sidebar) = self.ivars().sidebar_controls.get() {
+                for divider in &sidebar.horizontal_dividers {
+                    divider.setFillColor(&theme::SEPARATOR.border());
+                }
+                for plate in sidebar.selected_plates.borrow().iter() {
+                    apply_plate_contrast(plate);
+                }
+            }
+            if let Some(tiles) = self.ivars().grid_tiles.get() {
+                for tile in tiles {
+                    tile.divider.setFillColor(&theme::SEPARATOR.border());
+                }
+            }
+            self.relayout_views();
+            self.invalidate_chrome();
+        }
+
         #[unsafe(method(workspaceDidWake:))]
         fn action_workspace_did_wake(&self, _notification: &NSNotification) {
             self.handle_system_wake();
@@ -1340,6 +1390,12 @@ impl AppDelegate {
                 self,
                 sel!(workspaceDidWake:),
                 Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+            ws_center.addObserver_selector_name_object(
+                self,
+                sel!(accessibilityDisplayOptionsDidChange:),
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
                 None,
             );
         }
@@ -1986,7 +2042,11 @@ impl AppDelegate {
         unsafe {
             window.setReleasedWhenClosed(false);
         }
-        window.setMinSize(NSSize::new(860.0, 540.0));
+        window.setMinSize(NSSize::new(
+            theme::MIN_WINDOW_WIDTH,
+            theme::MIN_WINDOW_HEIGHT,
+        ));
+        window.setBackgroundColor(Some(&theme::WINDOW.color()));
         window.setTitle(ns_string!("Idle Hub"));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
 
@@ -2000,9 +2060,10 @@ impl AppDelegate {
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(SIDEBAR_WIDTH, root_bounds.size.height),
             ),
-            &NSColor::windowBackgroundColor(),
+            &theme::SIDEBAR.color(),
             0.0,
         );
+        sidebar_box.setContentViewMargins(NSSize::ZERO);
         sidebar_box.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
 
         // Cabeçalho da sidebar com título, botão + e seletor Foco / Grade
@@ -2010,7 +2071,8 @@ impl AppDelegate {
             NSPoint::new(0.0, root_bounds.size.height - SIDEBAR_HEADER_HEIGHT),
             NSSize::new(SIDEBAR_WIDTH, SIDEBAR_HEADER_HEIGHT),
         );
-        let header = NSView::initWithFrame(NSView::alloc(mtm), header_rect);
+        let header = make_custom_box(mtm, header_rect, &theme::TOOLBAR.color(), 0.0);
+        header.setContentViewMargins(NSSize::ZERO);
         header.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
         );
@@ -2018,9 +2080,9 @@ impl AppDelegate {
         let title_label = make_label(
             mtm,
             "Idle Hub",
-            NSRect::new(NSPoint::new(16.0, 132.0), NSSize::new(180.0, 22.0)),
-            &NSFont::boldSystemFontOfSize(15.0),
-            &NSColor::labelColor(),
+            NSRect::new(NSPoint::new(16.0, 128.0), NSSize::new(180.0, 22.0)),
+            &*unsafe { NSFont::systemFontOfSize_weight(theme::NAME_SIZE, NSFontWeightSemibold) },
+            &theme::TEXT.color(),
         );
         header.addSubview(&title_label);
 
@@ -2029,113 +2091,124 @@ impl AppDelegate {
             "0 sessões ativas",
             NSRect::new(NSPoint::new(16.0, 114.0), NSSize::new(190.0, 16.0)),
             &NSFont::systemFontOfSize(11.0),
-            &NSColor::secondaryLabelColor(),
+            &theme::TEXT_SECONDARY.color(),
         );
         header.addSubview(&subtitle_label);
 
-        let add_button = self.make_button(
+        let add_button = self.make_chrome_button(
             mtm,
-            "+",
+            "",
             NSRect::new(
                 NSPoint::new(SIDEBAR_WIDTH - 46.0, 120.0),
-                NSSize::new(32.0, 28.0),
+                NSSize::new(theme::CONTROL_HEIGHT, theme::CONTROL_HEIGHT),
             ),
+            ButtonStyle::Bordered,
             sel!(openNewTab:),
             -1,
         );
-        add_button.setFont(Some(&NSFont::boldSystemFontOfSize(16.0)));
+        add_button.set_symbol(
+            "plus",
+            "Nova aba de jogo",
+            theme::TOOLBAR_ICON_SIZE,
+            unsafe { NSFontWeightMedium },
+        );
+        add_button.setContentTintColor(Some(&theme::TEXT.color()));
         add_button.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
+        add_button.setAccessibilityHelp(Some(ns_string!("Comando T")));
         header.addSubview(&add_button);
 
-        // Alternador Foco / Grade na sidebar
-        let toggle_track = make_custom_box(
+        let mode_control = theme::ModeControl::new(
             mtm,
             NSRect::new(
                 NSPoint::new(14.0, 78.0),
-                NSSize::new(SIDEBAR_WIDTH - 28.0, 28.0),
+                NSSize::new(SIDEBAR_WIDTH - 28.0, theme::CONTROL_HEIGHT),
             ),
-            &NSColor::controlBackgroundColor(),
-            7.0,
         );
-        toggle_track.setBorderWidth(1.0);
-        toggle_track.setBorderColor(&NSColor::separatorColor());
+        unsafe {
+            mode_control.setTarget(Some(self));
+            mode_control.setAction(Some(sel!(selectViewMode:)));
+        }
+        header.addSubview(&mode_control);
 
-        let half_w = ((SIDEBAR_WIDTH - 28.0) - 6.0) / 2.0;
-        let focus_mode_button = self.make_button(
-            mtm,
-            "Foco",
-            NSRect::new(NSPoint::new(2.0, 2.0), NSSize::new(half_w, 24.0)),
-            sel!(setFocusView:),
-            -1,
-        );
-        focus_mode_button.setToolTip(Some(ns_string!("Visão em foco — 1 conta (⌘G)")));
-        toggle_track.addSubview(&focus_mode_button);
-
-        let grid_mode_button = self.make_button(
-            mtm,
-            "Grade",
-            NSRect::new(NSPoint::new(4.0 + half_w, 2.0), NSSize::new(half_w, 24.0)),
-            sel!(setGridView:),
-            -1,
-        );
-        grid_mode_button.setToolTip(Some(ns_string!("Visão em grade — lado a lado (⌘G)")));
-        toggle_track.addSubview(&grid_mode_button);
-
-        header.addSubview(&toggle_track);
-
-        // Botão discreto para abrir o painel de Histórico e estado das sessões (⌘Y)
-        let history_button = self.make_button(
+        let half_w = (SIDEBAR_WIDTH - 34.0) / 2.0;
+        let history_button = self.make_chrome_button(
             mtm,
             "Histórico de sessões",
             NSRect::new(
                 NSPoint::new(14.0, 44.0),
-                NSSize::new(SIDEBAR_WIDTH - 28.0, 26.0),
+                NSSize::new(SIDEBAR_WIDTH - 28.0, theme::CONTROL_HEIGHT),
             ),
+            ButtonStyle::Toggle,
             sel!(toggleHistoryPanel:),
             -1,
         );
-        history_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        history_button.set_symbol(
+            "clock.arrow.circlepath",
+            "Histórico",
+            theme::TOOLBAR_ICON_SIZE,
+            unsafe { NSFontWeightRegular },
+        );
         history_button.setToolTip(Some(ns_string!(
             "Ver estado das sessões e histórico local (⌘Y)"
         )));
+        history_button.setAccessibilityHelp(Some(ns_string!("Comando Y")));
         header.addSubview(&history_button);
 
-        // Catálogo curado do serviço do hub (⌘K), consultável também sem conexão
-        let catalog_button = self.make_button(
+        let catalog_button = self.make_chrome_button(
             mtm,
-            "Catálogo de jogos",
-            NSRect::new(NSPoint::new(14.0, 10.0), NSSize::new(half_w, 26.0)),
+            "Catálogo",
+            NSRect::new(
+                NSPoint::new(14.0, 10.0),
+                NSSize::new(half_w, theme::CONTROL_HEIGHT),
+            ),
+            ButtonStyle::Toggle,
             sel!(toggleCatalogPanel:),
             -1,
         );
-        catalog_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        catalog_button.set_symbol(
+            "books.vertical",
+            "Catálogo",
+            theme::TOOLBAR_ICON_SIZE,
+            unsafe { NSFontWeightRegular },
+        );
         catalog_button.setToolTip(Some(ns_string!(
             "Jogos testados no Mac, com URL oficial e compatibilidade (⌘K)"
         )));
+        catalog_button.setAccessibilityHelp(Some(ns_string!("Comando K")));
         header.addSubview(&catalog_button);
 
-        // Painel de lives da Twitch e da Kick ao lado do jogo (⌘⌥L)
-        let live_button = self.make_button(
+        let live_button = self.make_chrome_button(
             mtm,
             "Lives",
             NSRect::new(
                 NSPoint::new(14.0 + half_w + 6.0, 10.0),
-                NSSize::new(half_w, 26.0),
+                NSSize::new(half_w, theme::CONTROL_HEIGHT),
             ),
+            ButtonStyle::Toggle,
             sel!(toggleLivePanel:),
             -1,
         );
-        live_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        live_button.set_symbol(
+            "dot.radiowaves.left.and.right",
+            "Painel de lives",
+            theme::TOOLBAR_ICON_SIZE,
+            unsafe { NSFontWeightRegular },
+        );
         live_button.setToolTip(Some(ns_string!(
             "Lives da Twitch e da Kick ao lado do jogo, sem recarregar as sessões (⌘⌥L)"
         )));
+        live_button.setAccessibilityHelp(Some(ns_string!("Comando Opção L")));
         header.addSubview(&live_button);
 
-        let header_sep = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIDEBAR_WIDTH, 1.0)),
+        let header_sep = make_custom_box(
+            mtm,
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(SIDEBAR_WIDTH, theme::DIVIDER_WIDTH),
+            ),
+            &theme::SEPARATOR.border(),
+            0.0,
         );
-        header_sep.setBoxType(NSBoxType::Separator);
         header_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         header.addSubview(&header_sep);
         sidebar_box.addSubview(&header);
@@ -2168,14 +2241,15 @@ impl AppDelegate {
         );
         footer.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
 
-        let footer_sep = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
+        let footer_sep = make_custom_box(
+            mtm,
             NSRect::new(
-                NSPoint::new(0.0, SIDEBAR_FOOTER_HEIGHT - 1.0),
-                NSSize::new(SIDEBAR_WIDTH, 1.0),
+                NSPoint::new(0.0, SIDEBAR_FOOTER_HEIGHT - theme::DIVIDER_WIDTH),
+                NSSize::new(SIDEBAR_WIDTH, theme::DIVIDER_WIDTH),
             ),
+            &theme::SEPARATOR.border(),
+            0.0,
         );
-        footer_sep.setBoxType(NSBoxType::Separator);
         footer_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         footer.addSubview(&footer_sep);
 
@@ -2225,22 +2299,23 @@ impl AppDelegate {
         root_view.addSubview(&sidebar_box);
 
         // Divisor vertical entre sidebar e área principal
-        let divider = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
+        let divider = make_custom_box(
+            mtm,
             NSRect::new(
                 NSPoint::new(SIDEBAR_WIDTH, 0.0),
-                NSSize::new(1.0, root_bounds.size.height),
+                NSSize::new(theme::DIVIDER_WIDTH, root_bounds.size.height),
             ),
+            &theme::SIDEBAR_EDGE.color(),
+            0.0,
         );
-        divider.setBoxType(NSBoxType::Separator);
         divider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         root_view.addSubview(&divider);
 
         // Área principal (Foco 100% jogo, Grade lado a lado OU painel Nova Aba)
         let main_rect = NSRect::new(
-            NSPoint::new(SIDEBAR_WIDTH + 1.0, 0.0),
+            NSPoint::new(SIDEBAR_WIDTH + theme::DIVIDER_WIDTH, 0.0),
             NSSize::new(
-                (root_bounds.size.width - SIDEBAR_WIDTH - 1.0).max(200.0),
+                (root_bounds.size.width - SIDEBAR_WIDTH - theme::DIVIDER_WIDTH).max(200.0),
                 root_bounds.size.height,
             ),
         );
@@ -2259,12 +2334,8 @@ impl AppDelegate {
         );
         game_container.setWantsLayer(true);
 
-        let grid_backdrop = make_custom_box(
-            mtm,
-            game_container.bounds(),
-            &NSColor::underPageBackgroundColor(),
-            0.0,
-        );
+        let grid_backdrop =
+            make_custom_box(mtm, game_container.bounds(), &theme::WINDOW.color(), 0.0);
         grid_backdrop.setHidden(true);
         game_container.addSubview(&grid_backdrop);
 
@@ -2310,9 +2381,8 @@ impl AppDelegate {
 
         // Cadeia inicial de keyView para navegação por teclado
         unsafe {
-            add_button.setNextKeyView(Some(&focus_mode_button));
-            focus_mode_button.setNextKeyView(Some(&grid_mode_button));
-            grid_mode_button.setNextKeyView(Some(&history_button));
+            add_button.setNextKeyView(Some(&mode_control));
+            mode_control.setNextKeyView(Some(&history_button));
             history_button.setNextKeyView(Some(&catalog_button));
             catalog_button.setNextKeyView(Some(&live_button));
             live_button.setNextKeyView(Some(&add_button));
@@ -2322,11 +2392,12 @@ impl AppDelegate {
         let _ = self.ivars().sidebar_controls.set(SidebarControls {
             subtitle_label,
             add_button,
-            focus_mode_button,
-            grid_mode_button,
+            mode_control,
             history_button,
             catalog_button,
             live_button,
+            horizontal_dividers: [header_sep, footer_sep],
+            selected_plates: RefCell::new(Vec::new()),
             scroll_view,
             account_status_label,
             verify_link_button,
@@ -2720,19 +2791,38 @@ impl AppDelegate {
         slot_index: usize,
     ) -> GridTileControls {
         let initial_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 240.0));
-        let container =
-            make_custom_box(mtm, initial_frame, &NSColor::controlBackgroundColor(), 8.0);
-        container.setBorderWidth(1.0);
-        container.setBorderColor(&NSColor::separatorColor());
+        let container = make_custom_box(
+            mtm,
+            initial_frame,
+            &theme::GAME_PLACEHOLDER.color(),
+            theme::GRID_TILE_RADIUS,
+        );
+        container.setContentViewMargins(NSSize::ZERO);
+        container.setBorderWidth(GRID_TILE_BORDER_INSET);
+        container.setBorderColor(&theme::TILE_BORDER.border());
         container.setHidden(true);
 
-        let header_bar = NSView::initWithFrame(
-            NSView::alloc(mtm),
+        let header_bar = make_custom_box(
+            mtm,
             NSRect::new(
                 NSPoint::new(0.0, initial_frame.size.height - GRID_TILE_HEADER_HEIGHT),
                 NSSize::new(initial_frame.size.width, GRID_TILE_HEADER_HEIGHT),
             ),
+            &theme::TILE_HEADER.color(),
+            theme::GRID_TILE_RADIUS,
         );
+        let divider = make_custom_box(
+            mtm,
+            NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(initial_frame.size.width, theme::DIVIDER_WIDTH),
+            ),
+            &theme::SEPARATOR.border(),
+            0.0,
+        );
+        divider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header_bar.setContentViewMargins(NSSize::ZERO);
+        header_bar.addSubview(&divider);
 
         let select_button = self.make_button(
             mtm,
@@ -2744,7 +2834,9 @@ impl AppDelegate {
         select_button.setBordered(false);
         select_button.setAlignment(NSTextAlignment::Left);
         select_button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        let title_font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
+        let title_font = unsafe {
+            NSFont::systemFontOfSize_weight(theme::CONTROL_TEXT_SIZE, NSFontWeightMedium)
+        };
         select_button.setFont(Some(&title_font));
         select_button.setToolTip(Some(ns_string!("Selecionar esta conta na grade")));
         header_bar.addSubview(&select_button);
@@ -2754,20 +2846,32 @@ impl AppDelegate {
             mtm,
             &shortcut_text,
             NSRect::new(NSPoint::new(190.0, 5.0), NSSize::new(28.0, 18.0)),
-            &NSFont::systemFontOfSize(10.5),
-            &NSColor::secondaryLabelColor(),
+            &*unsafe {
+                NSFont::monospacedDigitSystemFontOfSize_weight(
+                    theme::SMALL_TEXT_SIZE,
+                    NSFontWeightMedium,
+                )
+            },
+            &theme::KEYCAP_TEXT.color(),
         );
         shortcut_label.setAlignment(NSTextAlignment::Right);
         header_bar.addSubview(&shortcut_label);
 
-        let focus_button = self.make_button(
+        let focus_button = self.make_chrome_button(
             mtm,
-            "Focar",
+            "",
             NSRect::new(NSPoint::new(224.0, 3.0), NSSize::new(66.0, 22.0)),
+            ButtonStyle::Borderless,
             sel!(focusGridTile:),
             slot_index as isize,
         );
-        focus_button.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        focus_button.set_symbol(
+            "arrow.up.left.and.arrow.down.right",
+            "Focar conta",
+            13.0,
+            unsafe { NSFontWeightRegular },
+        );
+        focus_button.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
         focus_button.setToolTip(Some(ns_string!("Abrir esta conta em visão de foco")));
         header_bar.addSubview(&focus_button);
 
@@ -2776,9 +2880,10 @@ impl AppDelegate {
         GridTileControls {
             container,
             header_bar,
+            divider,
             select_button,
             shortcut_label,
-            focus_button,
+            focus_button: Retained::into_super(focus_button),
         }
     }
 
@@ -2797,7 +2902,7 @@ impl AppDelegate {
                 NSPoint::new(card_x, card_y),
                 NSSize::new(NEW_TAB_CARD_WIDTH, NEW_TAB_CARD_HEIGHT),
             ),
-            &NSColor::controlBackgroundColor(),
+            &theme::WINDOW.color(),
             12.0,
         );
         card.setBorderWidth(1.0);
@@ -2895,29 +3000,33 @@ impl AppDelegate {
         error_box.addSubview(&error_label);
         card.addSubview(&error_box);
 
-        let submit_button = self.make_button(
+        let submit_button = self.make_chrome_button(
             mtm,
             "Abrir jogo",
             NSRect::new(
                 NSPoint::new(NEW_TAB_CARD_WIDTH - 134.0, 20.0),
-                NSSize::new(110.0, 32.0),
+                NSSize::new(110.0, theme::CONTROL_HEIGHT),
             ),
+            ButtonStyle::Primary,
             sel!(submitNewTab:),
             -1,
         );
+        submit_button.set_title_color(theme::ON_ACCENT);
         submit_button.setKeyEquivalent(ns_string!("\r"));
         card.addSubview(&submit_button);
 
-        let cancel_button = self.make_button(
+        let cancel_button = self.make_chrome_button(
             mtm,
             "Cancelar",
             NSRect::new(
                 NSPoint::new(NEW_TAB_CARD_WIDTH - 240.0, 20.0),
-                NSSize::new(96.0, 32.0),
+                NSSize::new(96.0, theme::CONTROL_HEIGHT),
             ),
+            ButtonStyle::Bordered,
             sel!(cancelNewTab:),
             -1,
         );
+        cancel_button.set_title_color(theme::TEXT);
         cancel_button.setKeyEquivalent(ns_string!("\u{1b}"));
         card.addSubview(&cancel_button);
 
@@ -2940,8 +3049,8 @@ impl AppDelegate {
             account_name_field,
             error_box,
             error_label,
-            cancel_button,
-            submit_button,
+            cancel_button: Retained::into_super(cancel_button),
+            submit_button: Retained::into_super(submit_button),
         }
     }
 
@@ -3957,6 +4066,39 @@ impl AppDelegate {
                 }
             }
         }
+    }
+
+    fn invalidate_chrome(&self) {
+        if let Some(root) = self
+            .ivars()
+            .window
+            .get()
+            .and_then(|window| window.contentView())
+        {
+            theme::invalidate_controls(&root);
+        }
+    }
+
+    fn make_chrome_button(
+        &self,
+        mtm: MainThreadMarker,
+        title: &str,
+        frame: NSRect,
+        style: ButtonStyle,
+        action: objc2::runtime::Sel,
+        tag: isize,
+    ) -> Retained<theme::Button> {
+        let button = theme::Button::new(mtm, frame, style);
+        button.setTitle(&NSString::from_str(title));
+        button.setFont(Some(&*unsafe {
+            NSFont::systemFontOfSize_weight(theme::CONTROL_TEXT_SIZE, NSFontWeightMedium)
+        }));
+        button.setTag(tag);
+        unsafe {
+            button.setTarget(Some(self));
+            button.setAction(Some(action));
+        }
+        button
     }
 
     fn make_button(
@@ -5813,7 +5955,9 @@ impl AppDelegate {
         let mut cards = Vec::new();
         if let Some(snap) = &snapshot {
             let name_font = unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightSemibold) };
-            let status_font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
+            let status_font = unsafe {
+                NSFont::systemFontOfSize_weight(theme::CONTROL_TEXT_SIZE, NSFontWeightMedium)
+            };
             let text_w = (inner_w - 190.0).max(220.0);
             for (index, game) in snap.catalog.games.iter().enumerate() {
                 let notes_lines = estimate_wrapped_lines(&game.compatibility.notes, text_w, 4);
@@ -6537,82 +6681,31 @@ impl AppDelegate {
         };
 
         if let Some(sidebar) = self.ivars().sidebar_controls.get() {
-            let active_font =
-                unsafe { NSFont::systemFontOfSize_weight(12.0, NSFontWeightSemibold) };
-            let inactive_font = NSFont::systemFontOfSize(12.0);
-            if mode == ViewMode::Focus {
-                sidebar.focus_mode_button.setFont(Some(&active_font));
-                sidebar
-                    .focus_mode_button
-                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
-                sidebar.grid_mode_button.setFont(Some(&inactive_font));
-                sidebar
-                    .grid_mode_button
-                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-            } else {
-                sidebar.focus_mode_button.setFont(Some(&inactive_font));
-                sidebar
-                    .focus_mode_button
-                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-                sidebar.grid_mode_button.setFont(Some(&active_font));
-                sidebar
-                    .grid_mode_button
-                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
-            }
-
-            let history_title = if attention_count > 0 {
-                format!("Histórico · ⚠ {attention_count} atenção")
-            } else if reconnecting_count > 0 {
-                format!("Histórico · ↻ {reconnecting_count} reconectando")
-            } else {
-                "Histórico de sessões".to_string()
-            };
+            let selected = if mode == ViewMode::Focus { 0 } else { 1 };
+            sidebar.mode_control.update_selection(selected);
             sidebar
                 .history_button
-                .setTitle(&NSString::from_str(&history_title));
-            if self.ivars().showing_live_panel.get() {
-                sidebar.live_button.setFont(Some(&active_font));
+                .set_panel_state(showing_history, attention_count);
+            if reconnecting_count > 0 && attention_count == 0 {
+                let help = format!("{reconnecting_count} sessões reconectando. Comando Y.");
                 sidebar
-                    .live_button
-                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
+                    .history_button
+                    .setAccessibilityHelp(Some(&NSString::from_str(&help)));
+                sidebar
+                    .history_button
+                    .setToolTip(Some(&NSString::from_str(&help)));
             } else {
-                sidebar.live_button.setFont(Some(&inactive_font));
                 sidebar
-                    .live_button
-                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                    .history_button
+                    .setAccessibilityHelp(Some(ns_string!("Comando Y")));
+                sidebar.history_button.setToolTip(Some(ns_string!(
+                    "Ver estado das sessões e histórico local (⌘Y)"
+                )));
             }
-            if showing_history {
-                sidebar.history_button.setFont(Some(&active_font));
-                sidebar
-                    .history_button
-                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
-            } else if attention_count > 0 {
-                sidebar.history_button.setFont(Some(&active_font));
-                sidebar
-                    .history_button
-                    .setContentTintColor(Some(&NSColor::systemRedColor()));
-            } else if reconnecting_count > 0 {
-                sidebar.history_button.setFont(Some(&active_font));
-                sidebar
-                    .history_button
-                    .setContentTintColor(Some(&NSColor::systemOrangeColor()));
-            } else {
-                sidebar.history_button.setFont(Some(&inactive_font));
-                sidebar
-                    .history_button
-                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-            }
-            if showing_catalog {
-                sidebar.catalog_button.setFont(Some(&active_font));
-                sidebar
-                    .catalog_button
-                    .setContentTintColor(Some(&NSColor::controlAccentColor()));
-            } else {
-                sidebar.catalog_button.setFont(Some(&inactive_font));
-                sidebar
-                    .catalog_button
-                    .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-            }
+            sidebar.catalog_button.set_panel_state(showing_catalog, 0);
+            sidebar
+                .live_button
+                .set_panel_state(self.ivars().showing_live_panel.get(), 0);
         }
 
         if let Some(menus) = self.ivars().menu_controls.get() {
@@ -6732,11 +6825,10 @@ impl AppDelegate {
 
         let mut account_ids = Vec::new();
         let mut group_ids = Vec::new();
+        let mut selected_plates = Vec::new();
         let mut sidebar_focus_buttons: Vec<Retained<NSButton>> = Vec::new();
 
         let grid_slots = select_grid_account_ids(&active_accounts, selected_id);
-        let is_grid = self.ivars().overlay.get() == MainOverlay::None
-            && self.ivars().view_mode.get() == ViewMode::Grid;
 
         let scroll_bounds = sidebar.scroll_view.bounds();
         let doc_width = scroll_bounds.size.width.max(SIDEBAR_WIDTH);
@@ -6755,11 +6847,17 @@ impl AppDelegate {
             let banner = make_custom_box(
                 mtm,
                 NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, banner_h)),
-                &NSColor::systemOrangeColor().colorWithAlphaComponent(0.16),
+                &theme::STATUS_WARN_TEXT
+                    .color()
+                    .colorWithAlphaComponent(0.16),
                 8.0,
             );
             banner.setBorderWidth(1.0);
-            banner.setBorderColor(&NSColor::systemOrangeColor().colorWithAlphaComponent(0.55));
+            banner.setBorderColor(
+                &theme::STATUS_WARN_TEXT
+                    .color()
+                    .colorWithAlphaComponent(0.55),
+            );
 
             let label = make_wrapping_label(
                 mtm,
@@ -6769,7 +6867,7 @@ impl AppDelegate {
                     NSSize::new(inner_w - 34.0, banner_h - 14.0),
                 ),
                 &NSFont::systemFontOfSize(11.0),
-                &NSColor::labelColor(),
+                &theme::TEXT.color(),
             );
             banner.addSubview(&label);
 
@@ -6794,7 +6892,7 @@ impl AppDelegate {
                 "Nenhum jogo aberto ainda.\n\nClique em + acima ou pressione ⌘T para abrir uma URL HTTPS em um perfil isolado.",
                 NSRect::new(NSPoint::new(16.0, y + 18.0), NSSize::new(doc_width - 32.0, 96.0)),
                 &NSFont::systemFontOfSize(12.0),
-                &NSColor::secondaryLabelColor(),
+                &theme::TEXT_SECONDARY.color(),
             );
             doc_view.addSubview(&empty_label);
             y += 124.0;
@@ -6805,9 +6903,14 @@ impl AppDelegate {
                 None
             };
 
-            let group_font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightSemibold) };
-            let badge_font =
-                unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightMedium) };
+            let group_font =
+                unsafe { NSFont::systemFontOfSize_weight(theme::NAME_SIZE, NSFontWeightSemibold) };
+            let badge_font = unsafe {
+                NSFont::monospacedDigitSystemFontOfSize_weight(
+                    theme::SMALL_TEXT_SIZE,
+                    NSFontWeightMedium,
+                )
+            };
 
             for group_view in &groups {
                 let group_idx = group_ids.len() as isize;
@@ -6815,18 +6918,41 @@ impl AppDelegate {
 
                 // Cabeçalho do grupo de jogo
                 let header_h = 38.0;
-                let group_header = NSView::initWithFrame(
-                    NSView::alloc(mtm),
+                let group_selected = group_view
+                    .accounts
+                    .iter()
+                    .any(|account| Some(account.id) == active_view_account);
+                let fill = if group_selected {
+                    theme::GROUP_SELECTED.color()
+                } else {
+                    NSColor::clearColor()
+                };
+                let group_header = make_custom_box(
+                    mtm,
                     NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, header_h)),
+                    &fill,
+                    theme::ROW_RADIUS,
                 );
-
+                group_header.setContentViewMargins(NSSize::ZERO);
+                let group_title = if group_selected {
+                    format!("✓ {}", group_view.group.name)
+                } else {
+                    group_view.group.name.clone()
+                };
+                if group_selected {
+                    apply_plate_contrast(&group_header);
+                    selected_plates.push(group_header.clone());
+                }
                 let group_name_label = make_label(
                     mtm,
-                    &group_view.group.name,
+                    &group_title,
                     NSRect::new(NSPoint::new(4.0, 2.0), NSSize::new(inner_w - 76.0, 18.0)),
                     &group_font,
-                    &NSColor::labelColor(),
+                    &theme::TEXT.color(),
                 );
+                group_name_label
+                    .setAccessibilityLabel(Some(&NSString::from_str(&group_view.group.name)));
+                group_name_label.setAccessibilitySelected(group_selected);
                 group_name_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 group_header.addSubview(&group_name_label);
 
@@ -6835,7 +6961,7 @@ impl AppDelegate {
                     &group_view.group.group_key,
                     NSRect::new(NSPoint::new(4.0, 19.0), NSSize::new(inner_w - 76.0, 15.0)),
                     &NSFont::systemFontOfSize(10.5),
-                    &NSColor::secondaryLabelColor(),
+                    &theme::TEXT_SECONDARY.color(),
                 );
                 origin_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 group_header.addSubview(&origin_label);
@@ -6846,9 +6972,9 @@ impl AppDelegate {
                     group_view.active_count, group_view.max_concurrent_sessions
                 );
                 let badge_color = if at_limit {
-                    NSColor::systemOrangeColor()
+                    theme::STATUS_WARN_TEXT.color()
                 } else {
-                    NSColor::secondaryLabelColor()
+                    theme::TEXT_SECONDARY.color()
                 };
                 let badge_label = make_label(
                     mtm,
@@ -6860,16 +6986,19 @@ impl AppDelegate {
                 badge_label.setAlignment(NSTextAlignment::Right);
                 group_header.addSubview(&badge_label);
 
-                let group_add_btn = self.make_button(
+                let group_add_btn = self.make_chrome_button(
                     mtm,
-                    "+",
+                    "",
                     NSRect::new(NSPoint::new(inner_w - 26.0, 7.0), NSSize::new(24.0, 22.0)),
+                    ButtonStyle::Borderless,
                     sel!(openNewTabForGroup:),
                     group_idx,
                 );
-                group_add_btn.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
                 let tip = format!("Adicionar conta em {}", group_view.group.name);
+                group_add_btn.set_symbol("plus", &tip, 12.0, unsafe { NSFontWeightMedium });
+                group_add_btn.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
                 group_add_btn.setToolTip(Some(&NSString::from_str(&tip)));
+                group_add_btn.setHidden(at_limit);
                 group_header.addSubview(&group_add_btn);
 
                 doc_view.addSubview(&group_header);
@@ -6882,22 +7011,13 @@ impl AppDelegate {
 
                     let is_selected = active_view_account == Some(account.id);
                     let slot_pos = grid_slots.iter().position(|id| *id == account.id);
-                    let in_visible_grid = is_grid && slot_pos.is_some();
                     let health = self.ivars().recovery.borrow().health_snapshot(account.id);
 
                     let row_h = 32.0;
-                    let fill = if health.needs_attention {
-                        NSColor::systemRedColor().colorWithAlphaComponent(0.14)
-                    } else if health.is_reconnecting {
-                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.14)
-                    } else if is_selected {
-                        NSColor::controlAccentColor().colorWithAlphaComponent(0.18)
-                    } else if in_visible_grid {
-                        NSColor::controlAccentColor().colorWithAlphaComponent(0.08)
-                    } else if account.is_active {
-                        NSColor::controlBackgroundColor().colorWithAlphaComponent(0.45)
+                    let fill = if is_selected {
+                        theme::PLATE.color()
                     } else {
-                        NSColor::controlBackgroundColor().colorWithAlphaComponent(0.18)
+                        NSColor::clearColor()
                     };
                     let row_box = make_custom_box(
                         mtm,
@@ -6906,31 +7026,17 @@ impl AppDelegate {
                             NSSize::new(inner_w - 4.0, row_h),
                         ),
                         &fill,
-                        6.0,
+                        theme::ROW_RADIUS,
                     );
-                    if health.needs_attention {
-                        row_box.setBorderWidth(1.0);
-                        row_box.setBorderColor(
-                            &NSColor::systemRedColor().colorWithAlphaComponent(0.6),
-                        );
-                    } else if health.is_reconnecting {
-                        row_box.setBorderWidth(1.0);
-                        row_box.setBorderColor(
-                            &NSColor::systemOrangeColor().colorWithAlphaComponent(0.6),
-                        );
-                    } else if is_selected {
-                        row_box.setBorderWidth(1.0);
-                        row_box.setBorderColor(
-                            &NSColor::controlAccentColor().colorWithAlphaComponent(0.55),
-                        );
-                    } else if in_visible_grid {
-                        row_box.setBorderWidth(1.0);
-                        row_box.setBorderColor(&NSColor::separatorColor());
+                    row_box.setContentViewMargins(NSSize::ZERO);
+                    if is_selected {
+                        apply_plate_contrast(&row_box);
+                        selected_plates.push(row_box.clone());
                     }
 
                     let row_w = inner_w - 4.0;
                     let btn_w = row_w - 80.0;
-                    let prefix = health_prefix(&health.state, account.is_active);
+                    let prefix = if is_selected { "✓ " } else { "" };
                     let suffix = if !account.is_active {
                         " (encerrada)".to_string()
                     } else {
@@ -6951,30 +7057,44 @@ impl AppDelegate {
                             _ => String::new(),
                         }
                     };
-                    let title = format!("{prefix} {}{suffix}", account.account_name);
+                    let title = format!("{prefix}{}{suffix}", account.account_name);
 
-                    let select_btn = self.make_button(
+                    let select_btn = self.make_chrome_button(
                         mtm,
                         &title,
                         NSRect::new(NSPoint::new(6.0, 4.0), NSSize::new(btn_w, 24.0)),
+                        ButtonStyle::Borderless,
                         sel!(selectAccountFromSidebar:),
                         acc_idx,
                     );
-                    select_btn.setBordered(false);
                     select_btn.setAlignment(NSTextAlignment::Left);
                     select_btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-                    if is_selected {
-                        select_btn.setFont(Some(&group_font));
+                    let font = if is_selected {
+                        group_font.clone()
                     } else {
-                        select_btn.setFont(Some(&NSFont::systemFontOfSize(12.5)));
-                    }
-                    if !account.is_active {
-                        select_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-                    } else if health.needs_attention {
-                        select_btn.setContentTintColor(Some(&NSColor::systemRedColor()));
+                        NSFont::systemFontOfSize(theme::NAME_SIZE)
+                    };
+                    select_btn.setFont(Some(&font));
+                    let color = if health.needs_attention {
+                        theme::STATUS_BAD_TEXT
                     } else if health.is_reconnecting {
-                        select_btn.setContentTintColor(Some(&NSColor::systemOrangeColor()));
-                    }
+                        theme::STATUS_WARN_TEXT
+                    } else if account.is_active {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
+                    select_btn.set_title_color(color);
+                    theme::set_session_symbol(&select_btn, &health.state);
+                    select_btn
+                        .setAccessibilityLabel(Some(&NSString::from_str(&account.account_name)));
+                    let slot = slot_pos
+                        .map(|slot| format!(", atalho Comando {}", slot + 1))
+                        .unwrap_or_default();
+                    let description = format!("{}{slot}", health.display_label);
+                    select_btn
+                        .setAccessibilityValueDescription(Some(&NSString::from_str(&description)));
+                    select_btn.setAccessibilitySelected(is_selected);
                     let short_uuid = &account.data_store_uuid.simple().to_string()[..8];
                     let acc_tip = if let Some(reason) = health.state.reason() {
                         format!(
@@ -6989,18 +7109,20 @@ impl AppDelegate {
                     };
                     select_btn.setToolTip(Some(&NSString::from_str(&acc_tip)));
                     row_box.addSubview(&select_btn);
-                    sidebar_focus_buttons.push(select_btn);
+                    sidebar_focus_buttons.push(Retained::into_super(select_btn));
 
                     let has_login = self.account_has_login(account.id);
-                    let login_btn = self.make_button(
+                    let login_btn = self.make_chrome_button(
                         mtm,
-                        "🔑",
+                        "",
                         NSRect::new(NSPoint::new(row_w - 74.0, 5.0), NSSize::new(22.0, 22.0)),
+                        ButtonStyle::Borderless,
                         sel!(openLoginFromSidebar:),
                         acc_idx,
                     );
-                    login_btn.setBordered(false);
-                    login_btn.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                    let login_label = format!("Abrir cofre de {}", account.account_name);
+                    login_btn.set_symbol("key", &login_label, 12.0, unsafe { NSFontWeightRegular });
+                    login_btn.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
                     login_btn.setAlphaValue(if has_login { 1.0 } else { 0.35 });
                     login_btn.setToolTip(Some(if has_login {
                         ns_string!("Login salvo no cofre — consultar, editar ou excluir")
@@ -7019,23 +7141,32 @@ impl AppDelegate {
                                     NSPoint::new(row_w - 50.0, 7.0),
                                     NSSize::new(24.0, 16.0),
                                 ),
-                                &NSFont::systemFontOfSize(10.0),
-                                &NSColor::secondaryLabelColor(),
+                                &badge_font,
+                                &if is_selected {
+                                    theme::ACCENT_TEXT
+                                } else {
+                                    theme::KEYCAP_TEXT
+                                }
+                                .color(),
                             );
                             hint_label.setAlignment(NSTextAlignment::Right);
                             row_box.addSubview(&hint_label);
                         }
 
-                        let close_btn = self.make_button(
+                        let close_btn = self.make_chrome_button(
                             mtm,
-                            "×",
+                            "",
                             NSRect::new(NSPoint::new(row_w - 24.0, 5.0), NSSize::new(20.0, 22.0)),
+                            ButtonStyle::Borderless,
                             sel!(closeSessionFromSidebar:),
                             acc_idx,
                         );
-                        close_btn.setBordered(false);
-                        close_btn.setFont(Some(&NSFont::systemFontOfSize(14.0)));
-                        close_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                        let close_label = format!("Encerrar sessão de {}", account.account_name);
+                        close_btn.set_symbol("xmark", &close_label, 9.0, unsafe {
+                            NSFontWeightSemibold
+                        });
+                        close_btn.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+                        close_btn.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas W")));
                         close_btn
                             .setToolTip(Some(ns_string!("Encerrar sessão (mantém perfil salvo)")));
                         row_box.addSubview(&close_btn);
@@ -7062,7 +7193,7 @@ impl AppDelegate {
                         );
                         del_btn.setBordered(false);
                         del_btn.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-                        del_btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                        del_btn.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
                         del_btn.setToolTip(Some(ns_string!("Remover perfil permanentemente")));
                         row_box.addSubview(&del_btn);
                     }
@@ -7086,18 +7217,18 @@ impl AppDelegate {
         unsafe {
             sidebar
                 .add_button
-                .setNextKeyView(Some(&sidebar.focus_mode_button));
+                .setNextKeyView(Some(&sidebar.mode_control));
             sidebar
-                .focus_mode_button
-                .setNextKeyView(Some(&sidebar.grid_mode_button));
-            sidebar
-                .grid_mode_button
+                .mode_control
                 .setNextKeyView(Some(&sidebar.history_button));
             sidebar
                 .history_button
                 .setNextKeyView(Some(&sidebar.catalog_button));
+            sidebar
+                .catalog_button
+                .setNextKeyView(Some(&sidebar.live_button));
             if let Some(first_btn) = sidebar_focus_buttons.first() {
-                sidebar.catalog_button.setNextKeyView(Some(first_btn));
+                sidebar.live_button.setNextKeyView(Some(first_btn));
                 for pair in sidebar_focus_buttons.windows(2) {
                     pair[0].setNextKeyView(Some(&pair[1]));
                 }
@@ -7106,11 +7237,12 @@ impl AppDelegate {
                 }
             } else {
                 sidebar
-                    .catalog_button
+                    .live_button
                     .setNextKeyView(Some(&sidebar.add_button));
             }
         }
 
+        *sidebar.selected_plates.borrow_mut() = selected_plates;
         *self.ivars().sidebar_account_ids.borrow_mut() = account_ids;
         *self.ivars().sidebar_group_ids.borrow_mut() = group_ids;
     }
@@ -7336,23 +7468,28 @@ impl AppDelegate {
                         tile.container.setFrame(tile_ns_rect);
                         tile.container.setHidden(!window_is_visible);
 
-                        if health.needs_attention {
-                            tile.container.setBorderWidth(1.5);
-                            tile.container.setBorderColor(&NSColor::systemRedColor());
-                        } else if health.is_reconnecting {
-                            tile.container.setBorderWidth(1.5);
-                            tile.container.setBorderColor(&NSColor::systemOrangeColor());
-                        } else if is_selected {
-                            tile.container.setBorderWidth(1.5);
-                            tile.container
-                                .setBorderColor(&NSColor::controlAccentColor());
+                        if is_selected {
+                            tile.container.setBorderWidth(theme::FOCUS_WIDTH);
+                            tile.container.setBorderColor(&theme::ACCENT.color());
                         } else {
-                            tile.container.setBorderWidth(1.0);
-                            tile.container.setBorderColor(&NSColor::separatorColor());
+                            tile.container.setBorderWidth(GRID_TILE_BORDER_INSET);
+                            tile.container.setBorderColor(&theme::TILE_BORDER.border());
                         }
+                        tile.shortcut_label.setTextColor(Some(
+                            &if is_selected {
+                                theme::ACCENT_TEXT
+                            } else {
+                                theme::KEYCAP_TEXT
+                            }
+                            .color(),
+                        ));
 
-                        let tile_w = geom.tile_frame.width;
-                        let tile_h = geom.tile_frame.height;
+                        let header_bounds = tile
+                            .container
+                            .contentView()
+                            .map_or(tile.container.bounds(), |view| view.bounds());
+                        let tile_w = header_bounds.size.width;
+                        let tile_h = header_bounds.size.height;
                         tile.header_bar.setFrame(NSRect::new(
                             NSPoint::new(0.0, (tile_h - GRID_TILE_HEADER_HEIGHT).max(0.0)),
                             NSSize::new(tile_w, GRID_TILE_HEADER_HEIGHT),
@@ -7374,7 +7511,7 @@ impl AppDelegate {
                             NSSize::new(focus_w, 22.0),
                         ));
 
-                        let prefix = health_prefix(&health.state, true);
+                        let mark = if is_selected { "✓ " } else { "" };
                         let status_tag = match &health.state {
                             SessionHealthState::Reconnecting {
                                 attempt,
@@ -7396,17 +7533,38 @@ impl AppDelegate {
                                 .get(&acc.group_id)
                                 .map(String::as_str)
                                 .unwrap_or("Jogo");
-                            format!("{prefix} {game_name} · {}{status_tag}", acc.account_name)
+                            format!("{mark}{game_name} · {}{status_tag}", acc.account_name)
                         } else {
-                            format!("{prefix} Conta {}{status_tag}", slot_idx + 1)
+                            format!("{mark}Conta {}{status_tag}", slot_idx + 1)
                         };
                         tile.select_button.setTitle(&NSString::from_str(&label));
+                        theme::set_session_symbol(&tile.select_button, &health.state);
+                        if let Some(account) = accounts_by_id.get(&acc_id) {
+                            let focus_label = format!("Focar {}", account.account_name);
+                            tile.focus_button
+                                .setAccessibilityLabel(Some(&NSString::from_str(&focus_label)));
+                        }
+                        tile.select_button.setAccessibilityValueDescription(Some(
+                            &NSString::from_str(&health.display_label),
+                        ));
+                        tile.select_button.setAccessibilitySelected(is_selected);
                         let title_font = if is_selected {
-                            unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightSemibold) }
+                            unsafe {
+                                NSFont::systemFontOfSize_weight(
+                                    theme::CONTROL_TEXT_SIZE,
+                                    NSFontWeightSemibold,
+                                )
+                            }
                         } else {
-                            unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) }
+                            unsafe {
+                                NSFont::systemFontOfSize_weight(
+                                    theme::CONTROL_TEXT_SIZE,
+                                    NSFontWeightMedium,
+                                )
+                            }
                         };
                         tile.select_button.setFont(Some(&title_font));
+                        theme::title_color(&tile.select_button, theme::TEXT);
 
                         if let Some(entry) = webviews.get(&acc_id) {
                             entry.webview.setFrame(to_ns_rect(geom.webview_frame));
@@ -7429,8 +7587,11 @@ impl AppDelegate {
             return;
         };
         let root = root_view.bounds();
-        let main_x = SIDEBAR_WIDTH + 1.0;
+        let main_x = SIDEBAR_WIDTH + theme::DIVIDER_WIDTH;
         let available = (root.size.width - main_x).max(200.0);
+        if let Some(sidebar) = self.ivars().sidebar_controls.get() {
+            sidebar.mode_control.update_available_width(available);
+        }
         let height = root.size.height;
         let panel_width = if self.ivars().showing_live_panel.get() {
             live_panel_width(available)
@@ -7784,11 +7945,11 @@ impl AppDelegate {
             if matches_view(&sb.add_button) {
                 return "sidebar_add_button".to_string();
             }
-            if matches_view(&sb.focus_mode_button) {
-                return "sidebar_focus_button".to_string();
+            if matches_view(&sb.mode_control) {
+                return "sidebar_mode_control".to_string();
             }
-            if matches_view(&sb.grid_mode_button) {
-                return "sidebar_grid_button".to_string();
+            if matches_view(&sb.live_button) {
+                return "sidebar_live_button".to_string();
             }
             if matches_view(&sb.history_button) {
                 return "sidebar_history_button".to_string();
@@ -8938,6 +9099,14 @@ fn copy_secret_to_pasteboard(secret: &str) -> NSInteger {
         );
     }
     pasteboard.changeCount()
+}
+
+fn apply_plate_contrast(plate: &NSBox) {
+    let increased = theme::increased_contrast();
+    plate.setBorderWidth(if increased { 1.0 } else { 0.0 });
+    if increased {
+        plate.setBorderColor(&theme::ICON_TERTIARY.color());
+    }
 }
 
 fn make_custom_box(
