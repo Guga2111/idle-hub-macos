@@ -130,7 +130,13 @@ class IdleHubProcess:
             stderr=subprocess.PIPE,
             text=True,
         )
-        wait_for_control(self.sock_path, timeout=25.0)
+        try:
+            wait_for_control(self.sock_path, timeout=25.0)
+        except BaseException:
+            # `__exit__` não roda quando `__enter__` falha: sem isto, o app fica preso.
+            self.proc.kill()
+            self.proc.wait(timeout=5.0)
+            raise
         return self
 
     def raw_cmd(self, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:

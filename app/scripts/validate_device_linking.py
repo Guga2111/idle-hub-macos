@@ -355,6 +355,9 @@ class IdleHubApp:
             self.hub_url,
             "--keychain-service",
             self.keychain_service,
+            # Cofre de logins só de teste: não consulta o cofre real nem pede acesso às Chaves.
+            "--login-vault-service",
+            f"{self.keychain_service}-login",
             "--device-name",
             self.device_name,
             "--scheduling-policy",
@@ -679,7 +682,9 @@ def run_validation(
                     ).fetchall()
                 )
             assert_true(
-                tables == ["account_profiles", "app_state", "game_groups", "session_events"],
+                # `catalog_snapshot` guarda o catálogo publicado pelo hub (#catálogo), não dados de jogo.
+        tables
+        == ["account_profiles", "app_state", "catalog_snapshot", "game_groups", "session_events"],
                 f"tabelas SQLite inesperadas: {tables}",
             )
             raw_sqlite_bytes = db_path.read_bytes()

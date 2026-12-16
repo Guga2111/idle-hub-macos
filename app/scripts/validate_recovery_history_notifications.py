@@ -46,6 +46,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+TEST_KEYCHAIN_SERVICE = "com.idlehub.macos.recovery263-test"
+TEST_LOGIN_VAULT_SERVICE = "com.idlehub.macos.recovery263-test-login"
+
 
 def assert_true(cond: bool, message: str) -> None:
     if not cond:
@@ -325,6 +328,15 @@ class IdleHubProcess:
             "visible",
             "--reconnect-backoff-ms",
             self.backoff_csv,
+            # Estado isolado: serviços de Keychain só de teste (sem ler o vínculo real nem pedir
+            # acesso às Chaves), sem a etapa de vínculo e com o hub inalcançável.
+            "--keychain-service",
+            TEST_KEYCHAIN_SERVICE,
+            "--login-vault-service",
+            TEST_LOGIN_VAULT_SERVICE,
+            "--skip-activation-for-testing",
+            "--hub-url",
+            "http://127.0.0.1:9",
         ]
         if self.trust_loopback_tls:
             cmd.append("--trust-loopback-tls-for-testing")
@@ -334,7 +346,13 @@ class IdleHubProcess:
             stderr=subprocess.PIPE,
             text=True,
         )
-        wait_for_control(self.sock_path, timeout=25.0)
+        try:
+            wait_for_control(self.sock_path, timeout=25.0)
+        except BaseException:
+            # `__exit__` não roda quando `__enter__` falha: sem isto, o app fica preso.
+            self.proc.kill()
+            self.proc.wait(timeout=5.0)
+            raise
         return self
 
     def raw_cmd(self, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
@@ -1069,7 +1087,9 @@ def run_validation(binary: Path) -> dict[str, Any]:
         ev_count_sql = conn.execute("SELECT COUNT(*) FROM session_events").fetchone()[0]
         conn.close()
         assert_true(
-            tables == ["account_profiles", "app_state", "game_groups", "session_events"],
+            # `catalog_snapshot` guarda o catálogo publicado pelo hub (#catálogo), não dados de jogo.
+        tables
+        == ["account_profiles", "app_state", "catalog_snapshot", "game_groups", "session_events"],
             f"Tabelas SQLite inesperadas: {tables}",
         )
         assert_true(
