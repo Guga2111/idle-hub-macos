@@ -7,7 +7,7 @@ DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$DIR/proposta"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-swiftc -O "$DIR/ferramentas/snapshot.swift" -o "$WORK/snapshot"
+swiftc -O -module-cache-path "$WORK/module-cache" "$DIR/ferramentas/snapshot.swift" -o "$WORK/snapshot"
 mkdir -p "$OUT"
 
 URL="file://$DIR/fonte/mockup.html"
@@ -53,5 +53,9 @@ add "a5-vazio-larga-anotada-claro.png" 1636 860 "s=vazio&sb=expandida&$LARGA&t=c
 add "b1-sidebar-antes-depois.png" 1240 640 "s=antes-depois"
 add "b2-sidebar-anatomia-claro.png" 840 700 "s=anatomia&sel=ev1&t=claro"
 add "b3-sidebar-anatomia-escuro.png" 840 700 "s=anatomia&sel=ev1&t=escuro"
+
+# Folha de estados (#273): componente × estado e sessão × superfície, nos valores de tokens.json.
+add "c1-estados-componentes-claro.png" 1740 1100 "s=estados&t=claro"
+add "c2-estados-componentes-escuro.png" 1740 1100 "s=estados&t=escuro"
 
 "$WORK/snapshot" 2 "${JOBS[@]}"
