@@ -301,6 +301,8 @@ pub const TILE_FOCUS_TARGET: f64 = 28.0;
 pub const TILE_MIN_GAME_WIDTH: f64 = 40.0;
 /// Abaixo disso a etiqueta de estado sai da linha; o estado continua no ponto e no valor acessível.
 pub const TILE_MIN_NAME_WIDTH: f64 = 60.0;
+/// A leitura de RAM só entra no cabeçalho de quadros com esta largura ou mais (#273 § 8.7).
+pub const TILE_RAM_MIN_TILE_WIDTH: f64 = 300.0;
 
 /// Larguras naturais do conteúdo do cabeçalho de um quadro.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -308,6 +310,9 @@ pub struct TileHeaderContent {
     pub has_shortcut: bool,
     /// Largura da etiqueta de estado (`2/3`, `Login`, `Atenção`), se houver.
     pub tag_width: Option<f64>,
+    /// Largura da leitura de RAM; `None` em quadros com menos de
+    /// [`TILE_RAM_MIN_TILE_WIDTH`].
+    pub ram_width: Option<f64>,
     pub name_width: f64,
     pub game_width: f64,
 }
@@ -322,6 +327,7 @@ pub struct TileHeaderLayout {
     pub name: Option<RectF>,
     pub game: Option<RectF>,
     pub tag: Option<RectF>,
+    pub ram: Option<RectF>,
     /// Alvo de seleção: todo o cabeçalho à esquerda do ⤢.
     pub select_target: RectF,
     pub focus_target: RectF,
@@ -340,15 +346,18 @@ impl TileHeaderLayout {
         parts.extend(self.shortcut.map(|r| ("shortcut", r)));
         parts.extend(self.game.map(|r| ("game", r)));
         parts.extend(self.tag.map(|r| ("tag", r)));
+        parts.extend(self.ram.map(|r| ("ram", r)));
         parts
     }
 }
 
 /// Distribui o cabeçalho do quadro da esquerda para a direita:
-/// estado · ✓ · ⌘N · monograma · conta · jogo … etiqueta · ⤢.
+/// estado · ✓ · ⌘N · monograma · conta · jogo … etiqueta · RAM · ⤢.
 ///
 /// Estado, ✓, ⌘N, monograma e ⤢ têm lugar fixo; só a conta e o jogo encolhem,
-/// e o jogo sai antes da conta. Nenhuma peça se sobrepõe a outra nem sai do cabeçalho.
+/// e o jogo sai antes da conta. A etiqueta e a RAM só entram se a conta mantiver
+/// [`TILE_MIN_NAME_WIDTH`]; sem espaço para as duas, a RAM sai primeiro (o estado também
+/// está no ponto). Nenhuma peça se sobrepõe a outra nem sai do cabeçalho.
 pub fn compute_tile_header_layout(
     width: f64,
     height: f64,
@@ -381,13 +390,27 @@ pub fn compute_tile_header_layout(
         rect
     });
 
-    let text_right = fixed_limit;
-    let tag = content.tag_width.and_then(|tag_w| {
-        let tag_x = text_right - tag_w;
-        (tag_x - TILE_HEADER_GAP - x >= TILE_MIN_NAME_WIDTH)
-            .then(|| centered(tag_x, tag_w, TILE_LABEL_HEIGHT))
+    let leaves_name = |right: f64| right - TILE_HEADER_GAP - x >= TILE_MIN_NAME_WIDTH;
+    let tag_w = content
+        .tag_width
+        .filter(|tag_w| leaves_name(fixed_limit - tag_w));
+    let tag_room = tag_w.map_or(0.0, |w| w + TILE_HEADER_GAP);
+    let ram_w = content
+        .ram_width
+        .filter(|ram_w| leaves_name(fixed_limit - ram_w - tag_room));
+    let mut text_right = fixed_limit;
+    let ram = ram_w.map(|w| {
+        text_right -= w;
+        let rect = centered(text_right, w, TILE_LABEL_HEIGHT);
+        text_right -= TILE_HEADER_GAP;
+        rect
     });
-    let text_right = tag.map_or(text_right, |r| r.x - TILE_HEADER_GAP);
+    let tag = tag_w.map(|w| {
+        text_right -= w;
+        let rect = centered(text_right, w, TILE_LABEL_HEIGHT);
+        text_right -= TILE_HEADER_GAP;
+        rect
+    });
     let available = (text_right - x).max(0.0);
 
     let name_w = content.name_width.min(available);
@@ -409,6 +432,7 @@ pub fn compute_tile_header_layout(
         name,
         game,
         tag,
+        ram,
         select_target: RectF::new(0.0, 0.0, focus_target.x, height),
         focus_target,
     }
@@ -993,6 +1017,7 @@ mod tests {
         let long = TileHeaderContent {
             has_shortcut: true,
             tag_width: Some(48.0),
+            ram_width: Some(72.0),
             name_width: 320.0,
             game_width: 260.0,
         };
@@ -1003,6 +1028,7 @@ mod tests {
                 TileHeaderContent {
                     has_shortcut: false,
                     tag_width: None,
+                    ram_width: Some(150.0),
                     name_width: 40.0,
                     game_width: 60.0,
                 },
@@ -1039,6 +1065,29 @@ mod tests {
         let narrow = compute_tile_header_layout(306.0, 27.0, long);
         assert!(narrow.tag.is_some());
         assert!(narrow.name.unwrap().width >= TILE_MIN_NAME_WIDTH);
+        // Sem espaço para etiqueta e RAM juntas, a RAM sai e a etiqueta fica colada ao ⤢.
+        assert!(narrow.ram.is_none());
+        assert_eq!(
+            narrow.tag.unwrap().right(),
+            narrow.focus_target.x - TILE_HEADER_GAP
+        );
+        // Sem etiqueta, a RAM ocupa o lugar dela junto ao ⤢ e a conta mantém o mínimo.
+        let ram_only = compute_tile_header_layout(
+            306.0,
+            27.0,
+            TileHeaderContent {
+                tag_width: None,
+                ..long
+            },
+        );
+        let ram = ram_only.ram.expect("RAM visível no quadro mínimo");
+        assert_eq!(ram.right(), ram_only.focus_target.x - TILE_HEADER_GAP);
+        assert!(ram_only.name.unwrap().width >= TILE_MIN_NAME_WIDTH);
+        assert!(ram_only.name.unwrap().right() <= ram.x - TILE_HEADER_GAP);
+        // Com espaço, as duas: etiqueta à esquerda da RAM.
+        let wide = compute_tile_header_layout(612.0, 27.0, long);
+        let (tag, ram) = (wide.tag.unwrap(), wide.ram.unwrap());
+        assert_eq!(tag.right() + TILE_HEADER_GAP, ram.x);
         // O jogo sai antes da conta: abaixo do mínimo, a conta ocupa o espaço.
         let tight = compute_tile_header_layout(200.0, 27.0, long);
         assert!(tight.game.is_none());
@@ -1051,6 +1100,7 @@ mod tests {
             TileHeaderContent {
                 has_shortcut: true,
                 tag_width: None,
+                ram_width: None,
                 name_width: 50.0,
                 game_width: 70.0,
             },

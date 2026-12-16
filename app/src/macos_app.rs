@@ -77,10 +77,13 @@ use crate::topidle::{validate_topidle_link, TOPIDLE_RANKING_URL};
 mod grid;
 #[path = "macos_app/sidebar.rs"]
 mod sidebar;
+#[path = "macos_app/tab_memory.rs"]
+mod tab_memory;
 #[path = "macos_app/theme.rs"]
 mod theme;
 use grid::{GridTileControls, TileInfo};
 use sidebar::{SidebarControls, SidebarRowRecord, TopBarControls};
+use tab_memory::{webkit_process, MemoryUiState, WebKitProcess};
 
 use theme::{ButtonStyle, GRID_GAP, GRID_PADDING, GRID_TILE_BORDER_INSET, GRID_TILE_HEADER_HEIGHT};
 
@@ -638,6 +641,8 @@ struct AppDelegateIvars {
     defer_quit_terminate: Cell<bool>,
     is_terminating: Cell<bool>,
     last_shutdown_closed_webviews: Cell<usize>,
+    /// Leituras de RAM por aba e amostragem (#279).
+    memory: RefCell<MemoryUiState>,
 }
 
 define_class!(
@@ -715,6 +720,12 @@ define_class!(
             self.relayout_views();
             self.rebuild_status_menu();
             self.focus_active_surface();
+        }
+
+        /// Coberta, oculta ou de volta à tela: liga ou desliga a leitura de RAM.
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
+            self.sync_memory_sampling();
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -828,6 +839,7 @@ define_class!(
                     unix_now(),
                 );
                 self.execute_recovery_actions(actions);
+                self.mark_memory_dirty(None);
             }
         }
 
@@ -1392,6 +1404,7 @@ impl AppDelegate {
             defer_quit_terminate: Cell::new(false),
             is_terminating: Cell::new(false),
             last_shutdown_closed_webviews: Cell::new(0),
+            memory: RefCell::new(MemoryUiState::default()),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -2437,6 +2450,7 @@ impl AppDelegate {
             let request = NSURLRequest::requestWithURL(&ns_url);
             let _ = unsafe { webview.loadRequest(&request) };
         }
+        self.mark_memory_dirty(None);
     }
 
     /// Remove a WebView da live da hierarquia e solta a última referência a ela,
@@ -2470,6 +2484,7 @@ impl AppDelegate {
             controls.placeholder_label.setHidden(false);
         }
         session.webview.removeFromSuperview();
+        self.mark_memory_dirty(None);
     }
 
     fn open_live_channel_in_browser(&self) {
@@ -3858,6 +3873,7 @@ impl AppDelegate {
             let request = NSURLRequest::requestWithURL(&ns_url);
             let _ = unsafe { webview_for_load.loadRequest(&request) };
         }
+        self.mark_memory_dirty(None);
     }
 
     fn destroy_webview(&self, account_id: Uuid) {
@@ -3870,6 +3886,7 @@ impl AppDelegate {
             active.webview.setHidden(true);
             active.webview.removeFromSuperview();
         }
+        self.mark_memory_dirty(Some(account_id));
     }
 
     fn teardown_all_sessions(&self) -> usize {
@@ -3879,6 +3896,7 @@ impl AppDelegate {
 
         self.stop_link_listener();
         self.cancel_all_retry_timers();
+        self.stop_memory_sampling();
         self.release_live_webview();
         let _ = self.ivars().recovery.borrow_mut().on_app_shutdown();
 
@@ -3960,6 +3978,8 @@ impl AppDelegate {
     }
 
     fn handle_webview_did_finish(&self, account_id: Uuid, web_view: &WKWebView) {
+        // Uma navegação pode ter trocado o processo da aba.
+        self.mark_memory_dirty(None);
         let http_status = self.ivars().recovery.borrow().last_http_status(account_id);
         let current_url = unsafe {
             web_view
@@ -6516,6 +6536,13 @@ impl AppDelegate {
     }
 
     fn relayout_views(&self) {
+        self.layout_views();
+        // Modo, barra, painel ou janela mudaram: a leitura de RAM pode ter entrado ou saído
+        // de vista.
+        self.sync_memory_sampling();
+    }
+
+    fn layout_views(&self) {
         let Some(main_area) = self.ivars().main_area.get() else {
             return;
         };
@@ -7482,29 +7509,18 @@ impl AppDelegate {
                         .send(ControlResponse::err("account_id UUID inválido"));
                     return;
                 };
-                let web_pid: i32 = self
+                let lookup = self
                     .ivars()
                     .webviews
                     .borrow()
                     .get(&uuid)
-                    .map(|entry| unsafe {
-                        let responds: bool = msg_send![
-                            &entry.webview,
-                            respondsToSelector: sel!(_webProcessIdentifier)
-                        ];
-                        if responds {
-                            msg_send![&entry.webview, _webProcessIdentifier]
-                        } else {
-                            0
-                        }
-                    })
-                    .unwrap_or(0);
-                if web_pid <= 0 {
+                    .map(|entry| webkit_process(&entry.webview, WebKitProcess::WebContent));
+                let Some(crate::memory::ProcessLookup::Pid(web_pid)) = lookup else {
                     let _ = envelope.reply_tx.send(ControlResponse::err(
                         "processo WebContent indisponível para esta conta",
                     ));
                     return;
-                }
+                };
                 let rc = unsafe { kill(web_pid, SIGKILL_NUM) };
                 if rc != 0 {
                     let _ = envelope.reply_tx.send(ControlResponse::err(format!(
@@ -8052,15 +8068,10 @@ impl AppDelegate {
         let activation_snapshot = self.ivars().activation.borrow().snapshot();
         let live_panel_json = {
             let session = self.ivars().live_session.borrow();
-            let web_pid: Option<i32> = session.as_ref().map(|session| unsafe {
-                let responds: bool = msg_send![
-                    &session.webview,
-                    respondsToSelector: sel!(_webProcessIdentifier)
-                ];
-                if responds {
-                    msg_send![&session.webview, _webProcessIdentifier]
-                } else {
-                    0
+            let web_pid: Option<i32> = session.as_ref().map(|session| {
+                match webkit_process(&session.webview, WebKitProcess::WebContent) {
+                    crate::memory::ProcessLookup::Pid(pid) => pid,
+                    _ => 0,
                 }
             });
             json!({
@@ -8131,6 +8142,7 @@ impl AppDelegate {
         // Fora do `json!` acima: o objeto já está no limite de recursão da macro.
         status["live_panel"] = live_panel_json;
         status["sidebar"] = self.sidebar_status_json();
+        status["memory"] = self.memory_status_json();
         status
     }
 }
@@ -8156,16 +8168,9 @@ fn serialize_group_view(
                 webview_uuid,
             ) = match wv {
                 Some(entry) => {
-                    let web_pid: i32 = unsafe {
-                        let responds: bool = msg_send![
-                            &entry.webview,
-                            respondsToSelector: sel!(_webProcessIdentifier)
-                        ];
-                        if responds {
-                            msg_send![&entry.webview, _webProcessIdentifier]
-                        } else {
-                            0
-                        }
+                    let web_pid = match webkit_process(&entry.webview, WebKitProcess::WebContent) {
+                        crate::memory::ProcessLookup::Pid(pid) => pid,
+                        _ => 0,
                     };
                     let loaded_url = unsafe {
                         entry

@@ -28,6 +28,7 @@ use super::{
     AppDelegate, FlippedView, MainOverlay,
 };
 use crate::layout::{monogram_palette_index, monogram_text, sidebar_width};
+use crate::memory::{self, TabMemory};
 use crate::model::{
     AccountProfile, AttentionKind, GameGroupView, SessionHealthState, SidebarMode, SidebarState,
     ViewMode,
@@ -74,6 +75,8 @@ pub(super) struct SidebarControls {
     footer: Retained<NSView>,
     footer_title: Retained<NSTextField>,
     footer_detail: Retained<NSTextField>,
+    /// Conta ativa do rodapé, com o estado e o jogo, para refazer a 2ª linha a cada leitura.
+    footer_memory: RefCell<Option<(Uuid, String, String)>>,
     login_button: Retained<theme::Button>,
     compact_button: Retained<theme::Button>,
     rail_add_button: Retained<theme::Button>,
@@ -114,6 +117,33 @@ pub(super) struct SidebarRowRecord {
     shortcut: Option<String>,
     tag: Option<String>,
     parts: Vec<(&'static str, Retained<NSView>)>,
+    /// Valor acessível e dica da conta ativa sem a leitura de RAM, que muda a cada amostra.
+    memory: Option<RowMemoryText>,
+}
+
+struct RowMemoryText {
+    value: String,
+    tip: String,
+    /// ", selecionada" do trilho, mantido no fim do valor, depois da RAM.
+    selected_suffix: &'static str,
+}
+
+impl RowMemoryText {
+    /// Junta a leitura de RAM ao valor acessível e à dica do controle da conta.
+    fn apply(&self, control: &NSView, reading: Option<&TabMemory>) {
+        control.setAccessibilityValueDescription(Some(&NSString::from_str(&format!(
+            "{}, {}{}",
+            self.value,
+            memory::spoken(reading),
+            self.selected_suffix
+        ))));
+        control.setToolTip(Some(&NSString::from_str(&format!(
+            "{} · {}\n{}",
+            self.tip,
+            memory::short_label(reading),
+            memory::detail(reading)
+        ))));
+    }
 }
 
 /// Dados lidos do hub uma vez por construção da barra.
@@ -544,6 +574,7 @@ impl AppDelegate {
             footer,
             footer_title,
             footer_detail,
+            footer_memory: RefCell::new(None),
             login_button,
             compact_button,
             rail_add_button,
@@ -821,13 +852,20 @@ impl AppDelegate {
                 sidebar
                     .footer_title
                     .setToolTip(Some(&NSString::from_str(&account.account_name)));
-                let detail = format!("{} · {}", state_label(account, &health), group.group.name);
-                sidebar
-                    .footer_detail
-                    .setStringValue(&NSString::from_str(&detail));
-                sidebar
-                    .footer_detail
-                    .setToolTip(Some(&NSString::from_str(&detail)));
+                let state = state_label(account, &health);
+                *sidebar.footer_memory.borrow_mut() = account
+                    .is_active
+                    .then(|| (account.id, state.clone(), group.group.name.clone()));
+                if !account.is_active {
+                    let detail = format!("{state} · {}", group.group.name);
+                    sidebar
+                        .footer_detail
+                        .setStringValue(&NSString::from_str(&detail));
+                    sidebar
+                        .footer_detail
+                        .setToolTip(Some(&NSString::from_str(&detail)));
+                }
+                self.sync_footer_memory(sidebar);
                 let label = format!("Abrir cofre de {}", account.account_name);
                 sidebar
                     .login_button
@@ -838,6 +876,7 @@ impl AppDelegate {
                 sidebar.login_button.setEnabled(true);
             }
             None => {
+                *sidebar.footer_memory.borrow_mut() = None;
                 sidebar
                     .footer_title
                     .setStringValue(ns_string!("Nenhuma conta em foco"));
@@ -855,6 +894,60 @@ impl AppDelegate {
                 sidebar.login_button.setEnabled(false);
             }
         }
+    }
+
+    /// 2ª linha do rodapé na ordem estado · RAM · jogo (#273 § 8.7). O texto trunca pelo fim,
+    /// então o jogo sai antes da RAM; a dica traz a origem do valor e o total do app.
+    fn sync_footer_memory(&self, sidebar: &SidebarControls) {
+        let Some((account_id, state, game)) = sidebar.footer_memory.borrow().clone() else {
+            return;
+        };
+        let reading = self.tab_memory(account_id);
+        let ram = memory::short_label(reading.as_ref());
+        // A RAM tem a largura reservada: se estado · RAM não cabe, o estado encurta.
+        let label = &sidebar.footer_detail;
+        let room = label.frame().size.width;
+        let fits = |text: &str| {
+            label.setStringValue(&NSString::from_str(text));
+            label.fittingSize().width <= room
+        };
+        let mut short_state = state.clone();
+        while !fits(&format!("{short_state} · {ram}")) && short_state.chars().count() > 2 {
+            short_state = short_state.trim_end_matches('…').to_string();
+            short_state.pop();
+            short_state = format!("{}…", short_state.trim_end());
+        }
+        label.setStringValue(&NSString::from_str(&format!(
+            "{short_state} · {ram} · {game}"
+        )));
+        let mut tip = format!("{state} · {game}\n{}", memory::detail(reading.as_ref()));
+        if let Some(summary) = self.app_memory_summary() {
+            tip.push_str(&format!("\n{summary}"));
+        }
+        sidebar
+            .footer_detail
+            .setToolTip(Some(&NSString::from_str(&tip)));
+    }
+
+    /// Atualiza as leituras de RAM da barra lateral no lugar, sem refazer a lista: o foco do
+    /// teclado e o do VoiceOver continuam onde estavam.
+    pub(super) fn refresh_sidebar_memory(&self) {
+        let Some(sidebar) = self.ivars().sidebar_controls.get() else {
+            return;
+        };
+        for record in self.ivars().sidebar_rows.borrow().iter() {
+            let Some(text) = &record.memory else {
+                continue;
+            };
+            if let Some((_, control)) = record.parts.iter().find(|(part, _)| *part == "select") {
+                text.apply(control, self.tab_memory(record.id).as_ref());
+            }
+        }
+        self.sync_footer_memory(sidebar);
+        // O total do app (com rede, GPU e o próprio app) fica separado da leitura das abas.
+        let summary = self.app_memory_summary().map(|s| NSString::from_str(&s));
+        sidebar.total_label.setToolTip(summary.as_deref());
+        sidebar.total_label.setAccessibilityHelp(summary.as_deref());
     }
 
     fn add_notice_and_empty_state(
@@ -1084,6 +1177,7 @@ impl AppDelegate {
                     ("chevron", as_view(&chevron)),
                     ("add", as_view(&add)),
                 ],
+                memory: None,
             });
             y += GROUP_HEIGHT;
 
@@ -1270,7 +1364,6 @@ impl AppDelegate {
             None => label.to_lowercase(),
         };
         select.setAccessibilityLabel(Some(&NSString::from_str(&account.account_name)));
-        select.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
         select.setAccessibilitySelected(selected);
         let mut tip = format!("{} — {label}", account.account_name);
         if let Some(text) = &shortcut {
@@ -1282,7 +1375,19 @@ impl AppDelegate {
         if !account.is_active {
             tip.push_str(" · clique para reabrir no perfil salvo");
         }
-        select.setToolTip(Some(&NSString::from_str(&tip)));
+        // Conta ativa: a RAM entra na dica e no valor acessível (#279).
+        let row_memory = account.is_active.then(|| RowMemoryText {
+            value: value.clone(),
+            tip: tip.clone(),
+            selected_suffix: "",
+        });
+        match &row_memory {
+            Some(text) => text.apply(&select, self.tab_memory(account.id).as_ref()),
+            None => {
+                select.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
+                select.setToolTip(Some(&NSString::from_str(&tip)));
+            }
+        }
         let menu = self.account_context_menu(mtm, account, acc_idx);
         unsafe { select.setMenu(Some(&menu)) };
         doc.addSubview(&select);
@@ -1334,6 +1439,7 @@ impl AppDelegate {
             shortcut,
             tag: tag.map(|(text, _)| text),
             parts,
+            memory: row_memory,
         });
     }
 
@@ -1456,6 +1562,7 @@ impl AppDelegate {
                 shortcut: None,
                 tag: None,
                 parts: vec![("row", as_view(&background)), ("select", as_view(&select))],
+                memory: None,
             });
 
             // Contas numeradas pela posição entre as ativas do grupo: no grupo atual, é o ⌘N.
@@ -1515,13 +1622,11 @@ impl AppDelegate {
                     "{}, {}",
                     account.account_name, group.name
                 ))));
-                button.setAccessibilityValueDescription(Some(&NSString::from_str(
-                    &if is_selected {
-                        format!("{}, selecionada", label.to_lowercase())
-                    } else {
-                        label.to_lowercase()
-                    },
-                )));
+                let value = if is_selected {
+                    format!("{}, selecionada", label.to_lowercase())
+                } else {
+                    label.to_lowercase()
+                };
                 button.setAccessibilitySelected(is_selected);
                 if let Some(text) = &shortcut {
                     button.setAccessibilityHelp(Some(&NSString::from_str(text)));
@@ -1530,7 +1635,19 @@ impl AppDelegate {
                     Some(text) => format!("{} · {text} — {label}", account.account_name),
                     None => format!("{} — {label}", account.account_name),
                 };
-                button.setToolTip(Some(&NSString::from_str(&tip)));
+                // No trilho, a RAM fica na dica e no valor acessível (#273 § 8.7).
+                let rail_memory = account.is_active.then(|| RowMemoryText {
+                    value: label.to_lowercase(),
+                    tip: tip.clone(),
+                    selected_suffix: if is_selected { ", selecionada" } else { "" },
+                });
+                match &rail_memory {
+                    Some(text) => text.apply(&button, self.tab_memory(account.id).as_ref()),
+                    None => {
+                        button.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
+                        button.setToolTip(Some(&NSString::from_str(&tip)));
+                    }
+                }
                 let menu = self.account_context_menu(mtm, account, acc_idx);
                 unsafe { button.setMenu(Some(&menu)) };
                 doc.addSubview(&button);
@@ -1543,6 +1660,7 @@ impl AppDelegate {
                     shortcut,
                     tag: number.map(|n| n.to_string()),
                     parts: vec![("select", as_view(&button))],
+                    memory: rail_memory,
                 });
                 ay += RAIL_ACCOUNT_STEP;
             }
@@ -1980,6 +2098,18 @@ impl AppDelegate {
                     "shortcut": record.shortcut,
                     "tag": record.tag,
                     "frames": frames,
+                    "accessibility_value": record
+                        .parts
+                        .iter()
+                        .find(|(part, _)| *part == "select")
+                        .and_then(|(_, view)| view.accessibilityValueDescription())
+                        .map(|s| s.to_string()),
+                    "tooltip": record
+                        .parts
+                        .iter()
+                        .find(|(part, _)| *part == "select")
+                        .and_then(|(_, view)| view.toolTip())
+                        .map(|s| s.to_string()),
                     "inside_sidebar": all_inside,
                     "parts_overlap": overlaps,
                 })
@@ -2061,6 +2191,11 @@ impl AppDelegate {
             "key_view_chain": key_chain,
             "footer_title": sidebar.map(|sb| sb.footer_title.stringValue().to_string()),
             "footer_detail": sidebar.map(|sb| sb.footer_detail.stringValue().to_string()),
+            "footer_detail_tooltip": sidebar.and_then(|sb| sb.footer_detail.toolTip()).map(|s| s.to_string()),
+            "footer_detail_truncated": sidebar.map(|sb| {
+                sb.footer_detail.fittingSize().width > sb.footer_detail.frame().size.width + 0.5
+            }),
+            "total_tooltip": sidebar.and_then(|sb| sb.total_label.toolTip()).map(|s| s.to_string()),
             "top_bar": top_bar,
         })
     }

@@ -8,9 +8,15 @@
 //! O cabeçalho identifica a conta, o jogo (monograma e nome) e a seleção (anel, véu, ✓ e nome
 //! em semibold). O rótulo ⌘N é o mesmo da barra lateral: só aparece nas contas do grupo atual,
 //! então uma conta de outro jogo na Grade nunca mostra um atalho que leva a outra sessão.
+//!
+//! A leitura de RAM da conta (#279) fica junto ao ⤢ nos quadros com 300 pt ou mais, e sempre no
+//! valor acessível e na dica do cabeçalho. A amostra atualiza o texto no lugar; só refaz o
+//! layout quando a largura do rótulo muda.
+
+use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::{sel, MainThreadOnly, Message};
+use objc2::{sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSApplication, NSBox, NSColor, NSFont,
     NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImageView,
@@ -26,7 +32,9 @@ use super::{make_custom_box, make_label, ns_rect_to_json, to_ns_rect, AppDelegat
 use crate::layout::{
     compute_tile_header_layout, grid_selection_ring_frame, monogram_palette_index, monogram_text,
     GridTileGeometry, TileHeaderContent, TileHeaderLayout, TILE_LABEL_HEIGHT,
+    TILE_RAM_MIN_TILE_WIDTH,
 };
+use crate::memory::{self, TabMemory};
 use crate::model::AccountProfile;
 use crate::recovery::SessionHealthSnapshot;
 
@@ -51,10 +59,23 @@ pub(super) struct GridTileControls {
     game: Retained<NSTextField>,
     tag: Retained<NSBox>,
     tag_label: Retained<NSTextField>,
+    /// Leitura de RAM, alinhada à direita junto ao ⤢.
+    ram: Retained<NSTextField>,
+    memory_text: RefCell<Option<TileMemoryText>>,
     /// Alvo de seleção: o cabeçalho à esquerda do ⤢. Duplo clique foca.
     select_button: Retained<theme::Button>,
     /// ⤢: foca o quadro pelo ponteiro e pelo teclado (está na ordem de Tab).
     pub(super) focus_button: Retained<theme::Button>,
+}
+
+/// Conta do quadro e textos acessíveis sem a RAM, que muda a cada amostra.
+struct TileMemoryText {
+    account_id: uuid::Uuid,
+    select_value: String,
+    tip: String,
+    /// Estado da conta; ", selecionado" fica no fim, depois da RAM.
+    container_value: String,
+    selected: bool,
 }
 
 /// O que o cabeçalho de um quadro mostra.
@@ -204,6 +225,20 @@ impl AppDelegate {
         header.addSubview(&tag);
         header.addSubview(&tag_label);
 
+        let ram = decorative_label(
+            mtm,
+            &*unsafe {
+                NSFont::monospacedDigitSystemFontOfSize_weight(
+                    theme::SMALL_TEXT_SIZE,
+                    NSFontWeightRegular,
+                )
+            },
+            theme::TEXT_SECONDARY,
+        );
+        ram.setAlignment(NSTextAlignment::Right);
+        single_line(&ram);
+        header.addSubview(&ram);
+
         // Por cima dos rótulos: o clique em qualquer parte do cabeçalho seleciona.
         let select_button = self.make_chrome_button(
             mtm,
@@ -251,6 +286,8 @@ impl AppDelegate {
             game,
             tag,
             tag_label,
+            ram,
+            memory_text: RefCell::new(None),
             select_button,
             focus_button,
         }
@@ -329,6 +366,10 @@ impl AppDelegate {
                 .setFillColor(&if bad { theme::TAG_BAD } else { theme::TAG_WARN }.color());
         }
 
+        let reading = self.tab_memory(info.account.id);
+        tile.ram
+            .setStringValue(&NSString::from_str(&memory::tile_label(reading.as_ref())));
+
         let layout: TileHeaderLayout = compute_tile_header_layout(
             width,
             height,
@@ -337,6 +378,8 @@ impl AppDelegate {
                 tag_width: tag
                     .as_ref()
                     .map(|_| tile.tag_label.fittingSize().width.ceil() + 10.0),
+                ram_width: (tile_frame.width >= TILE_RAM_MIN_TILE_WIDTH)
+                    .then(|| tile.ram.fittingSize().width.ceil()),
                 name_width: tile.name.fittingSize().width.ceil(),
                 game_width: tile.game.fittingSize().width.ceil(),
             },
@@ -383,6 +426,7 @@ impl AppDelegate {
         place(&tile.game, layout.game);
         place(&tile.tag, layout.tag);
         place(&tile.tag_label, layout.tag.map(label_rect));
+        place(&tile.ram, layout.ram.map(label_rect));
         place(&tile.select_button, Some(layout.select_target));
         place(&tile.focus_button, Some(layout.focus_target));
 
@@ -397,8 +441,6 @@ impl AppDelegate {
         }
         tip.push_str(". Duplo clique para focar");
         tile.select_button
-            .setToolTip(Some(&NSString::from_str(&tip)));
-        tile.select_button
             .setAccessibilityLabel(Some(&NSString::from_str(&format!(
                 "{account_name}, {}",
                 info.game_name
@@ -407,8 +449,6 @@ impl AppDelegate {
             Some(text) => format!("{state_text}, atalho {text}"),
             None => state_text.clone(),
         };
-        tile.select_button
-            .setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
         tile.select_button.setAccessibilitySelected(info.selected);
 
         let focus_label = format!("Focar {account_name}");
@@ -425,14 +465,15 @@ impl AppDelegate {
                 "Quadro {}: {account_name}",
                 info.slot_index + 1
             ))));
-        let container_value = if info.selected {
-            format!("{state_text}, selecionado")
-        } else {
-            state_text
-        };
-        tile.container
-            .setAccessibilityValueDescription(Some(&NSString::from_str(&container_value)));
         tile.container.setAccessibilitySelected(info.selected);
+        *tile.memory_text.borrow_mut() = Some(TileMemoryText {
+            account_id: info.account.id,
+            select_value: value,
+            tip,
+            container_value: state_text,
+            selected: info.selected,
+        });
+        tile.apply_memory(reading.as_ref());
 
         tile.container.setHidden(!visible);
         tile.header.setHidden(!visible);
@@ -483,7 +524,61 @@ fn label_rect(rect: crate::layout::RectF) -> crate::layout::RectF {
     )
 }
 
+impl AppDelegate {
+    /// Atualiza a RAM dos quadros à vista; refaz o layout só se a largura do rótulo mudar.
+    pub(super) fn refresh_grid_memory(&self) {
+        let Some(tiles) = self.ivars().grid_tiles.get() else {
+            return;
+        };
+        let mut needs_layout = false;
+        for tile in tiles.iter().filter(|tile| !tile.container.isHidden()) {
+            let Some(account_id) = tile.memory_text.borrow().as_ref().map(|t| t.account_id) else {
+                continue;
+            };
+            needs_layout |= !tile.apply_memory(self.tab_memory(account_id).as_ref());
+        }
+        if needs_layout {
+            self.relayout_views();
+        }
+    }
+}
+
 impl GridTileControls {
+    /// Põe a leitura no rótulo, no valor acessível e na dica. Devolve `false` quando o texto
+    /// novo não cabe na largura reservada no último layout.
+    fn apply_memory(&self, reading: Option<&TabMemory>) -> bool {
+        let guard = self.memory_text.borrow();
+        let Some(text) = guard.as_ref() else {
+            return true;
+        };
+        let label = memory::tile_label(reading);
+        // Dígitos tabulares: mesmo número de caracteres, mesma largura.
+        let same_width =
+            label.chars().count() == self.ram.stringValue().to_string().chars().count();
+        if same_width {
+            self.ram.setStringValue(&NSString::from_str(&label));
+        }
+        let spoken = memory::spoken(reading);
+        self.select_button
+            .setAccessibilityValueDescription(Some(&NSString::from_str(&format!(
+                "{}, {spoken}",
+                text.select_value
+            ))));
+        self.select_button
+            .setToolTip(Some(&NSString::from_str(&format!(
+                "{}\n{}",
+                text.tip,
+                memory::detail(reading)
+            ))));
+        self.container
+            .setAccessibilityValueDescription(Some(&NSString::from_str(&format!(
+                "{}, {spoken}{}",
+                text.container_value,
+                if text.selected { ", selecionado" } else { "" }
+            ))));
+        same_width
+    }
+
     /// Controle do quadro pelo nome usado no socket de controle e na ordem de Tab.
     pub(super) fn named_part(&self, part: &str) -> Option<Retained<NSView>> {
         let view: &NSView = match part {
@@ -517,6 +612,7 @@ impl GridTileControls {
                 "name": part(&self.name),
                 "game": part(&self.game),
                 "tag": part(&self.tag),
+                "ram": part(&self.ram),
                 "focus": part(&self.focus_button),
                 "select": part(&self.select_button),
             },
@@ -525,6 +621,9 @@ impl GridTileControls {
             "game_text": text(&self.game),
             "monogram_text": text(&self.monogram_label),
             "tag_text": text(&self.tag_label),
+            "ram_text": text(&self.ram),
+            "select_accessibility_value": self.select_button.accessibilityValueDescription().map(|s| s.to_string()),
+            "select_tooltip": self.select_button.toolTip().map(|s| s.to_string()),
             "accessibility_label": self.container.accessibilityLabel().map(|s| s.to_string()),
             "accessibility_value": self.container.accessibilityValueDescription().map(|s| s.to_string()),
             "focus_accessibility_label": self.focus_button.accessibilityLabel().map(|s| s.to_string()),
