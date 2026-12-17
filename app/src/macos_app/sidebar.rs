@@ -12,9 +12,9 @@ use objc2::runtime::Sel;
 use objc2::{sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSBox, NSButton, NSControlSize, NSEvent, NSEventModifierFlags,
-    NSEventType, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
-    NSScrollView, NSScroller, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
+    NSEventType, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImageView,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSScrollView, NSScroller, NSScrollerStyle,
+    NSTextAlignment, NSTextField, NSView,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
@@ -22,10 +22,14 @@ use objc2_foundation::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::theme::{self, ButtonStyle};
+use super::theme::{
+    self, font, font_tabular, ButtonStyle, Plate, Weight, BORDER_WIDTH, CONTROL_HEIGHT, ICON_LG,
+    ICON_MD, ICON_SM, ICON_XS, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, SPACE_1, SPACE_2,
+    SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_8, TEXT_2XS, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XS,
+};
 use super::{
-    apply_plate_contrast, make_custom_box, make_label, make_wrapping_label, ns_rect_to_json,
-    AppDelegate, FlippedView, MainOverlay,
+    make_custom_box, make_label, make_wrapping_label, ns_rect_to_json, AppDelegate, FlippedView,
+    MainOverlay,
 };
 use crate::layout::{monogram_palette_index, monogram_text, sidebar_width};
 use crate::memory::{self, TabMemory};
@@ -35,31 +39,57 @@ use crate::model::{
 };
 use crate::recovery::SessionHealthSnapshot;
 
+// Métricas da barra superior e da barra lateral, todas na escala de 4 pt de `theme`.
+
 /// Barra superior dentro da janela: botão da barra lateral, título e comandos globais.
-pub(super) const TOP_BAR_HEIGHT: f64 = 44.0;
-const TOP_BAR_PADDING_LEFT: f64 = 12.0;
-const TOP_BAR_PADDING_RIGHT: f64 = 12.0;
-const TOP_BAR_GAP: f64 = 8.0;
-const SECTION_HEIGHT: f64 = 30.0;
-const FOOTER_HEIGHT: f64 = 52.0;
-const LINK_STRIP_HEIGHT: f64 = 28.0;
-const LIST_PADDING_X: f64 = 8.0;
-const GROUP_HEIGHT: f64 = 30.0;
-const GROUP_MARGIN_TOP: f64 = 6.0;
-const ROW_HEIGHT: f64 = 28.0;
-const ROW_MARGIN_TOP: f64 = 2.0;
-const ROW_INDENT: f64 = 26.0;
-const ROW_GAP: f64 = 6.0;
-const CLOSE_SIZE: f64 = 18.0;
-const KEYCAP_WIDTH: f64 = 26.0;
-const KEYCAP_HEIGHT: f64 = 18.0;
+pub(super) const TOP_BAR_HEIGHT: f64 = 11.0 * SPACE_1;
+const TOP_BAR_PADDING_X: f64 = SPACE_3;
+/// Entre grupos da barra superior (título, modo, ferramentas).
+const TOP_BAR_GAP: f64 = SPACE_2;
+/// Entre botões de ícone vizinhos.
+const TOOL_GAP: f64 = SPACE_1;
+const TOOLS_SEPARATOR_HEIGHT: f64 = SPACE_5;
+/// Recuo do texto da barra lateral (título da seção, vínculo e rodapé).
+const INSET_X: f64 = SPACE_4;
+const SECTION_HEIGHT: f64 = SPACE_8;
+const TOTAL_LABEL_WIDTH: f64 = 22.0 * SPACE_1;
+const LABEL_HEIGHT: f64 = SPACE_4;
+const FOOTER_HEIGHT: f64 = 14.0 * SPACE_1;
+const LINK_STRIP_HEIGHT: f64 = CONTROL_HEIGHT;
+const SMALL_BUTTON: f64 = SPACE_6;
+const LIST_PADDING_X: f64 = SPACE_2;
+const GROUP_HEIGHT: f64 = SPACE_8;
+const GROUP_MARGIN_TOP: f64 = SPACE_2;
+const DISCLOSURE_WIDTH: f64 = SPACE_5;
+const MONOGRAM_SIZE: f64 = SPACE_5;
+const COUNTER_WIDTH: f64 = 7.0 * SPACE_1;
+const ROW_HEIGHT: f64 = CONTROL_HEIGHT;
+const ROW_MARGIN_TOP: f64 = SPACE_1;
+const ROW_INDENT: f64 = 7.0 * SPACE_1;
+const ROW_GAP: f64 = SPACE_2;
+const DOT_SIZE: f64 = SPACE_2;
+const DOT_X: f64 = SPACE_3;
+const CLOSE_TARGET: f64 = SPACE_6;
+const KEYCAP_WIDTH: f64 = SPACE_6;
+const KEYCAP_HEIGHT: f64 = SPACE_5;
+const TAG_HEIGHT: f64 = SPACE_4;
+const NAME_HEIGHT: f64 = 18.0;
+/// ✓ de seleção: 2 pt para dentro do canto da placa.
+const MARK_INSET: f64 = 2.0;
 /// Abaixo desta largura, a etiqueta de estado esconde o texto para não empurrar ⌘N e ×.
-const MIN_NAME_WIDTH: f64 = 60.0;
-const RAIL_GROUP_X: f64 = 8.0;
-const RAIL_GROUP_WIDTH: f64 = 40.0;
-const RAIL_ACCOUNT_SIZE: f64 = 30.0;
-const RAIL_ACCOUNT_STEP: f64 = 34.0;
-const RAIL_FOOTER_HEIGHT: f64 = 80.0;
+const MIN_NAME_WIDTH: f64 = 15.0 * SPACE_1;
+const RAIL_GROUP_X: f64 = SPACE_2;
+const RAIL_GROUP_WIDTH: f64 = 10.0 * SPACE_1;
+const RAIL_HEADER_HEIGHT: f64 = 12.0 * SPACE_1;
+const RAIL_MONOGRAM_SIZE: f64 = SPACE_6;
+const RAIL_ACCOUNT_SIZE: f64 = SPACE_8;
+const RAIL_ACCOUNT_STEP: f64 = SPACE_8 + SPACE_1;
+const RAIL_FOOTER_HEIGHT: f64 = 20.0 * SPACE_1;
+
+/// Origem vertical que centra uma peça de altura `h` numa faixa de altura `band` em `y`.
+fn centered(y: f64, band: f64, h: f64) -> f64 {
+    y + ((band - h) / 2.0).floor()
+}
 
 pub(super) struct SidebarControls {
     pub(super) container: Retained<NSBox>,
@@ -82,7 +112,7 @@ pub(super) struct SidebarControls {
     rail_add_button: Retained<theme::Button>,
     rail_expand_button: Retained<theme::Button>,
     pub(super) horizontal_dividers: Vec<Retained<NSBox>>,
-    pub(super) selected_plates: RefCell<Vec<Retained<NSBox>>>,
+    pub(super) selected_plates: RefCell<Vec<(Retained<NSBox>, Plate)>>,
     /// Estado e largura da última construção da lista, para refazê-la ao mudar.
     built: Cell<Option<(SidebarMode, f64)>>,
     /// Controles da lista na ordem de Tab.
@@ -95,8 +125,8 @@ pub(super) struct SidebarControls {
 
 pub(super) struct TopBarControls {
     pub(super) bar: Retained<NSBox>,
-    separator: Retained<NSBox>,
-    tools_separator: Retained<NSBox>,
+    pub(super) separator: Retained<NSBox>,
+    pub(super) tools_separator: Retained<NSBox>,
     sidebar_button: Retained<theme::Button>,
     title_label: Retained<NSTextField>,
     subtitle_label: Retained<NSTextField>,
@@ -243,23 +273,6 @@ fn decorative(view: &NSView) {
     view.setAccessibilityElement(false);
 }
 
-fn semibold(size: f64) -> Retained<NSFont> {
-    unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightSemibold) }
-}
-
-fn tabular(size: f64, bold: bool) -> Retained<NSFont> {
-    unsafe {
-        NSFont::monospacedDigitSystemFontOfSize_weight(
-            size,
-            if bold {
-                NSFontWeightSemibold
-            } else {
-                NSFontWeightMedium
-            },
-        )
-    }
-}
-
 fn single_line(label: &NSTextField) {
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     label.setUsesSingleLineMode(true);
@@ -293,18 +306,18 @@ impl AppDelegate {
     }
 
     pub(super) fn build_top_bar(&self, mtm: MainThreadMarker) -> TopBarControls {
-        let bar = make_custom_box(mtm, NSRect::ZERO, &theme::TOOLBAR.color(), 0.0);
+        let bar = make_custom_box(mtm, NSRect::ZERO, &theme::SURFACE.color(), 0.0);
         bar.setContentViewMargins(NSSize::ZERO);
-        let separator = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        let separator = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.border(), 0.0);
         bar.addSubview(&separator);
-        let tools_separator = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        let tools_separator = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.border(), 0.0);
         bar.addSubview(&tools_separator);
 
         let sidebar_button = self.icon_button(
             mtm,
             "sidebar.left",
             "Ocultar barra lateral",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Borderless,
             sel!(toggleSidebar:),
         );
@@ -315,8 +328,8 @@ impl AppDelegate {
             mtm,
             "Idle Hub",
             NSRect::ZERO,
-            &semibold(theme::NAME_SIZE),
-            &theme::TEXT.color(),
+            &font(TEXT_LG, Weight::Semibold),
+            &theme::TEXT_PRIMARY.color(),
         );
         single_line(&title_label);
         bar.addSubview(&title_label);
@@ -324,7 +337,7 @@ impl AppDelegate {
             mtm,
             "",
             NSRect::ZERO,
-            &NSFont::systemFontOfSize(theme::SMALL_TEXT_SIZE),
+            &font(TEXT_XS, Weight::Regular),
             &theme::TEXT_SECONDARY.color(),
         );
         single_line(&subtitle_label);
@@ -333,7 +346,7 @@ impl AppDelegate {
         let account_picker =
             NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
         account_picker.setAccessibilityLabel(Some(ns_string!("Conta em foco")));
-        account_picker.setFont(Some(&semibold(theme::NAME_SIZE)));
+        account_picker.setFont(Some(&font(TEXT_BASE, Weight::Semibold)));
         unsafe {
             account_picker.setTarget(Some(self));
             account_picker.setAction(Some(sel!(selectAccountFromPicker:)));
@@ -343,7 +356,7 @@ impl AppDelegate {
 
         let mode_control = theme::ModeControl::new(
             mtm,
-            NSRect::new(NSPoint::ZERO, NSSize::new(180.0, theme::CONTROL_HEIGHT)),
+            NSRect::new(NSPoint::ZERO, NSSize::new(45.0 * SPACE_1, CONTROL_HEIGHT)),
         );
         unsafe {
             mode_control.setTarget(Some(self));
@@ -355,7 +368,7 @@ impl AppDelegate {
             mtm,
             "books.vertical",
             "Catálogo",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Toggle,
             sel!(toggleCatalogPanel:),
         );
@@ -369,7 +382,7 @@ impl AppDelegate {
             mtm,
             "clock.arrow.circlepath",
             "Histórico",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Toggle,
             sel!(toggleHistoryPanel:),
         );
@@ -383,7 +396,7 @@ impl AppDelegate {
             mtm,
             "dot.radiowaves.left.and.right",
             "Painel de lives",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Toggle,
             sel!(toggleLivePanel:),
         );
@@ -397,11 +410,11 @@ impl AppDelegate {
             mtm,
             "plus",
             "Nova aba de jogo",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Bordered,
             sel!(openNewTab:),
         );
-        add_button.setContentTintColor(Some(&theme::TEXT.color()));
+        add_button.setContentTintColor(Some(&theme::TEXT_PRIMARY.color()));
         add_button.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
         add_button.setAccessibilityHelp(Some(ns_string!("Comando T")));
         bar.addSubview(&add_button);
@@ -423,15 +436,15 @@ impl AppDelegate {
     }
 
     pub(super) fn build_sidebar(&self, mtm: MainThreadMarker) -> SidebarControls {
-        let container = make_custom_box(mtm, NSRect::ZERO, &theme::SIDEBAR.color(), 0.0);
+        let container = make_custom_box(mtm, NSRect::ZERO, &theme::SURFACE_SIDEBAR.color(), 0.0);
         container.setContentViewMargins(NSSize::ZERO);
-        let edge = make_custom_box(mtm, NSRect::ZERO, &theme::SIDEBAR_EDGE.color(), 0.0);
+        let edge = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.color(), 0.0);
 
         let section_label = make_label(
             mtm,
             "Jogos",
             NSRect::ZERO,
-            &semibold(theme::SMALL_TEXT_SIZE),
+            &font(TEXT_XS, Weight::Semibold),
             &theme::TEXT_SECONDARY.color(),
         );
         container.addSubview(&section_label);
@@ -439,7 +452,7 @@ impl AppDelegate {
             mtm,
             "",
             NSRect::ZERO,
-            &tabular(theme::SMALL_TEXT_SIZE, false),
+            &font_tabular(TEXT_XS, Weight::Medium),
             &theme::TEXT_SECONDARY.color(),
         );
         total_label.setAlignment(NSTextAlignment::Right);
@@ -455,14 +468,14 @@ impl AppDelegate {
         container.addSubview(&scroll_view);
 
         // Vínculo do Mac: estado e ações, acima do rodapé da conta.
-        let link_separator = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        let link_separator = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.border(), 0.0);
         container.addSubview(&link_separator);
         let link_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         let account_status_label = make_label(
             mtm,
             "○ Mac não vinculado",
             NSRect::ZERO,
-            &NSFont::systemFontOfSize(theme::SMALL_TEXT_SIZE),
+            &font(TEXT_XS, Weight::Regular),
             &theme::TEXT_SECONDARY.color(),
         );
         single_line(&account_status_label);
@@ -471,7 +484,7 @@ impl AppDelegate {
             mtm,
             "arrow.clockwise",
             "Verificar hub",
-            12.0,
+            ICON_SM,
             ButtonStyle::Borderless,
             sel!(verifyDeviceLink:),
         );
@@ -483,7 +496,7 @@ impl AppDelegate {
             mtm,
             "minus.circle",
             "Desvincular este Mac",
-            12.0,
+            ICON_SM,
             ButtonStyle::Borderless,
             sel!(unlinkDevice:),
         );
@@ -499,8 +512,8 @@ impl AppDelegate {
             mtm,
             "",
             NSRect::ZERO,
-            &semibold(theme::CONTROL_TEXT_SIZE),
-            &theme::TEXT.color(),
+            &font(TEXT_SM, Weight::Semibold),
+            &theme::TEXT_PRIMARY.color(),
         );
         single_line(&footer_title);
         footer.addSubview(&footer_title);
@@ -508,7 +521,7 @@ impl AppDelegate {
             mtm,
             "",
             NSRect::ZERO,
-            &tabular(theme::SMALL_TEXT_SIZE, false),
+            &font_tabular(TEXT_XS, Weight::Regular),
             &theme::TEXT_SECONDARY.color(),
         );
         single_line(&footer_detail);
@@ -517,7 +530,7 @@ impl AppDelegate {
             mtm,
             "key",
             "Abrir cofre",
-            theme::TOOLBAR_ICON_SIZE - 2.0,
+            ICON_MD,
             ButtonStyle::Borderless,
             sel!(toggleLoginForSelectedAccount:),
         );
@@ -527,7 +540,7 @@ impl AppDelegate {
             mtm,
             "sidebar.squares.left",
             "Compactar barra lateral",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Borderless,
             sel!(toggleSidebarCompact:),
         );
@@ -541,7 +554,7 @@ impl AppDelegate {
             mtm,
             "plus",
             "Nova aba de jogo",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Borderless,
             sel!(openNewTab:),
         );
@@ -552,7 +565,7 @@ impl AppDelegate {
             mtm,
             "sidebar.squares.left",
             "Expandir barra lateral",
-            theme::TOOLBAR_ICON_SIZE,
+            ICON_LG,
             ButtonStyle::Borderless,
             sel!(toggleSidebarCompact:),
         );
@@ -609,8 +622,8 @@ impl AppDelegate {
             sb.container
                 .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(sw, h)));
             sb.edge.setFrame(NSRect::new(
-                NSPoint::new(sw - theme::DIVIDER_WIDTH, 0.0),
-                NSSize::new(theme::DIVIDER_WIDTH, h),
+                NSPoint::new(sw - BORDER_WIDTH, 0.0),
+                NSSize::new(BORDER_WIDTH, h),
             ));
             for view in [
                 &*sb.section_label as &NSView,
@@ -625,60 +638,78 @@ impl AppDelegate {
             sb.rail_expand_button.setHidden(!compact);
 
             if expanded {
-                let label_y = h - 4.0 - SECTION_HEIGHT + 5.0;
-                sb.section_label
-                    .setFrame(rect(16.0, label_y, sw - 32.0 - 90.0, 16.0));
-                sb.total_label
-                    .setFrame(rect(sw - 16.0 - 90.0, label_y, 90.0, 16.0));
+                let label_y = centered(h - SECTION_HEIGHT, SECTION_HEIGHT, LABEL_HEIGHT);
+                sb.section_label.setFrame(rect(
+                    INSET_X,
+                    label_y,
+                    sw - 2.0 * INSET_X - TOTAL_LABEL_WIDTH,
+                    LABEL_HEIGHT,
+                ));
+                sb.total_label.setFrame(rect(
+                    sw - INSET_X - TOTAL_LABEL_WIDTH,
+                    label_y,
+                    TOTAL_LABEL_WIDTH,
+                    LABEL_HEIGHT,
+                ));
+                // Rodapé: conta em foco à esquerda; cofre e compactar à direita.
                 sb.footer.setFrame(rect(0.0, 0.0, sw, FOOTER_HEIGHT));
-                let buttons_w = 2.0 * theme::CONTROL_HEIGHT + TOP_BAR_GAP;
+                let button_y = centered(0.0, FOOTER_HEIGHT, CONTROL_HEIGHT);
+                let compact_x = sw - SPACE_2 - CONTROL_HEIGHT;
+                let login_x = compact_x - TOOL_GAP - CONTROL_HEIGHT;
                 sb.compact_button.setFrame(rect(
-                    sw - 8.0 - theme::CONTROL_HEIGHT,
-                    12.0,
-                    theme::CONTROL_HEIGHT,
-                    theme::CONTROL_HEIGHT,
+                    compact_x,
+                    button_y,
+                    CONTROL_HEIGHT,
+                    CONTROL_HEIGHT,
                 ));
-                sb.login_button.setFrame(rect(
-                    sw - 8.0 - buttons_w,
-                    12.0,
-                    theme::CONTROL_HEIGHT,
-                    theme::CONTROL_HEIGHT,
+                sb.login_button
+                    .setFrame(rect(login_x, button_y, CONTROL_HEIGHT, CONTROL_HEIGHT));
+                let text_w = login_x - SPACE_2 - INSET_X;
+                let text_y = centered(0.0, FOOTER_HEIGHT, 2.0 * LABEL_HEIGHT);
+                sb.footer_title.setFrame(rect(
+                    INSET_X,
+                    text_y + LABEL_HEIGHT,
+                    text_w,
+                    LABEL_HEIGHT,
                 ));
-                let text_w = sw - 16.0 - buttons_w - 16.0;
-                sb.footer_title.setFrame(rect(16.0, 27.0, text_w, 16.0));
-                sb.footer_detail.setFrame(rect(16.0, 10.0, text_w, 15.0));
+                sb.footer_detail
+                    .setFrame(rect(INSET_X, text_y, text_w, LABEL_HEIGHT));
+                // Vínculo do Mac, acima do rodapé.
                 sb.link_strip
                     .setFrame(rect(0.0, FOOTER_HEIGHT, sw, LINK_STRIP_HEIGHT));
+                let link_y = centered(0.0, LINK_STRIP_HEIGHT, SMALL_BUTTON);
+                let unlink_x = sw - SPACE_2 - SMALL_BUTTON;
+                let verify_x = unlink_x - TOOL_GAP - SMALL_BUTTON;
                 sb.unlink_button
-                    .setFrame(rect(sw - 8.0 - 24.0, 2.0, 24.0, 24.0));
+                    .setFrame(rect(unlink_x, link_y, SMALL_BUTTON, SMALL_BUTTON));
                 sb.verify_link_button
-                    .setFrame(rect(sw - 8.0 - 52.0, 2.0, 24.0, 24.0));
-                sb.account_status_label
-                    .setFrame(rect(16.0, 6.0, sw - 16.0 - 60.0 - 4.0, 16.0));
+                    .setFrame(rect(verify_x, link_y, SMALL_BUTTON, SMALL_BUTTON));
+                sb.account_status_label.setFrame(rect(
+                    INSET_X,
+                    centered(0.0, LINK_STRIP_HEIGHT, LABEL_HEIGHT),
+                    verify_x - SPACE_1 - INSET_X,
+                    LABEL_HEIGHT,
+                ));
                 let list_bottom = FOOTER_HEIGHT + LINK_STRIP_HEIGHT;
                 sb.link_separator
-                    .setFrame(rect(0.0, list_bottom, sw, theme::DIVIDER_WIDTH));
+                    .setFrame(rect(0.0, list_bottom, sw, BORDER_WIDTH));
                 // Em pontos inteiros: meia linha a mais faria a lista rolar sem precisar.
-                let list_y = (list_bottom + theme::DIVIDER_WIDTH).ceil();
+                let list_y = (list_bottom + BORDER_WIDTH).ceil();
                 sb.scroll_view.setFrame(rect(
                     0.0,
                     list_y,
                     sw,
-                    (h - SECTION_HEIGHT - 4.0 - list_y).floor(),
+                    (h - SECTION_HEIGHT - list_y).floor(),
                 ));
             } else if compact {
-                let x = (sw - theme::CONTROL_HEIGHT) / 2.0;
-                sb.rail_expand_button.setFrame(rect(
-                    x,
-                    10.0,
-                    theme::CONTROL_HEIGHT,
-                    theme::CONTROL_HEIGHT,
-                ));
+                let x = (sw - CONTROL_HEIGHT) / 2.0;
+                sb.rail_expand_button
+                    .setFrame(rect(x, SPACE_3, CONTROL_HEIGHT, CONTROL_HEIGHT));
                 sb.rail_add_button.setFrame(rect(
                     x,
-                    10.0 + theme::CONTROL_HEIGHT + 6.0,
-                    theme::CONTROL_HEIGHT,
-                    theme::CONTROL_HEIGHT,
+                    SPACE_3 + CONTROL_HEIGHT + SPACE_1,
+                    CONTROL_HEIGHT,
+                    CONTROL_HEIGHT,
                 ));
                 sb.scroll_view
                     .setFrame(rect(0.0, RAIL_FOOTER_HEIGHT, sw, h - RAIL_FOOTER_HEIGHT));
@@ -689,29 +720,26 @@ impl AppDelegate {
             let bar_w = content_w;
             tb.bar
                 .setFrame(rect(content_x, content_h, bar_w, TOP_BAR_HEIGHT));
-            tb.separator
-                .setFrame(rect(0.0, 0.0, bar_w, theme::DIVIDER_WIDTH));
-            let control_y = (TOP_BAR_HEIGHT - theme::CONTROL_HEIGHT) / 2.0;
-            let size = theme::CONTROL_HEIGHT;
+            tb.separator.setFrame(rect(0.0, 0.0, bar_w, BORDER_WIDTH));
+            let control_y = centered(0.0, TOP_BAR_HEIGHT, CONTROL_HEIGHT);
+            let size = CONTROL_HEIGHT;
             tb.sidebar_button
-                .setFrame(rect(TOP_BAR_PADDING_LEFT, control_y, size, size));
-            let mut right = bar_w - TOP_BAR_PADDING_RIGHT;
-            for button in [
-                &tb.add_button,
-                &tb.live_button,
-                &tb.history_button,
-                &tb.catalog_button,
-            ] {
+                .setFrame(rect(TOP_BAR_PADDING_X, control_y, size, size));
+            // Nova aba (com contorno) fica separada das ferramentas por um intervalo maior.
+            let mut right = bar_w - TOP_BAR_PADDING_X - size;
+            tb.add_button.setFrame(rect(right, control_y, size, size));
+            right -= TOP_BAR_GAP;
+            for button in [&tb.live_button, &tb.history_button, &tb.catalog_button] {
                 right -= size;
                 button.setFrame(rect(right, control_y, size, size));
-                right -= TOP_BAR_GAP;
+                right -= TOOL_GAP;
             }
-            right -= theme::DIVIDER_WIDTH;
+            right -= TOP_BAR_GAP - TOOL_GAP + BORDER_WIDTH;
             tb.tools_separator.setFrame(rect(
                 right,
-                (TOP_BAR_HEIGHT - 20.0) / 2.0,
-                theme::DIVIDER_WIDTH,
-                20.0,
+                centered(0.0, TOP_BAR_HEIGHT, TOOLS_SEPARATOR_HEIGHT),
+                BORDER_WIDTH,
+                TOOLS_SEPARATOR_HEIGHT,
             ));
             right -= TOP_BAR_GAP;
             let mode_w = tb.mode_control.update_available_width(bar_w);
@@ -719,13 +747,17 @@ impl AppDelegate {
             tb.mode_control
                 .setFrame(rect(right, control_y, mode_w, size));
             right -= TOP_BAR_GAP;
-            let title_x = TOP_BAR_PADDING_LEFT + size + TOP_BAR_GAP;
+            let title_x = TOP_BAR_PADDING_X + size + TOP_BAR_GAP;
             let title_w = right - title_x;
-            tb.title_label.setFrame(rect(title_x, 22.0, title_w, 17.0));
+            // Título `lg` sobre o subtítulo `xs`, o par centrado na barra.
+            let (title_h, subtitle_h) = (SPACE_5, LABEL_HEIGHT);
+            let subtitle_y = centered(0.0, TOP_BAR_HEIGHT, title_h + subtitle_h);
+            tb.title_label
+                .setFrame(rect(title_x, subtitle_y + subtitle_h, title_w, title_h));
             tb.subtitle_label
-                .setFrame(rect(title_x, 6.0, title_w, 15.0));
+                .setFrame(rect(title_x, subtitle_y, title_w, subtitle_h));
             tb.account_picker
-                .setFrame(rect(title_x, control_y, title_w.min(320.0), size));
+                .setFrame(rect(title_x, control_y, title_w.min(80.0 * SPACE_1), size));
         }
 
         if let Some(sb) = self.ivars().sidebar_controls.get() {
@@ -961,53 +993,61 @@ impl AppDelegate {
         let inner_w = width - 2.0 * LIST_PADDING_X;
         // Aviso na lista (ex.: reabrir a 5ª conta de um jogo já em 4/4).
         if let Some(notice) = self.ivars().sidebar_notice.borrow().clone() {
-            let banner_h = 74.0;
+            // Alerta (`warning-soft`, borda `warning`/30, `rounded-lg`).
+            let banner_h = 18.0 * SPACE_1;
             let banner = make_custom_box(
                 mtm,
                 rect(LIST_PADDING_X, *y, inner_w, banner_h),
-                &theme::TAG_WARN.color(),
-                8.0,
+                &theme::WARNING_SOFT.color(),
+                RADIUS_LG,
             );
-            banner.setBorderWidth(1.0);
-            banner.setBorderColor(
-                &theme::STATUS_WARN_TEXT
-                    .color()
-                    .colorWithAlphaComponent(0.55),
-            );
+            banner.setBorderWidth(BORDER_WIDTH);
+            banner.setBorderColor(&theme::WARNING.with_alpha(0.3, 0.3).border());
             let label = make_wrapping_label(
                 mtm,
                 &notice,
-                rect(8.0, 8.0, inner_w - 34.0, banner_h - 14.0),
-                &NSFont::systemFontOfSize(theme::SMALL_TEXT_SIZE),
-                &theme::TEXT.color(),
+                rect(
+                    SPACE_2,
+                    SPACE_2,
+                    inner_w - SPACE_2 - SMALL_BUTTON - SPACE_2,
+                    banner_h - SPACE_3,
+                ),
+                &font(TEXT_XS, Weight::Regular),
+                &theme::TEXT_PRIMARY.color(),
             );
             banner.addSubview(&label);
             let dismiss = self.make_chrome_button(
                 mtm,
                 "",
-                rect(inner_w - 26.0, banner_h - 26.0, 22.0, 22.0),
+                rect(
+                    inner_w - SMALL_BUTTON - SPACE_1,
+                    banner_h - SMALL_BUTTON - SPACE_1,
+                    SMALL_BUTTON,
+                    SMALL_BUTTON,
+                ),
                 ButtonStyle::Borderless,
                 sel!(dismissSidebarNotice:),
                 -1,
             );
-            dismiss.set_symbol("xmark", "Fechar aviso", 9.0, unsafe {
+            dismiss.set_symbol("xmark", "Fechar aviso", ICON_XS, unsafe {
                 NSFontWeightSemibold
             });
             dismiss.setToolTip(Some(ns_string!("Fechar aviso")));
             banner.addSubview(&dismiss);
             doc.addSubview(&banner);
-            *y += banner_h + 6.0;
+            *y += banner_h + SPACE_2;
         }
         if data.groups.is_empty() && width > 100.0 {
+            let empty_h = 28.0 * SPACE_1;
             let empty = make_wrapping_label(
                 mtm,
                 "Nenhum jogo aberto ainda.\n\nUse + na barra superior ou ⌘T para abrir uma URL HTTPS em um perfil isolado, ou ⌘K para o catálogo.",
-                rect(16.0, *y + 12.0, width - 32.0, 110.0),
-                &NSFont::systemFontOfSize(theme::CONTROL_TEXT_SIZE),
+                rect(INSET_X, *y + SPACE_3, width - 2.0 * INSET_X, empty_h),
+                &font(TEXT_SM, Weight::Regular),
                 &theme::TEXT_SECONDARY.color(),
             );
             doc.addSubview(&empty);
-            *y += 130.0;
+            *y += SPACE_3 + empty_h + SPACE_1;
         }
     }
 
@@ -1021,7 +1061,7 @@ impl AppDelegate {
         let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, width, 100.0));
         let row_w = width - 2.0 * LIST_PADDING_X;
         let x0 = LIST_PADDING_X;
-        let mut y = 2.0;
+        let mut y = 0.0;
         self.add_notice_and_empty_state(mtm, &doc, data, width, &mut y);
 
         for group_view in &data.groups {
@@ -1036,32 +1076,45 @@ impl AppDelegate {
             let background = make_custom_box(
                 mtm,
                 rect(x0, y, row_w, GROUP_HEIGHT),
-                &fill_if(selected, theme::GROUP_SELECTED),
-                theme::ROW_RADIUS,
+                &fill_if(selected, theme::SELECTED),
+                RADIUS_MD,
             );
             if selected {
-                apply_plate_contrast(&background);
-                out.plates.push(background.clone());
+                out.plate(&background, Plate::Overlay);
             }
             doc.addSubview(&background);
             if selected {
-                doc.addSubview(&mark_label(mtm, x0 + 1.0, y));
+                doc.addSubview(&mark_label(mtm, x0 + MARK_INSET, y + MARK_INSET));
             }
 
-            let monogram =
-                monogram_view(mtm, group_view, rect(x0 + 22.0, y + 6.0, 18.0, 18.0), 9.5);
+            let monogram_x = x0 + DISCLOSURE_WIDTH;
+            let monogram = monogram_view(
+                mtm,
+                group_view,
+                rect(
+                    monogram_x,
+                    centered(y, GROUP_HEIGHT, MONOGRAM_SIZE),
+                    MONOGRAM_SIZE,
+                    MONOGRAM_SIZE,
+                ),
+                TEXT_2XS,
+            );
             doc.addSubview(&monogram);
 
-            let add_x = x0 + row_w - 4.0 - 24.0;
-            let counter_w = 28.0;
-            let counter_x = add_x - 4.0 - counter_w;
-            let name_x = x0 + 46.0;
+            let add_x = x0 + row_w - SPACE_1 - SMALL_BUTTON;
+            let counter_x = add_x - SPACE_1 - COUNTER_WIDTH;
+            let name_x = monogram_x + MONOGRAM_SIZE + SPACE_2;
             let name = make_label(
                 mtm,
                 &group.name,
-                rect(name_x, y + 6.0, counter_x - ROW_GAP - name_x, 18.0),
-                &semibold(theme::NAME_SIZE),
-                &theme::TEXT.color(),
+                rect(
+                    name_x,
+                    centered(y, GROUP_HEIGHT, NAME_HEIGHT),
+                    counter_x - ROW_GAP - name_x,
+                    NAME_HEIGHT,
+                ),
+                &font(TEXT_BASE, Weight::Semibold),
+                &theme::TEXT_PRIMARY.color(),
             );
             single_line(&name);
             decorative(&name);
@@ -1072,10 +1125,15 @@ impl AppDelegate {
                     "{}/{}",
                     group_view.active_count, group_view.max_concurrent_sessions
                 ),
-                rect(counter_x, y + 7.0, counter_w, 16.0),
-                &tabular(theme::SMALL_TEXT_SIZE, false),
+                rect(
+                    counter_x,
+                    centered(y, GROUP_HEIGHT, LABEL_HEIGHT),
+                    COUNTER_WIDTH,
+                    LABEL_HEIGHT,
+                ),
+                &font_tabular(TEXT_XS, Weight::Medium),
                 &if at_limit {
-                    theme::STATUS_WARN_TEXT
+                    theme::WARNING_TEXT
                 } else {
                     theme::TEXT_SECONDARY
                 }
@@ -1089,7 +1147,7 @@ impl AppDelegate {
             let select = self.make_chrome_button(
                 mtm,
                 "",
-                rect(x0 + 22.0, y, add_x - x0 - 22.0, GROUP_HEIGHT),
+                rect(monogram_x, y, add_x - monogram_x, GROUP_HEIGHT),
                 ButtonStyle::Borderless,
                 sel!(selectGroupFromSidebar:),
                 group_idx,
@@ -1121,7 +1179,7 @@ impl AppDelegate {
             let chevron = self.make_chrome_button(
                 mtm,
                 "",
-                rect(x0, y, 22.0, GROUP_HEIGHT),
+                rect(x0, y, DISCLOSURE_WIDTH, GROUP_HEIGHT),
                 ButtonStyle::Borderless,
                 sel!(toggleGroupDisclosure:),
                 group_idx,
@@ -1134,10 +1192,10 @@ impl AppDelegate {
                     "chevron.down"
                 },
                 &chevron_label,
-                9.0,
+                ICON_XS,
                 unsafe { NSFontWeightSemibold },
             );
-            chevron.setContentTintColor(Some(&theme::ICON_TERTIARY.color()));
+            chevron.setContentTintColor(Some(&theme::TEXT_TERTIARY.color()));
             chevron.setAccessibilityValueDescription(Some(if collapsed {
                 ns_string!("recolhido")
             } else {
@@ -1149,13 +1207,18 @@ impl AppDelegate {
             let add = self.make_chrome_button(
                 mtm,
                 "",
-                rect(add_x, y + 3.0, 24.0, 24.0),
+                rect(
+                    add_x,
+                    centered(y, GROUP_HEIGHT, SMALL_BUTTON),
+                    SMALL_BUTTON,
+                    SMALL_BUTTON,
+                ),
                 ButtonStyle::Borderless,
                 sel!(openNewTabForGroup:),
                 group_idx,
             );
             let add_label = format!("Adicionar conta em {}", group.name);
-            add.set_symbol("plus", &add_label, 12.0, unsafe { NSFontWeightMedium });
+            add.set_symbol("plus", &add_label, ICON_SM, unsafe { NSFontWeightMedium });
             add.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
             add.setToolTip(Some(&NSString::from_str(&add_label)));
             add.setRefusesFirstResponder(true);
@@ -1191,7 +1254,7 @@ impl AppDelegate {
             }
         }
 
-        doc.setFrame(rect(0.0, 0.0, width, y + 10.0));
+        doc.setFrame(rect(0.0, 0.0, width, y + SPACE_2));
         doc
     }
 
@@ -1219,34 +1282,52 @@ impl AppDelegate {
         let background = make_custom_box(
             mtm,
             rect(x0, y, row_w, ROW_HEIGHT),
-            &fill_if(selected, theme::PLATE),
-            theme::ROW_RADIUS,
+            &fill_if(selected, theme::SURFACE_RAISED),
+            RADIUS_MD,
         );
         if selected {
-            apply_plate_contrast(&background);
-            out.plates.push(background.clone());
+            out.plate(&background, Plate::Raised);
         }
         doc.addSubview(&background);
         if selected {
-            doc.addSubview(&mark_label(mtm, x0 + 1.0, y + 9.0));
+            doc.addSubview(&mark_label(
+                mtm,
+                x0 + MARK_INSET,
+                centered(y, ROW_HEIGHT, MARK_BOX),
+            ));
         }
-        let dot = status_dot(mtm, &state, rect(x0 + 11.0, y + 10.0, 8.0, 8.0));
+        let dot = status_dot(
+            mtm,
+            &state,
+            rect(
+                x0 + DOT_X,
+                centered(y, ROW_HEIGHT, DOT_SIZE),
+                DOT_SIZE,
+                DOT_SIZE,
+            ),
+        );
         doc.addSubview(&dot);
 
-        // Da direita para a esquerda: × (18, alvo 22 × 28), ⌘N (26) e etiqueta.
-        let close_draw_x = x0 + row_w - 4.0 - CLOSE_SIZE;
-        let keycap_x = close_draw_x - ROW_GAP - KEYCAP_WIDTH;
+        // Da direita para a esquerda: × (alvo 24 × 28), ⌘N (24 × 20) e etiqueta.
+        let close_hit_x = x0 + row_w - CLOSE_TARGET;
+        let keycap_x = close_hit_x - SPACE_1 - KEYCAP_WIDTH;
         let after_keycap = if shortcut.is_some() {
             keycap_x
         } else {
-            close_draw_x
+            close_hit_x
         };
         let name_x = x0 + ROW_INDENT;
-        let tag_font = semibold(10.5);
+        let tag_font = font(TEXT_2XS, Weight::Semibold);
         let mut tag_w = 0.0;
         if let Some((text, _)) = &tag {
-            let probe = make_label(mtm, text, NSRect::ZERO, &tag_font, &theme::TEXT.color());
-            tag_w = probe.fittingSize().width.ceil() + 10.0;
+            let probe = make_label(
+                mtm,
+                text,
+                NSRect::ZERO,
+                &tag_font,
+                &theme::TEXT_PRIMARY.color(),
+            );
+            tag_w = probe.fittingSize().width.ceil() + SPACE_3;
             if after_keycap - ROW_GAP - tag_w - ROW_GAP - name_x < MIN_NAME_WIDTH {
                 tag = None;
                 tag_w = 0.0;
@@ -1254,18 +1335,26 @@ impl AppDelegate {
         }
         let tag_x = after_keycap - ROW_GAP - tag_w;
         let name_right = if tag.is_some() { tag_x } else { after_keycap };
-        let name_font = if selected {
-            semibold(theme::NAME_SIZE)
-        } else {
-            NSFont::systemFontOfSize(theme::NAME_SIZE)
-        };
+        let name_font = font(
+            TEXT_BASE,
+            if selected {
+                Weight::Semibold
+            } else {
+                Weight::Regular
+            },
+        );
         let name = make_label(
             mtm,
             &account.account_name,
-            rect(name_x, y + 5.0, name_right - ROW_GAP - name_x, 18.0),
+            rect(
+                name_x,
+                centered(y, ROW_HEIGHT, NAME_HEIGHT),
+                name_right - ROW_GAP - name_x,
+                NAME_HEIGHT,
+            ),
             &name_font,
             &if account.is_active {
-                theme::TEXT
+                theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_SECONDARY
             }
@@ -1279,28 +1368,30 @@ impl AppDelegate {
             vec![("row", as_view(&background)), ("name", as_view(&name))];
 
         if let Some((text, bad)) = &tag {
+            // Etiqueta de estado em pílula (`rounded-full`).
+            let tag_y = centered(y, ROW_HEIGHT, TAG_HEIGHT);
             let tag_box = make_custom_box(
                 mtm,
-                rect(tag_x, y + 6.0, tag_w, 16.0),
+                rect(tag_x, tag_y, tag_w, TAG_HEIGHT),
                 &if *bad {
-                    theme::TAG_BAD
+                    theme::DANGER_SOFT
                 } else {
-                    theme::TAG_WARN
+                    theme::WARNING_SOFT
                 }
                 .color(),
-                4.0,
+                theme::radius_full(TAG_HEIGHT),
             );
             decorative(&tag_box);
             doc.addSubview(&tag_box);
             let tag_label = make_label(
                 mtm,
                 text,
-                rect(tag_x, y + 7.0, tag_w, 14.0),
+                rect(tag_x, centered(tag_y, TAG_HEIGHT, 14.0), tag_w, 14.0),
                 &tag_font,
                 &if *bad {
-                    theme::STATUS_BAD_TEXT
+                    theme::DANGER_TEXT
                 } else {
-                    theme::STATUS_WARN_TEXT
+                    theme::WARNING_TEXT
                 }
                 .color(),
             );
@@ -1310,28 +1401,34 @@ impl AppDelegate {
             parts.push(("tag", as_view(&tag_label)));
         }
         if let Some(text) = &shortcut {
+            let keycap_y = centered(y, ROW_HEIGHT, KEYCAP_HEIGHT);
             let keycap = make_custom_box(
                 mtm,
-                rect(keycap_x, y + 5.0, KEYCAP_WIDTH, KEYCAP_HEIGHT),
+                rect(keycap_x, keycap_y, KEYCAP_WIDTH, KEYCAP_HEIGHT),
                 &if selected {
                     theme::ACCENT_SOFT
                 } else {
-                    theme::KEYCAP_FILL
+                    theme::MUTED
                 }
                 .color(),
-                4.0,
+                RADIUS_SM,
             );
             decorative(&keycap);
             doc.addSubview(&keycap);
             let keycap_label = make_label(
                 mtm,
                 text,
-                rect(keycap_x, y + 6.0, KEYCAP_WIDTH, 16.0),
-                &tabular(theme::SMALL_TEXT_SIZE, false),
+                rect(
+                    keycap_x,
+                    centered(keycap_y, KEYCAP_HEIGHT, LABEL_HEIGHT),
+                    KEYCAP_WIDTH,
+                    LABEL_HEIGHT,
+                ),
+                &font_tabular(TEXT_XS, Weight::Medium),
                 &if selected {
                     theme::ACCENT_TEXT
                 } else {
-                    theme::KEYCAP_TEXT
+                    theme::TEXT_SECONDARY
                 }
                 .color(),
             );
@@ -1342,7 +1439,6 @@ impl AppDelegate {
         }
 
         // Alvo da linha: a linha inteira menos o ×.
-        let close_hit_x = close_draw_x - 2.0;
         let select = self.make_chrome_button(
             mtm,
             "",
@@ -1398,13 +1494,15 @@ impl AppDelegate {
             let close = self.make_chrome_button(
                 mtm,
                 "",
-                rect(close_hit_x, y, CLOSE_SIZE + 4.0, ROW_HEIGHT),
+                rect(close_hit_x, y, CLOSE_TARGET, ROW_HEIGHT),
                 ButtonStyle::Borderless,
                 sel!(closeSessionFromSidebar:),
                 acc_idx,
             );
             let close_label = format!("Encerrar sessão de {}", account.account_name);
-            close.set_symbol("xmark", &close_label, 9.0, unsafe { NSFontWeightSemibold });
+            close.set_symbol("xmark", &close_label, ICON_XS, unsafe {
+                NSFontWeightSemibold
+            });
             close.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas W")));
             close.setToolTip(Some(&NSString::from_str(&format!(
                 "{close_label} (mantém o perfil salvo)"
@@ -1414,13 +1512,15 @@ impl AppDelegate {
             let delete = self.make_chrome_button(
                 mtm,
                 "",
-                rect(close_hit_x, y, CLOSE_SIZE + 4.0, ROW_HEIGHT),
+                rect(close_hit_x, y, CLOSE_TARGET, ROW_HEIGHT),
                 ButtonStyle::Borderless,
                 sel!(deleteAccountFromSidebar:),
                 acc_idx,
             );
             let delete_label = format!("Remover perfil de {}", account.account_name);
-            delete.set_symbol("trash", &delete_label, 10.0, unsafe { NSFontWeightRegular });
+            delete.set_symbol("trash", &delete_label, ICON_XS, unsafe {
+                NSFontWeightRegular
+            });
             delete.setToolTip(Some(&NSString::from_str(&format!(
                 "{delete_label} permanentemente"
             ))));
@@ -1485,7 +1585,7 @@ impl AppDelegate {
         out: &mut ListBuilder,
     ) -> Retained<FlippedView> {
         let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, width, 100.0));
-        let mut y = 8.0;
+        let mut y = SPACE_2;
         let gx = ((width - RAIL_GROUP_WIDTH) / 2.0).clamp(0.0, RAIL_GROUP_X);
         for (index, group_view) in data.groups.iter().enumerate() {
             let group = &group_view.group;
@@ -1493,24 +1593,29 @@ impl AppDelegate {
             out.group_ids.push(group.id);
             let selected = data.current_group == Some(group.id);
             let at_limit = group_view.active_count >= group_view.max_concurrent_sessions;
-            let block_h = 52.0 + group_view.accounts.len() as f64 * RAIL_ACCOUNT_STEP + 2.0;
+            let block_h =
+                RAIL_HEADER_HEIGHT + SPACE_1 + group_view.accounts.len() as f64 * RAIL_ACCOUNT_STEP;
 
             let background = make_custom_box(
                 mtm,
                 rect(gx, y, RAIL_GROUP_WIDTH, block_h),
-                &fill_if(selected, theme::GROUP_SELECTED),
-                10.0,
+                &fill_if(selected, theme::SELECTED),
+                RADIUS_XL,
             );
             if selected {
-                apply_plate_contrast(&background);
-                out.plates.push(background.clone());
+                out.plate(&background, Plate::Overlay);
             }
             doc.addSubview(&background);
             doc.addSubview(&monogram_view(
                 mtm,
                 group_view,
-                rect(gx + 7.0, y + 6.0, 26.0, 26.0),
-                10.5,
+                rect(
+                    gx + (RAIL_GROUP_WIDTH - RAIL_MONOGRAM_SIZE) / 2.0,
+                    y + SPACE_2,
+                    RAIL_MONOGRAM_SIZE,
+                    RAIL_MONOGRAM_SIZE,
+                ),
+                TEXT_XS,
             ));
             let counter = make_label(
                 mtm,
@@ -1518,10 +1623,15 @@ impl AppDelegate {
                     "{}/{}",
                     group_view.active_count, group_view.max_concurrent_sessions
                 ),
-                rect(gx, y + 34.0, RAIL_GROUP_WIDTH, 13.0),
-                &tabular(9.5, false),
+                rect(
+                    gx,
+                    y + SPACE_2 + RAIL_MONOGRAM_SIZE + 2.0,
+                    RAIL_GROUP_WIDTH,
+                    13.0,
+                ),
+                &font_tabular(TEXT_2XS, Weight::Medium),
                 &if at_limit {
-                    theme::STATUS_WARN_TEXT
+                    theme::WARNING_TEXT
                 } else {
                     theme::TEXT_SECONDARY
                 }
@@ -1531,12 +1641,12 @@ impl AppDelegate {
             decorative(&counter);
             doc.addSubview(&counter);
             if selected {
-                doc.addSubview(&mark_label(mtm, gx + 1.0, y + 1.0));
+                doc.addSubview(&mark_label(mtm, gx + MARK_INSET, y + MARK_INSET));
             }
             let select = self.make_chrome_button(
                 mtm,
                 "",
-                rect(gx, y, RAIL_GROUP_WIDTH, 48.0),
+                rect(gx, y, RAIL_GROUP_WIDTH, RAIL_HEADER_HEIGHT),
                 ButtonStyle::Borderless,
                 sel!(selectGroupFromSidebar:),
                 group_idx,
@@ -1567,7 +1677,7 @@ impl AppDelegate {
 
             // Contas numeradas pela posição entre as ativas do grupo: no grupo atual, é o ⌘N.
             let mut active_pos = 0;
-            let mut ay = y + 52.0;
+            let mut ay = y + RAIL_HEADER_HEIGHT + SPACE_1;
             for account in &group_view.accounts {
                 let acc_idx = out.account_ids.len() as isize;
                 out.account_ids.push(account.id);
@@ -1584,23 +1694,20 @@ impl AppDelegate {
                     let plate = make_custom_box(
                         mtm,
                         rect(ax, ay, RAIL_ACCOUNT_SIZE, RAIL_ACCOUNT_SIZE),
-                        &theme::PLATE.color(),
-                        8.0,
+                        &theme::SURFACE_RAISED.color(),
+                        RADIUS_LG,
                     );
-                    apply_plate_contrast(&plate);
-                    out.plates.push(plate.clone());
+                    out.plate(&plate, Plate::Raised);
                     doc.addSubview(&plate);
-                    doc.addSubview(&mark_label(mtm, ax + 1.0, ay + 1.0));
+                    doc.addSubview(&mark_label(mtm, ax + MARK_INSET, ay + MARK_INSET));
                 }
+                // Com número, o ponto vai para o canto; sem número, ao centro.
                 let dot_frame = if number.is_some() {
-                    rect(
-                        ax + RAIL_ACCOUNT_SIZE - 9.0,
-                        ay + RAIL_ACCOUNT_SIZE - 9.0,
-                        7.0,
-                        7.0,
-                    )
+                    let corner = RAIL_ACCOUNT_SIZE - SPACE_1 - DOT_SIZE;
+                    rect(ax + corner, ay + corner, DOT_SIZE, DOT_SIZE)
                 } else {
-                    rect(ax + 11.5, ay + 11.5, 7.0, 7.0)
+                    let middle = (RAIL_ACCOUNT_SIZE - DOT_SIZE) / 2.0;
+                    rect(ax + middle, ay + middle, DOT_SIZE, DOT_SIZE)
                 };
                 doc.addSubview(&status_dot(mtm, &state, dot_frame));
                 let button = self.make_chrome_button(
@@ -1611,9 +1718,9 @@ impl AppDelegate {
                     sel!(selectAccountFromSidebar:),
                     acc_idx,
                 );
-                button.setFont(Some(&semibold(theme::CONTROL_TEXT_SIZE)));
+                button.setFont(Some(&font(TEXT_SM, Weight::Semibold)));
                 button.set_title_color(if is_selected {
-                    theme::TEXT
+                    theme::TEXT_PRIMARY
                 } else {
                     theme::TEXT_SECONDARY
                 });
@@ -1664,18 +1771,23 @@ impl AppDelegate {
                 });
                 ay += RAIL_ACCOUNT_STEP;
             }
-            y += block_h + 6.0;
+            y += block_h + SPACE_2;
             if index + 1 < data.groups.len() {
                 let sep = make_custom_box(
                     mtm,
-                    rect(gx + 8.0, y - 3.0, 24.0, theme::DIVIDER_WIDTH),
-                    &theme::SEPARATOR.border(),
+                    rect(
+                        gx + SPACE_2,
+                        y - SPACE_1 - BORDER_WIDTH / 2.0,
+                        RAIL_GROUP_WIDTH - 2.0 * SPACE_2,
+                        BORDER_WIDTH,
+                    ),
+                    &theme::BORDER.border(),
                     0.0,
                 );
                 doc.addSubview(&sep);
             }
         }
-        doc.setFrame(rect(0.0, 0.0, width, y + 8.0));
+        doc.setFrame(rect(0.0, 0.0, width, y + SPACE_2));
         doc
     }
 
@@ -1781,7 +1893,7 @@ impl AppDelegate {
                     .addItemWithTitle(&NSString::from_str(&item_title));
                 if let Some(item) = tb.account_picker.lastItem() {
                     item.setTag(idx as isize);
-                    if let Some(image) = theme::session_image(&health.state, 8.0) {
+                    if let Some(image) = theme::session_image(&health.state, DOT_SIZE) {
                         item.setImage(Some(&image));
                     }
                 }
@@ -2228,12 +2340,23 @@ struct ListBuilder {
     key_views: Vec<Retained<NSView>>,
     account_ids: Vec<Uuid>,
     group_ids: Vec<Uuid>,
-    plates: Vec<Retained<NSBox>>,
+    plates: Vec<(Retained<NSBox>, Plate)>,
 }
+
+impl ListBuilder {
+    /// Estiliza a placa da seleção e a guarda para refazer o contraste quando ele mudar.
+    fn plate(&mut self, plate: &Retained<NSBox>, kind: Plate) {
+        theme::style_plate(plate, kind);
+        self.plates.push((plate.clone(), kind));
+    }
+}
+
+/// Caixa do ✓ de seleção (o símbolo tem 8 pt).
+const MARK_BOX: f64 = 10.0;
 
 /// ✓ de seleção (8 pt, `accent-text`) no canto superior esquerdo, coordenadas da lista.
 fn mark_label(mtm: MainThreadMarker, x: f64, y: f64) -> Retained<NSView> {
-    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(x, y, 10.0, 10.0));
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(x, y, MARK_BOX, MARK_BOX));
     if let Some(image) = theme::symbol("checkmark", "", 8.0, unsafe { NSFontWeightSemibold }) {
         view.setImage(Some(&image));
     }
@@ -2261,12 +2384,16 @@ fn monogram_view(
     frame: NSRect,
     font_size: f64,
 ) -> Retained<NSBox> {
-    let radius = if frame.size.width > 20.0 { 7.0 } else { 5.0 };
+    let radius = if frame.size.width > SPACE_5 {
+        RADIUS_MD
+    } else {
+        RADIUS_SM
+    };
     let color = theme::monogram_color(monogram_palette_index(&group_view.group.group_key));
     let monogram = make_custom_box(mtm, frame, &color, radius);
     monogram.setContentViewMargins(NSSize::ZERO);
-    let text_h = font_size + 4.0;
-    let font = unsafe { NSFont::systemFontOfSize_weight(font_size, NSFontWeightBold) };
+    let text_h = font_size + SPACE_1;
+    let font = font(font_size, Weight::Bold);
     let label = make_label(
         mtm,
         &monogram_text(&group_view.group.name),

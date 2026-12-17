@@ -1284,15 +1284,20 @@ define_class!(
         fn accessibility_display_options_did_change(&self, _notification: &NSNotification) {
             if let Some(sidebar) = self.ivars().sidebar_controls.get() {
                 for divider in &sidebar.horizontal_dividers {
-                    divider.setFillColor(&theme::SEPARATOR.border());
+                    divider.setFillColor(&theme::BORDER.border());
                 }
-                for plate in sidebar.selected_plates.borrow().iter() {
-                    apply_plate_contrast(plate);
+                for (plate, kind) in sidebar.selected_plates.borrow().iter() {
+                    theme::style_plate(plate, *kind);
+                }
+            }
+            if let Some(top_bar) = self.ivars().top_bar_controls.get() {
+                for divider in [&top_bar.separator, &top_bar.tools_separator] {
+                    divider.setFillColor(&theme::BORDER.border());
                 }
             }
             if let Some(tiles) = self.ivars().grid_tiles.get() {
                 for tile in tiles {
-                    tile.divider.setFillColor(&theme::SEPARATOR.border());
+                    tile.divider.setFillColor(&theme::BORDER.border());
                 }
             }
             self.relayout_views();
@@ -2110,7 +2115,7 @@ impl AppDelegate {
             theme::MIN_WINDOW_WIDTH,
             theme::MIN_WINDOW_HEIGHT,
         ));
-        window.setBackgroundColor(Some(&theme::WINDOW.color()));
+        window.setBackgroundColor(Some(&theme::BACKGROUND.color()));
         window.setTitle(ns_string!("Idle Hub"));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
 
@@ -2143,8 +2148,12 @@ impl AppDelegate {
         );
         game_container.setWantsLayer(true);
 
-        let grid_backdrop =
-            make_custom_box(mtm, game_container.bounds(), &theme::WINDOW.color(), 0.0);
+        let grid_backdrop = make_custom_box(
+            mtm,
+            game_container.bounds(),
+            &theme::BACKGROUND.color(),
+            0.0,
+        );
         grid_backdrop.setHidden(true);
         game_container.addSubview(&grid_backdrop);
 
@@ -2591,7 +2600,7 @@ impl AppDelegate {
                 NSPoint::new(card_x, card_y),
                 NSSize::new(NEW_TAB_CARD_WIDTH, NEW_TAB_CARD_HEIGHT),
             ),
-            &theme::WINDOW.color(),
+            &theme::BACKGROUND.color(),
             12.0,
         );
         card.setBorderWidth(1.0);
@@ -2715,7 +2724,7 @@ impl AppDelegate {
             sel!(cancelNewTab:),
             -1,
         );
-        cancel_button.set_title_color(theme::TEXT);
+        cancel_button.set_title_color(theme::TEXT_PRIMARY);
         cancel_button.setKeyEquivalent(ns_string!("\u{1b}"));
         card.addSubview(&cancel_button);
 
@@ -3780,7 +3789,7 @@ impl AppDelegate {
         let button = theme::Button::new(mtm, frame, style);
         button.setTitle(&NSString::from_str(title));
         button.setFont(Some(&*unsafe {
-            NSFont::systemFontOfSize_weight(theme::CONTROL_TEXT_SIZE, NSFontWeightMedium)
+            NSFont::systemFontOfSize_weight(theme::TEXT_SM, NSFontWeightMedium)
         }));
         button.setTag(tag);
         unsafe {
@@ -5649,9 +5658,8 @@ impl AppDelegate {
         let mut cards = Vec::new();
         if let Some(snap) = &snapshot {
             let name_font = unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightSemibold) };
-            let status_font = unsafe {
-                NSFont::systemFontOfSize_weight(theme::CONTROL_TEXT_SIZE, NSFontWeightMedium)
-            };
+            let status_font =
+                unsafe { NSFont::systemFontOfSize_weight(theme::TEXT_SM, NSFontWeightMedium) };
             let text_w = (inner_w - 190.0).max(220.0);
             for (index, game) in snap.catalog.games.iter().enumerate() {
                 let notes_lines = estimate_wrapped_lines(&game.compatibility.notes, text_w, 4);
@@ -8393,14 +8401,6 @@ fn copy_secret_to_pasteboard(secret: &str) -> NSInteger {
         );
     }
     pasteboard.changeCount()
-}
-
-fn apply_plate_contrast(plate: &NSBox) {
-    let increased = theme::increased_contrast();
-    plate.setBorderWidth(if increased { 1.0 } else { 0.0 });
-    if increased {
-        plate.setBorderColor(&theme::ICON_TERTIARY.color());
-    }
 }
 
 fn make_custom_box(
