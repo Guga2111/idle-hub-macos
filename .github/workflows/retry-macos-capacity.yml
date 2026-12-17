@@ -1,7 +1,7 @@
 name: Repetir por falta de runner macOS
 
 # Repete só os jobs cancelados quando o GitHub não conseguiu runner macOS arm64
-# hospedado ("not acquired by Runner" / "capacity constraints"). A decisão e o
+# hospedado (anotação "not acquired by Runner"). A decisão e o
 # laço de tentativas ficam em scripts/macos-capacity-retry.sh; ver a seção 8 de
 # docs/runbooks/release-dmg.md.
 #

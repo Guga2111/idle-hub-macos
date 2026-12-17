@@ -278,7 +278,7 @@ Na página do run, o job macOS aparece como **cancelado**, sem passos executados
 - `The job was not acquired by Runner of type hosted even after multiple attempts`
 - `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.`
 
-O run como um todo costuma terminar com `failure`. Pela API, o job tem `conclusion: "cancelled"` e `runner_name: ""`. Para diagnosticar um run sem repetir nada:
+Só a primeira prova a falta de runner: o aviso `Due to capacity constraints` aparece em qualquer job macOS que ficou na fila, inclusive nos cancelados por `concurrency` (que trazem `Canceling since a higher priority waiting request ...`). O run como um todo costuma terminar com `failure`. Pela API, o job tem `conclusion: "cancelled"` e `runner_name: ""`. Para diagnosticar um run sem repetir nada:
 
 ```sh
 scripts/macos-capacity-retry.sh decide <run_id> <run_attempt>
@@ -290,7 +290,7 @@ A última linha diz `decision=retry` (só falta de runner) ou `decision=skip` (q
 
 1. O workflow dispara em `workflow_run` (`completed`) de **CI** e **Release macOS DMG** e só roda quando a conclusão é `failure` ou `cancelled`.
 2. `scripts/macos-capacity-retry.sh run` lê os jobs da tentativa pela API e repete **somente** se:
-   - algum job está `cancelled`, com `runner_name` vazio e anotação contendo `not acquired by Runner` ou `capacity constraints`; e
+   - algum job está `cancelled`, com `runner_name` vazio e a anotação de falha `not acquired by Runner`; e
    - todos os outros jobs terminaram em `success`, `skipped` ou `neutral`.
 
    Falha de teste, build ou publicação, cancelamento manual, cancelamento por `concurrency` (job que já tinha começado ou que saiu da fila sem a anotação) e `timed_out` **não** são repetidos.

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Repete automaticamente um run do GitHub Actions que falhou SÓ porque o job
-# macOS (Apple Silicon) não conseguiu runner hospedado ("The job was not acquired
-# by Runner of type hosted even after multiple attempts" / "Due to capacity
-# constraints ..."). Qualquer outra falha ou cancelamento não é repetido.
+# macOS (Apple Silicon) não conseguiu runner hospedado (anotação "The job was not
+# acquired by Runner of type hosted even after multiple attempts"). Qualquer
+# outra falha ou cancelamento não é repetido.
 #
 # Uso:
 #   scripts/macos-capacity-retry.sh decide <run_id> <run_attempt>
@@ -21,7 +21,11 @@ set -euo pipefail
 MAX_ATTEMPTS=5          # tentativas totais do run (a original + 4 repetições)
 WAIT_BEFORE_RERUN=300   # segundos de espera antes de cada repetição
 POLL_INTERVAL=60        # segundos entre consultas enquanto a nova tentativa roda
-CAPACITY_PATTERN='not acquired by Runner|capacity constraints'
+# Só a anotação de falha "not acquired by Runner" prova que o job nunca achou
+# runner. O aviso "Due to capacity constraints ..." aparece em qualquer job macOS
+# que ficou na fila, inclusive nos cancelados por `concurrency` (run 50162043585),
+# e por isso não basta.
+CAPACITY_PATTERN='not acquired by Runner'
 
 die() { echo "erro: $*" >&2; exit 2; }
 
@@ -66,7 +70,7 @@ jobs_with_annotations() {
 
 # Decisão pura sobre a lista de jobs (stdin). Repetir só quando:
 #   - existe pelo menos um job "sem runner": cancelled, runner_name vazio e
-#     anotação de falta de capacidade; e
+#     anotação "not acquired by Runner"; e
 #   - todos os outros jobs terminaram em success, skipped ou neutral.
 # Um job com failure/timed_out, um cancelado que chegou a rodar (concurrency ou
 # cancelamento manual) ou um cancelado sem a anotação bloqueia a repetição.
