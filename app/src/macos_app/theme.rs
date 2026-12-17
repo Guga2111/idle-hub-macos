@@ -1,4 +1,16 @@
-//! Paleta sRGB e métricas dos controles da janela principal da especificação #273.
+//! Design system da janela principal: tokens no estilo Tailwind traduzidos para AppKit.
+//!
+//! Três camadas, como num `tailwind.config` + variáveis CSS de tema:
+//! 1. **Paleta**: escalas 50…950 (`ZINC` neutra, `BLUE` de acento e `GREEN`/`AMBER`/`RED`
+//!    de estado), com os valores da paleta padrão do Tailwind CSS v3 (licença MIT).
+//! 2. **Papéis semânticos**: `Color` com uma cor para Aqua e outra para Dark Aqua, escolhidas
+//!    na paleta (`BACKGROUND`, `SURFACE`, `BORDER`, `TEXT_*`, `ACCENT*`, `SUCCESS`…).
+//!    Os componentes usam só os papéis, nunca a paleta nem cores soltas.
+//! 3. **Escalas**: espaçamento em múltiplos de 4 pt, raios, tipografia, bordas e sombra.
+//!
+//! O contraste aumentado do macOS dobra a opacidade das bordas (`Color::border`) e contorna
+//! as placas selecionadas (`apply_plate_contrast`). A referência completa, com as tabelas
+//! por grupo, fica em `docs/design/2026-12-16-design-system/README.md`.
 
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -8,44 +20,89 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadOnly};
-use objc2_app_kit::NSWindow;
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath,
     NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont,
     NSFontAttributeName, NSFontWeight, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
-    NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedCell, NSSegmentedControl, NSStringDrawing,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
+    NSImageSymbolConfiguration, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedCell,
+    NSSegmentedControl, NSShadow, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWorkspace,
 };
+use objc2_app_kit::{NSBox, NSWindow};
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSArray, NSDictionary, NSInsetRect, NSPoint, NSPointInRect,
     NSRect, NSSize, NSString,
 };
 use objc2_web_kit::WKWebView;
 
-pub(super) const MIN_WINDOW_WIDTH: f64 = 860.0;
-pub(super) const MIN_WINDOW_HEIGHT: f64 = 540.0;
-pub(super) const CONTROL_HEIGHT: f64 = 28.0;
-pub(super) const DIVIDER_WIDTH: f64 = 0.5;
-pub(super) const CONTROL_RADIUS: f64 = 7.0;
-pub(super) const ROW_RADIUS: f64 = 6.0;
-pub(super) const GRID_PADDING: f64 = 8.0;
-pub(super) const GRID_GAP: f64 = 8.0;
-pub(super) const GRID_TILE_HEADER_HEIGHT: f64 = 28.0;
-pub(super) const GRID_TILE_BORDER_INSET: f64 = 1.0;
-pub(super) const GRID_TILE_RADIUS: f64 = 10.0;
-pub(super) const FOCUS_WIDTH: f64 = 2.0;
-pub(super) const NAME_SIZE: f64 = 13.0;
-pub(super) const SMALL_TEXT_SIZE: f64 = 11.0;
-pub(super) const CONTROL_TEXT_SIZE: f64 = 12.0;
-pub(super) const TOOLBAR_ICON_SIZE: f64 = 16.0;
-const SEGMENT_COMPACT_THRESHOLD: f64 = 720.0;
-const SEGMENT_RADIUS: f64 = 6.0;
-const SEGMENT_TRACK_RADIUS: f64 = 8.0;
-const SEGMENT_PADDING: f64 = 2.0;
-const SEGMENT_GAP: f64 = 2.0;
-const MARK_SIZE: f64 = 8.0;
+// ---------------------------------------------------------------------------
+// 1. Paleta
+
+/// Uma escala de 11 passos (50, 100, 200 … 900, 950) em sRGB `0xRRGGBB`.
+#[derive(Clone, Copy)]
+struct Scale([u32; 11]);
+
+impl Scale {
+    /// Passo da escala; um passo inexistente não compila (a avaliação é em `const`).
+    const fn at(self, step: u16) -> u32 {
+        let index = match step {
+            50 => 0,
+            100 => 1,
+            200 => 2,
+            300 => 3,
+            400 => 4,
+            500 => 5,
+            600 => 6,
+            700 => 7,
+            800 => 8,
+            900 => 9,
+            950 => 10,
+            _ => panic!("passo fora da escala 50…950"),
+        };
+        self.0[index]
+    }
+}
+
+const WHITE: u32 = 0xffffff;
+const ZINC: Scale = Scale([
+    0xfafafa, 0xf4f4f5, 0xe4e4e7, 0xd4d4d8, 0xa1a1aa, 0x71717a, 0x52525b, 0x3f3f46, 0x27272a,
+    0x18181b, 0x09090b,
+]);
+const BLUE: Scale = Scale([
+    0xeff6ff, 0xdbeafe, 0xbfdbfe, 0x93c5fd, 0x60a5fa, 0x3b82f6, 0x2563eb, 0x1d4ed8, 0x1e40af,
+    0x1e3a8a, 0x172554,
+]);
+const GREEN: Scale = Scale([
+    0xf0fdf4, 0xdcfce7, 0xbbf7d0, 0x86efac, 0x4ade80, 0x22c55e, 0x16a34a, 0x15803d, 0x166534,
+    0x14532d, 0x052e16,
+]);
+const AMBER: Scale = Scale([
+    0xfffbeb, 0xfef3c7, 0xfde68a, 0xfcd34d, 0xfbbf24, 0xf59e0b, 0xd97706, 0xb45309, 0x92400e,
+    0x78350f, 0x451a03,
+]);
+const RED: Scale = Scale([
+    0xfef2f2, 0xfee2e2, 0xfecaca, 0xfca5a5, 0xf87171, 0xef4444, 0xdc2626, 0xb91c1c, 0x991b1b,
+    0x7f1d1d, 0x450a0a,
+]);
+
+/// `over` a `alpha` sobre `base`, já composto (para fundos que não podem ser translúcidos).
+const fn mix(base: u32, over: u32, alpha: f64) -> u32 {
+    let mut out = 0;
+    let mut shift = 0;
+    while shift <= 16 {
+        let b = ((base >> shift) & 0xff) as f64;
+        let o = ((over >> shift) & 0xff) as f64;
+        let c = b + (o - b) * alpha + 0.5;
+        out |= (c as u32) << shift;
+        shift += 8;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Papéis semânticos (claro, escuro)
 
 #[derive(Clone, Copy)]
 pub(super) struct Color {
@@ -53,60 +110,212 @@ pub(super) struct Color {
     dark: (u32, f64),
 }
 
-const fn opaque(light: u32, dark: u32) -> Color {
-    translucent((light, 1.0), (dark, 1.0))
+/// Papel opaco: o mesmo papel com um passo da paleta em cada aparência.
+const fn solid(light: u32, dark: u32) -> Color {
+    Color {
+        light: (light, 1.0),
+        dark: (dark, 1.0),
+    }
 }
 
-const fn translucent(light: (u32, f64), dark: (u32, f64)) -> Color {
+/// Papel translúcido, como `bg-zinc-950/5` no Tailwind: acompanha o fundo por baixo.
+const fn tint(light: (u32, f64), dark: (u32, f64)) -> Color {
     Color { light, dark }
 }
 
-pub(super) const WINDOW: Color = opaque(0xf6f6f7, 0x1c1c1f);
-pub(super) const SIDEBAR: Color = opaque(0xececee, 0x232327);
-pub(super) const TOOLBAR: Color = opaque(0xf8f8f9, 0x26262a);
-pub(super) const PLATE: Color = opaque(0xffffff, 0x36363c);
-pub(super) const CONTROL: Color = opaque(0xffffff, 0x3a3a40);
-pub(super) const TILE_HEADER: Color = opaque(0xf1f1f3, 0x232327);
-/// `tile-header` + véu `tile-header-selected` (`accent` a 10%), já composto: o quadro
-/// arredonda o fundo, e o véu não vaza pelos cantos.
-pub(super) const TILE_HEADER_SELECTED: Color = opaque(0xdae4f4, 0x252e3d);
-pub(super) const SEPARATOR: Color = translucent((0x000000, 0.10), (0xffffff, 0.09));
-pub(super) const SIDEBAR_EDGE: Color = translucent((0x000000, 0.09), (0x000000, 0.60));
-const CONTROL_BORDER: Color = translucent((0x000000, 0.14), (0xffffff, 0.10));
-pub(super) const TILE_BORDER: Color = translucent((0x000000, 0.12), (0xffffff, 0.10));
-const HOVER: Color = translucent((0x000000, 0.05), (0xffffff, 0.06));
-const PRESSED: Color = translucent((0x000000, 0.10), (0xffffff, 0.12));
-pub(super) const GROUP_SELECTED: Color = translucent((0x000000, 0.045), (0xffffff, 0.05));
-const SEG_TRACK: Color = translucent((0x000000, 0.06), (0xffffff, 0.07));
-pub(super) const TEXT: Color = opaque(0x1d1d1f, 0xececee);
-pub(super) const TEXT_SECONDARY: Color = opaque(0x535358, 0xbbbbc1);
-pub(super) const KEYCAP_TEXT: Color = opaque(0x4f4f54, 0xc4c4ca);
-pub(super) const ICON_TERTIARY: Color = opaque(0x6a6a70, 0x96969e);
-const TEXT_DISABLED: Color = translucent((0x000000, 0.25), (0xffffff, 0.25));
-pub(super) const ACCENT: Color = opaque(0x0a6cff, 0x3b8cff);
-pub(super) const ACCENT_TEXT: Color = opaque(0x004cbd, 0x98c4ff);
-const ACCENT_FILL: Color = opaque(ACCENT.light.0, 0x1f6fe5);
-pub(super) const ON_ACCENT: Color = opaque(0xffffff, 0xffffff);
-pub(super) const STATUS_OK: Color = opaque(0x187e35, 0x30d158);
-pub(super) const STATUS_WARN: Color = opaque(0x996500, 0xffb340);
-pub(super) const STATUS_BAD: Color = opaque(0xd12e24, 0xff5a4f);
-pub(super) const STATUS_WARN_TEXT: Color = opaque(0x714700, 0xffc35c);
-pub(super) const STATUS_BAD_TEXT: Color = opaque(0x981e17, 0xff9d94);
-const BADGE_TEXT: Color = opaque(0xffffff, 0x1d1d1f);
-pub(super) const KEYCAP_FILL: Color = translucent((0x000000, 0.06), (0xffffff, 0.08));
-pub(super) const ACCENT_SOFT: Color = translucent((ACCENT.light.0, 0.12), (ACCENT.dark.0, 0.18));
-pub(super) const TAG_WARN: Color =
-    translucent((STATUS_WARN.light.0, 0.14), (STATUS_WARN.dark.0, 0.14));
-pub(super) const TAG_BAD: Color =
-    translucent((STATUS_BAD.light.0, 0.14), (STATUS_BAD.dark.0, 0.14));
-/// Fundo dos monogramas (texto sempre branco), na ordem de `tokens.json`.
+// Superfícies
+/// Fundo da janela e da Grade (atrás dos quadros).
+pub(super) const BACKGROUND: Color = solid(ZINC.at(100), ZINC.at(950));
+/// Barra superior, cabeçalho dos quadros e controles com contorno.
+pub(super) const SURFACE: Color = solid(WHITE, ZINC.at(900));
+/// Fundo da barra lateral.
+pub(super) const SURFACE_SIDEBAR: Color = solid(ZINC.at(50), ZINC.at(900));
+/// Placa elevada: conta selecionada e segmento ativo.
+pub(super) const SURFACE_RAISED: Color = solid(WHITE, ZINC.at(800));
+/// Cabeçalho do quadro selecionado: `surface` + `accent` a 8%/12%, já composto, para o véu
+/// não vazar pelos cantos arredondados.
+pub(super) const SURFACE_SELECTED: Color = solid(
+    mix(WHITE, BLUE.at(600), 0.08),
+    mix(ZINC.at(900), BLUE.at(500), 0.12),
+);
+
+// Bordas (1 pt; o contraste aumentado dobra a opacidade)
+/// Divisórias, contorno dos quadros e das placas.
+pub(super) const BORDER: Color = tint((ZINC.at(950), 0.10), (WHITE, 0.10));
+/// Contorno de controles (botão com borda, segmento ativo).
+const BORDER_STRONG: Color = tint((ZINC.at(950), 0.15), (WHITE, 0.15));
+
+// Estados interativos (véus sobre qualquer superfície)
+const HOVER: Color = tint((ZINC.at(950), 0.05), (WHITE, 0.06));
+const PRESSED: Color = tint((ZINC.at(950), 0.10), (WHITE, 0.12));
+/// Grupo atual na barra lateral.
+pub(super) const SELECTED: Color = tint((ZINC.at(950), 0.05), (WHITE, 0.06));
+/// Preenchimento discreto: tecla ⌘N e trilho do controle Foco/Grade.
+pub(super) const MUTED: Color = tint((ZINC.at(950), 0.06), (WHITE, 0.08));
+
+// Texto e ícones
+pub(super) const TEXT_PRIMARY: Color = solid(ZINC.at(900), ZINC.at(50));
+pub(super) const TEXT_SECONDARY: Color = solid(ZINC.at(600), ZINC.at(400));
+/// Só ícones e indicadores (≥ 3:1), nunca texto.
+pub(super) const TEXT_TERTIARY: Color = solid(ZINC.at(500), ZINC.at(500));
+const TEXT_DISABLED: Color = tint((ZINC.at(950), 0.25), (WHITE, 0.25));
+
+// Acento
+/// Anel de foco, anel do quadro selecionado.
+pub(super) const ACCENT: Color = solid(BLUE.at(600), BLUE.at(500));
+/// Texto e ✓ de seleção sobre superfícies e sobre `accent-soft`.
+pub(super) const ACCENT_TEXT: Color = solid(BLUE.at(700), BLUE.at(400));
+/// Fundo do botão primário.
+const ACCENT_FILL: Color = solid(BLUE.at(600), BLUE.at(600));
+/// Tecla ⌘N da seleção.
+pub(super) const ACCENT_SOFT: Color = tint((BLUE.at(600), 0.10), (BLUE.at(500), 0.15));
+pub(super) const ON_ACCENT: Color = solid(WHITE, WHITE);
+
+// Estado da sessão
+pub(super) const SUCCESS: Color = solid(GREEN.at(700), GREEN.at(500));
+pub(super) const WARNING: Color = solid(AMBER.at(700), AMBER.at(400));
+pub(super) const DANGER: Color = solid(RED.at(600), RED.at(400));
+pub(super) const WARNING_TEXT: Color = solid(AMBER.at(800), AMBER.at(300));
+pub(super) const DANGER_TEXT: Color = solid(RED.at(700), RED.at(300));
+pub(super) const WARNING_SOFT: Color = tint((AMBER.at(500), 0.15), (AMBER.at(400), 0.15));
+pub(super) const DANGER_SOFT: Color = tint((RED.at(500), 0.12), (RED.at(400), 0.15));
+/// Texto sobre `danger` (contador de atenção).
+const ON_DANGER: Color = solid(WHITE, ZINC.at(950));
+
+/// Fundo dos monogramas dos jogos (texto sempre branco): passos 600/700 de oito matizes do
+/// Tailwind (blue, violet, pink, green, red, slate, teal, amber), na ordem de `tokens.json`.
 pub(super) const MONOGRAM_PALETTE: [u32; 8] = [
-    0x2f63c8, 0x7650c0, 0xb5336a, 0x2f7a34, 0xbf3a2f, 0x5a6476, 0x1d7a6e, 0xa65f14,
+    0x1d4ed8, 0x6d28d9, 0xbe185d, 0x15803d, 0xb91c1c, 0x475569, 0x0f766e, 0xb45309,
 ];
+
+// ---------------------------------------------------------------------------
+// 3. Escalas
+
+/// Espaçamento e tamanhos em múltiplos de 4 pt (`p-1` … `p-8` do Tailwind).
+pub(super) const SPACE_1: f64 = 4.0;
+pub(super) const SPACE_2: f64 = 8.0;
+pub(super) const SPACE_3: f64 = 12.0;
+pub(super) const SPACE_4: f64 = 16.0;
+pub(super) const SPACE_5: f64 = 20.0;
+pub(super) const SPACE_6: f64 = 24.0;
+pub(super) const SPACE_8: f64 = 32.0;
+
+/// Raios (`rounded-sm` … `rounded-xl`); `rounded-full` é `radius_full(altura)`.
+pub(super) const RADIUS_SM: f64 = 4.0;
+pub(super) const RADIUS_MD: f64 = 6.0;
+pub(super) const RADIUS_LG: f64 = 8.0;
+pub(super) const RADIUS_XL: f64 = 12.0;
+
+pub(super) const fn radius_full(height: f64) -> f64 {
+    height / 2.0
+}
+
+/// Tipografia: tamanhos em pt da fonte do sistema (SF Pro), com peso por `Weight`.
+/// `xs` legendas, contadores e RAM; `sm` controles e nome no quadro; `base` nomes na lista;
+/// `lg` título da barra superior. `2xs` só em etiquetas e monogramas.
+pub(super) const TEXT_2XS: f64 = 10.0;
+pub(super) const TEXT_XS: f64 = 11.0;
+pub(super) const TEXT_SM: f64 = 12.0;
+pub(super) const TEXT_BASE: f64 = 13.0;
+pub(super) const TEXT_LG: f64 = 15.0;
+
+/// Ícones SF Symbols.
+pub(super) const ICON_XS: f64 = 10.0;
+pub(super) const ICON_SM: f64 = 12.0;
+pub(super) const ICON_MD: f64 = 14.0;
+pub(super) const ICON_LG: f64 = 16.0;
+
+#[derive(Clone, Copy)]
+pub(super) enum Weight {
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+impl Weight {
+    fn value(self) -> NSFontWeight {
+        unsafe {
+            match self {
+                Weight::Regular => NSFontWeightRegular,
+                Weight::Medium => NSFontWeightMedium,
+                Weight::Semibold => NSFontWeightSemibold,
+                Weight::Bold => NSFontWeightBold,
+            }
+        }
+    }
+}
+
+pub(super) fn font(size: f64, weight: Weight) -> Retained<NSFont> {
+    NSFont::systemFontOfSize_weight(size, weight.value())
+}
+
+/// Algarismos de largura fixa (`tabular-nums`): contadores, RAM e ⌘N.
+pub(super) fn font_tabular(size: f64, weight: Weight) -> Retained<NSFont> {
+    NSFont::monospacedDigitSystemFontOfSize_weight(size, weight.value())
+}
+
+/// Bordas e anel de foco (`border`, `ring-2`).
+pub(super) const BORDER_WIDTH: f64 = 1.0;
+pub(super) const FOCUS_WIDTH: f64 = 2.0;
+
+/// Sombra sutil das placas elevadas (`shadow-sm`): 1 pt para baixo, desfoque de 2 pt.
+const SHADOW_SM: Color = tint((ZINC.at(950), 0.08), (0x000000, 0.40));
+const SHADOW_SM_BLUR: f64 = 2.0;
+
+fn shadow_sm() -> Retained<NSShadow> {
+    let shadow = NSShadow::new();
+    // O deslocamento fica no sistema base (não invertido): y negativo é para baixo.
+    shadow.setShadowOffset(NSSize::new(0.0, -1.0));
+    shadow.setShadowBlurRadius(SHADOW_SM_BLUR);
+    shadow.setShadowColor(Some(&SHADOW_SM.color()));
+    shadow
+}
+
+/// Placa de seleção da barra lateral.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Plate {
+    /// Grupo atual: véu `selected`; contorno só com contraste aumentado.
+    Overlay,
+    /// Conta selecionada: `surface-raised` com borda e `shadow-sm`.
+    Raised,
+}
+
+/// Borda, sombra e contraste aumentado de uma placa; refeito quando a acessibilidade muda.
+pub(super) fn style_plate(plate: &NSBox, kind: Plate) {
+    let increased = increased_contrast();
+    let bordered = increased || kind == Plate::Raised;
+    plate.setBorderWidth(if bordered { BORDER_WIDTH } else { 0.0 });
+    if bordered {
+        plate.setBorderColor(&if increased { TEXT_TERTIARY } else { BORDER }.color());
+    }
+    if kind == Plate::Raised {
+        plate.setWantsLayer(true);
+        plate.setShadow(Some(&shadow_sm()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Métricas da janela e dos componentes, compostas a partir das escalas.
+
+pub(super) const MIN_WINDOW_WIDTH: f64 = 860.0;
+pub(super) const MIN_WINDOW_HEIGHT: f64 = 540.0;
+/// Altura de controles e alvos (`h-7`).
+pub(super) const CONTROL_HEIGHT: f64 = 7.0 * SPACE_1;
+pub(super) const GRID_PADDING: f64 = SPACE_2;
+pub(super) const GRID_GAP: f64 = SPACE_2;
+pub(super) const GRID_TILE_HEADER_HEIGHT: f64 = CONTROL_HEIGHT;
+pub(super) const GRID_TILE_BORDER_INSET: f64 = BORDER_WIDTH;
+pub(super) const GRID_TILE_RADIUS: f64 = RADIUS_LG;
+const SEGMENT_COMPACT_THRESHOLD: f64 = 720.0;
+const SEGMENT_PADDING: f64 = 2.0;
+const SEGMENT_GAP: f64 = 2.0;
+const MARK_SIZE: f64 = 8.0;
+const BADGE_HEIGHT: f64 = SPACE_4;
 
 pub(super) fn monogram_color(index: usize) -> Retained<NSColor> {
     let rgb = MONOGRAM_PALETTE[index % MONOGRAM_PALETTE.len()];
-    opaque(rgb, rgb).color()
+    solid(rgb, rgb).color()
 }
 
 pub(super) fn increased_contrast() -> bool {
@@ -120,9 +329,10 @@ fn srgb((rgb, alpha): (u32, f64)) -> Retained<NSColor> {
 
 impl Color {
     pub(super) fn with_alpha(self, light: f64, dark: f64) -> Self {
-        translucent((self.light.0, light), (self.dark.0, dark))
+        tint((self.light.0, light), (self.dark.0, dark))
     }
 
+    /// Para bordas e divisórias: com contraste aumentado, a opacidade dobra.
     pub(super) fn border(self) -> Retained<NSColor> {
         if increased_contrast() {
             self.with_alpha((self.light.1 * 2.0).min(1.0), (self.dark.1 * 2.0).min(1.0))
@@ -195,6 +405,15 @@ fn draw_pill(rect: NSRect, radius: f64, color: &NSColor) {
     path.fill();
 }
 
+/// Placa elevada (`bg-white shadow-sm border`): fundo `surface-raised`, sombra e contorno.
+fn draw_raised(rect: NSRect, radius: f64) {
+    NSGraphicsContext::saveGraphicsState_class();
+    shadow_sm().set();
+    draw_pill(rect, radius, &SURFACE_RAISED.color());
+    NSGraphicsContext::restoreGraphicsState_class();
+    draw_border(rect, radius, BORDER_WIDTH, &BORDER_STRONG.border());
+}
+
 fn draw_border(rect: NSRect, radius: f64, width: f64, color: &NSColor) {
     let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
         NSInsetRect(rect, width / 2.0, width / 2.0),
@@ -242,7 +461,10 @@ fn add_tracking(view: &NSView, movements: bool) {
 fn hovered_point(view: &NSView) -> Option<NSPoint> {
     let window = view.window().filter(|window| window.isKeyWindow())?;
     let point = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
-    NSPointInRect(point, view.visibleRect()).then_some(point)
+    // Sem `clipsToBounds` (padrão desde o macOS 14), `visibleRect` passa dos limites da vista:
+    // sem o teste de `bounds`, todo botão da janela pintava `hover` ao mesmo tempo.
+    (NSPointInRect(point, view.bounds()) && NSPointInRect(point, view.visibleRect()))
+        .then_some(point)
 }
 
 struct Text {
@@ -303,19 +525,26 @@ define_class!(
             let selected = style == ButtonStyle::Toggle && self.state() == NSControlStateValueOn;
             let pressed = self.isEnabled() && self.cell().is_some_and(|cell| cell.isHighlighted());
             if style == ButtonStyle::Primary {
-                draw_pill(rect, CONTROL_RADIUS, &ACCENT_FILL.color());
+                draw_pill(rect, RADIUS_MD, &ACCENT_FILL.color());
             } else if style == ButtonStyle::Bordered {
-                draw_pill(rect, CONTROL_RADIUS, &CONTROL.color());
-                draw_border(rect, CONTROL_RADIUS, DIVIDER_WIDTH, &CONTROL_BORDER.border());
+                // A sombra fica dentro dos limites: a placa encolhe 1 pt embaixo.
+                let mut plate = rect;
+                plate.size.height -= BORDER_WIDTH;
+                if self.isFlipped() {
+                    draw_raised(plate, RADIUS_MD);
+                } else {
+                    plate.origin.y += BORDER_WIDTH;
+                    draw_raised(plate, RADIUS_MD);
+                }
             }
             if selected || pressed {
-                draw_pill(rect, CONTROL_RADIUS, &PRESSED.color());
+                draw_pill(rect, RADIUS_MD, &PRESSED.color());
             } else if self.isEnabled()
                 && matches!(style, ButtonStyle::Toggle | ButtonStyle::Borderless)
                 && NSEvent::pressedMouseButtons() == 0
                 && hovered_point(self).is_some()
             {
-                draw_pill(rect, CONTROL_RADIUS, &HOVER.color());
+                draw_pill(rect, RADIUS_MD, &HOVER.color());
             }
             unsafe { let _: () = msg_send![super(self), drawRect: dirty]; }
             if selected {
@@ -323,14 +552,17 @@ define_class!(
             }
             let attention = self.ivars().attention.get();
             if attention > 0 {
-                let font = unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(9.5, NSFontWeightBold) };
-                let text = Text::new(NSString::from_str(&attention.to_string()), &font, BADGE_TEXT);
-                let width = (text.size.width + 8.0).max(16.0);
-                let badge = NSRect::new(NSPoint::new(rect.max().x - width - 5.0, rect.mid().y - 8.0), NSSize::new(width, 16.0));
-                draw_pill(badge, 8.0, &STATUS_BAD.color());
+                let font = font_tabular(TEXT_2XS, Weight::Bold);
+                let text = Text::new(NSString::from_str(&attention.to_string()), &font, ON_DANGER);
+                let width = (text.size.width + SPACE_2).max(BADGE_HEIGHT);
+                let badge = NSRect::new(
+                    NSPoint::new(rect.max().x - width - SPACE_1, rect.mid().y - BADGE_HEIGHT / 2.0),
+                    NSSize::new(width, BADGE_HEIGHT),
+                );
+                draw_pill(badge, radius_full(BADGE_HEIGHT), &DANGER.color());
                 text.draw(badge.mid().x - text.size.width / 2.0, badge.mid().y);
             }
-            draw_focus(self, CONTROL_RADIUS);
+            draw_focus(self, RADIUS_MD);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -401,7 +633,9 @@ impl Button {
         };
         let description = description.map(|text| NSString::from_str(&text));
         self.setAccessibilityValueDescription(description.as_deref());
-        self.setContentTintColor(Some(&if open { TEXT } else { TEXT_SECONDARY }.color()));
+        self.setContentTintColor(Some(
+            &if open { TEXT_PRIMARY } else { TEXT_SECONDARY }.color(),
+        ));
         NSView::setNeedsDisplay(self, true);
     }
 
@@ -427,11 +661,11 @@ pub(super) fn title_color(button: &NSButton, color: Color) {
 /// Indicador de estado da sessão (#273 § 7): a forma muda junto com a cor.
 pub(super) fn session_image(state: &SessionHealthState, size: f64) -> Option<Retained<NSImage>> {
     let (name, color) = match state {
-        SessionHealthState::Active => ("circle.fill", STATUS_OK),
-        SessionHealthState::Connecting => ("diamond.fill", ICON_TERTIARY),
-        SessionHealthState::Reconnecting { .. } => ("circle.inset.filled", STATUS_WARN),
-        SessionHealthState::AttentionRequired { .. } => ("triangle.fill", STATUS_BAD),
-        SessionHealthState::Closed => ("circle", ICON_TERTIARY),
+        SessionHealthState::Active => ("circle.fill", SUCCESS),
+        SessionHealthState::Connecting => ("diamond.fill", TEXT_TERTIARY),
+        SessionHealthState::Reconnecting { .. } => ("circle.inset.filled", WARNING),
+        SessionHealthState::AttentionRequired { .. } => ("triangle.fill", DANGER),
+        SessionHealthState::Closed => ("circle", TEXT_TERTIARY),
     };
     let image = symbol(name, "", size, unsafe { NSFontWeightRegular })?;
     let config =
@@ -471,11 +705,11 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let track = self.bounds();
-            draw_pill(track, SEGMENT_TRACK_RADIUS, &SEG_TRACK.color());
+            draw_pill(track, RADIUS_LG, &MUTED.color());
             let segment_w = (track.size.width - 2.0 * SEGMENT_PADDING - SEGMENT_GAP) / 2.0;
             let hovered = hovered_point(self);
             let pressed = self.ivars().tracking_click.get();
-            let font = unsafe { NSFont::systemFontOfSize_weight(CONTROL_TEXT_SIZE, NSFontWeightMedium) };
+            let font = font(TEXT_SM, Weight::Medium);
             for index in 0..2 {
                 let rect = NSRect::new(
                     NSPoint::new(track.origin.x + SEGMENT_PADDING + index as f64 * (segment_w + SEGMENT_GAP), track.origin.y + SEGMENT_PADDING),
@@ -484,35 +718,34 @@ define_class!(
                 let enabled = self.isEnabled() && self.isEnabledForSegment(index);
                 let selected = self.isSelectedForSegment(index);
                 if selected {
-                    draw_pill(rect, SEGMENT_RADIUS, &CONTROL.color());
-                    draw_border(rect, SEGMENT_RADIUS, DIVIDER_WIDTH, &CONTROL_BORDER.border());
+                    draw_raised(rect, RADIUS_MD);
                 }
                 if enabled && hovered.is_some_and(|point| NSPointInRect(point, rect)) {
                     if pressed {
-                        draw_pill(rect, SEGMENT_RADIUS, &PRESSED.color());
+                        draw_pill(rect, RADIUS_MD, &PRESSED.color());
                     } else if !selected && NSEvent::pressedMouseButtons() == 0 {
-                        draw_pill(rect, SEGMENT_RADIUS, &HOVER.color());
+                        draw_pill(rect, RADIUS_MD, &HOVER.color());
                     }
                 }
-                let color = if !enabled { TEXT_DISABLED } else if selected { TEXT } else { TEXT_SECONDARY };
+                let color = if !enabled { TEXT_DISABLED } else if selected { TEXT_PRIMARY } else { TEXT_SECONDARY };
                 let Some(icon) = self.imageForSegment(index) else { continue; };
                 let text = (!self.ivars().compact.get())
                     .then(|| self.labelForSegment(index))
                     .flatten()
                     .map(|label| Text::new(label, &font, color));
                 let icon_w = icon.size().width;
-                let text_w = text.as_ref().map_or(0.0, |text| text.size.width + 4.0);
-                let mark_slot = MARK_SIZE + 4.0;
+                let text_w = text.as_ref().map_or(0.0, |text| text.size.width + SPACE_1);
+                let mark_slot = MARK_SIZE + SPACE_1;
                 let x = rect.mid().x - (mark_slot + icon_w + text_w) / 2.0;
                 if selected {
                     draw_mark(x, rect.mid().y);
                 }
                 draw_symbol(&icon, color, x + mark_slot, rect.mid().y);
                 if let Some(text) = text {
-                    text.draw(x + mark_slot + icon_w + 4.0, rect.mid().y);
+                    text.draw(x + mark_slot + icon_w + SPACE_1, rect.mid().y);
                 }
             }
-            draw_focus(self, SEGMENT_TRACK_RADIUS);
+            draw_focus(self, RADIUS_LG);
         }
 
         #[unsafe(method(keyDown:))]
@@ -611,7 +844,7 @@ impl ModeControl {
             );
             control.setLabel_forSegment(&NSString::from_str(label), index);
             control.setImage_forSegment(
-                symbol(name, label, 14.0, unsafe { NSFontWeightRegular }).as_deref(),
+                symbol(name, label, ICON_MD, unsafe { NSFontWeightRegular }).as_deref(),
                 index,
             );
             control.setToolTip_forSegment(Some(&NSString::from_str(shortcut)), index);
@@ -643,5 +876,131 @@ impl ModeControl {
             self.setWidth_forSegment(segment_w, index);
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Composição sRGB de `(rgb, alfa)` sobre um fundo opaco, como o AppKit desenha.
+    fn over((rgb, alpha): (u32, f64), base: [f64; 3]) -> [f64; 3] {
+        let channel = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
+        let top = [channel(16), channel(8), channel(0)];
+        [0, 1, 2].map(|i| base[i] + (top[i] - base[i]) * alpha)
+    }
+
+    fn luminance(rgb: [f64; 3]) -> f64 {
+        let lin = |c: f64| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+    }
+
+    fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// Resolve uma pilha de camadas (a primeira opaca) numa aparência.
+    fn stack(layers: &[Color], dark: bool) -> [f64; 3] {
+        layers.iter().fold([0.0; 3], |base, color| {
+            over(if dark { color.dark } else { color.light }, base)
+        })
+    }
+
+    /// WCAG 2.x: texto ≥ 4,5:1; ícones e indicadores ≥ 3:1 (#273 § 3), claro e escuro.
+    #[test]
+    fn roles_meet_wcag_contrast_in_both_appearances() {
+        let surfaces: [&[Color]; 6] = [
+            &[BACKGROUND],
+            &[SURFACE],
+            &[SURFACE_SIDEBAR],
+            &[SURFACE_SIDEBAR, SELECTED],
+            &[SURFACE_RAISED],
+            &[SURFACE_SELECTED],
+        ];
+        let mut pairs: Vec<(&str, Color, Vec<Color>, f64)> = Vec::new();
+        for surface in surfaces {
+            for (name, fg) in [
+                ("text-primary", TEXT_PRIMARY),
+                ("text-secondary", TEXT_SECONDARY),
+            ] {
+                pairs.push((name, fg, surface.to_vec(), 4.5));
+            }
+            for (name, fg) in [
+                ("text-tertiary", TEXT_TERTIARY),
+                ("accent", ACCENT),
+                ("success", SUCCESS),
+                ("warning", WARNING),
+                ("danger", DANGER),
+            ] {
+                pairs.push((name, fg, surface.to_vec(), 3.0));
+            }
+            pairs.push(("accent-text", ACCENT_TEXT, surface.to_vec(), 4.5));
+        }
+        // Peças compostas: ⌘N, etiquetas de estado, botões e o contador de atenção.
+        for base in [SURFACE, SURFACE_SIDEBAR, SURFACE_RAISED, SURFACE_SELECTED] {
+            pairs.push(("⌘N", TEXT_SECONDARY, vec![base, MUTED], 4.5));
+            pairs.push(("⌘N selecionado", ACCENT_TEXT, vec![base, ACCENT_SOFT], 4.5));
+            pairs.push((
+                "etiqueta aviso",
+                WARNING_TEXT,
+                vec![base, WARNING_SOFT],
+                4.5,
+            ));
+            pairs.push(("etiqueta erro", DANGER_TEXT, vec![base, DANGER_SOFT], 4.5));
+        }
+        pairs.push(("botão primário", ON_ACCENT, vec![ACCENT_FILL], 4.5));
+        pairs.push(("contador de atenção", ON_DANGER, vec![DANGER], 4.5));
+
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            for (name, fg, bg, min) in &pairs {
+                let back = stack(bg, dark);
+                let value = ratio(over(if dark { fg.dark } else { fg.light }, back), back);
+                if value < *min {
+                    failures.push(format!(
+                        "{name} {} sobre {:?}: {value:.2} < {min}",
+                        if dark { "escuro" } else { "claro" },
+                        back.map(|c| (c * 255.0).round() as u8),
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn monograms_keep_white_text_readable() {
+        for rgb in MONOGRAM_PALETTE {
+            let back = over((rgb, 1.0), [0.0; 3]);
+            assert!(ratio([1.0; 3], back) >= 4.5, "{rgb:06x}");
+        }
+    }
+
+    #[test]
+    fn spacing_scale_is_multiple_of_four() {
+        for value in [
+            SPACE_1,
+            SPACE_2,
+            SPACE_3,
+            SPACE_4,
+            SPACE_5,
+            SPACE_6,
+            SPACE_8,
+            CONTROL_HEIGHT,
+            RADIUS_SM,
+            RADIUS_LG,
+            RADIUS_XL,
+        ] {
+            assert_eq!(value % 4.0, 0.0, "{value}");
+        }
+        assert_eq!(mix(WHITE, 0x000000, 0.5), 0x808080);
+        assert_eq!(ZINC.at(950), 0x09090b);
     }
 }

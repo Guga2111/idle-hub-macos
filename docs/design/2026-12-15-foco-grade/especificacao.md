@@ -1,5 +1,7 @@
 # #273 — Aparência e estados dos componentes (Foco e Grade)
 
+> **Atualização de 16/12/2026:** na janela principal, as cores, os raios e a tipografia passaram a vir do [design system em tokens](../2026-12-16-design-system/README.md) (`theme.rs`). Os estados, a estrutura e as regras de acessibilidade descritos aqui continuam valendo.
+
 - **Data:** 15/12/2026
 - **Tarefa Oriens:** #273 (Projeto 5 — Idle Hub para macOS, Objetivo 36 — direção visual nativa)
 - **Base:** `87a6878` (`main`, mockups da #272). Os mockups de [`proposta/`](proposta/) foram renderizados de novo com os valores desta especificação.

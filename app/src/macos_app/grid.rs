@@ -19,15 +19,16 @@ use objc2::rc::Retained;
 use objc2::{sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSApplication, NSBox, NSColor, NSFont,
-    NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImageView,
-    NSTextAlignment, NSTextField, NSView,
+    NSFontWeightRegular, NSFontWeightSemibold, NSImageView, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CACornerMask;
 use serde_json::{json, Value};
 
 use super::sidebar::session_tag;
-use super::theme::{self, ButtonStyle};
+use super::theme::{
+    self, font, font_tabular, ButtonStyle, Weight, ICON_MD, RADIUS_SM, TEXT_2XS, TEXT_SM, TEXT_XS,
+};
 use super::{make_custom_box, make_label, ns_rect_to_json, to_ns_rect, AppDelegate};
 use crate::layout::{
     compute_tile_header_layout, grid_selection_ring_frame, monogram_palette_index, monogram_text,
@@ -38,8 +39,6 @@ use crate::memory::{self, TabMemory};
 use crate::model::AccountProfile;
 use crate::recovery::SessionHealthSnapshot;
 
-const TAG_FONT_SIZE: f64 = 10.5;
-const MONOGRAM_FONT_SIZE: f64 = 9.0;
 const RING_RADIUS: f64 = theme::GRID_TILE_RADIUS + theme::FOCUS_WIDTH;
 
 pub(super) struct GridTileControls {
@@ -90,10 +89,6 @@ pub(super) struct TileInfo<'a> {
     pub(super) health: &'a SessionHealthSnapshot,
 }
 
-fn font(size: f64, weight: objc2_app_kit::NSFontWeight) -> Retained<NSFont> {
-    NSFont::systemFontOfSize_weight(size, weight)
-}
-
 /// Nome de uma linha que trunca com reticências (#273 § 8.6).
 fn single_line(label: &NSTextField) {
     label.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
@@ -138,12 +133,12 @@ impl AppDelegate {
         let container = make_custom_box(
             mtm,
             NSRect::ZERO,
-            &theme::TILE_HEADER.color(),
+            &theme::SURFACE.color(),
             theme::GRID_TILE_RADIUS,
         );
         container.setContentViewMargins(NSSize::ZERO);
         container.setBorderWidth(theme::GRID_TILE_BORDER_INSET);
-        container.setBorderColor(&theme::TILE_BORDER.border());
+        container.setBorderColor(&theme::BORDER.border());
         container.setAccessibilityElement(true);
         container.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
         container.setHidden(true);
@@ -154,7 +149,7 @@ impl AppDelegate {
         header.setHidden(true);
         parent.addSubview(&header);
 
-        let divider = make_custom_box(mtm, NSRect::ZERO, &theme::SEPARATOR.border(), 0.0);
+        let divider = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.border(), 0.0);
         divider.setAccessibilityElement(false);
         header.addSubview(&divider);
 
@@ -170,69 +165,50 @@ impl AppDelegate {
         mark.setAccessibilityElement(false);
         header.addSubview(&mark);
 
-        let keycap = make_custom_box(mtm, NSRect::ZERO, &theme::KEYCAP_FILL.color(), 4.0);
+        let keycap = make_custom_box(mtm, NSRect::ZERO, &theme::MUTED.color(), RADIUS_SM);
         keycap.setContentViewMargins(NSSize::ZERO);
         keycap.setAccessibilityElement(false);
         let keycap_label = decorative_label(
             mtm,
-            &*unsafe {
-                NSFont::monospacedDigitSystemFontOfSize_weight(
-                    theme::SMALL_TEXT_SIZE,
-                    NSFontWeightMedium,
-                )
-            },
-            theme::KEYCAP_TEXT,
+            &font_tabular(TEXT_XS, Weight::Medium),
+            theme::TEXT_SECONDARY,
         );
         keycap_label.setAlignment(NSTextAlignment::Center);
         header.addSubview(&keycap);
         header.addSubview(&keycap_label);
 
-        let monogram = make_custom_box(mtm, NSRect::ZERO, &NSColor::clearColor(), 5.0);
+        let monogram = make_custom_box(mtm, NSRect::ZERO, &NSColor::clearColor(), RADIUS_SM);
         monogram.setContentViewMargins(NSSize::ZERO);
         monogram.setAccessibilityElement(false);
-        let monogram_label = decorative_label(
-            mtm,
-            &font(MONOGRAM_FONT_SIZE, unsafe { NSFontWeightBold }),
-            theme::ON_ACCENT,
-        );
+        let monogram_label = decorative_label(mtm, &font(TEXT_2XS, Weight::Bold), theme::ON_ACCENT);
         monogram_label.setAlignment(NSTextAlignment::Center);
         header.addSubview(&monogram);
         header.addSubview(&monogram_label);
 
-        let name = decorative_label(
-            mtm,
-            &font(theme::CONTROL_TEXT_SIZE, unsafe { NSFontWeightMedium }),
-            theme::TEXT,
-        );
+        let name = decorative_label(mtm, &font(TEXT_SM, Weight::Medium), theme::TEXT_PRIMARY);
         single_line(&name);
         header.addSubview(&name);
-        let game = decorative_label(
-            mtm,
-            &font(theme::SMALL_TEXT_SIZE, unsafe { NSFontWeightRegular }),
-            theme::TEXT_SECONDARY,
-        );
+        let game = decorative_label(mtm, &font(TEXT_XS, Weight::Regular), theme::TEXT_SECONDARY);
         single_line(&game);
         header.addSubview(&game);
 
-        let tag = make_custom_box(mtm, NSRect::ZERO, &theme::TAG_WARN.color(), 4.0);
-        tag.setAccessibilityElement(false);
-        let tag_label = decorative_label(
+        // Etiqueta de estado em pílula, como na barra lateral.
+        let tag = make_custom_box(
             mtm,
-            &font(TAG_FONT_SIZE, unsafe { NSFontWeightSemibold }),
-            theme::STATUS_WARN_TEXT,
+            NSRect::ZERO,
+            &theme::WARNING_SOFT.color(),
+            theme::radius_full(TILE_LABEL_HEIGHT),
         );
+        tag.setAccessibilityElement(false);
+        let tag_label =
+            decorative_label(mtm, &font(TEXT_2XS, Weight::Semibold), theme::WARNING_TEXT);
         tag_label.setAlignment(NSTextAlignment::Center);
         header.addSubview(&tag);
         header.addSubview(&tag_label);
 
         let ram = decorative_label(
             mtm,
-            &*unsafe {
-                NSFont::monospacedDigitSystemFontOfSize_weight(
-                    theme::SMALL_TEXT_SIZE,
-                    NSFontWeightRegular,
-                )
-            },
+            &font_tabular(TEXT_XS, Weight::Regular),
             theme::TEXT_SECONDARY,
         );
         ram.setAlignment(NSTextAlignment::Right);
@@ -263,7 +239,7 @@ impl AppDelegate {
         focus_button.set_symbol(
             "arrow.up.left.and.arrow.down.right",
             "Focar conta",
-            13.0,
+            ICON_MD,
             unsafe { NSFontWeightRegular },
         );
         focus_button.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
@@ -306,12 +282,12 @@ impl AppDelegate {
         let inset = theme::GRID_TILE_BORDER_INSET;
 
         tile.container.setFrame(to_ns_rect(tile_frame));
-        tile.container.setBorderColor(&theme::TILE_BORDER.border());
+        tile.container.setBorderColor(&theme::BORDER.border());
         tile.container.setFillColor(
             &if info.selected {
-                theme::TILE_HEADER_SELECTED
+                theme::SURFACE_SELECTED
             } else {
-                theme::TILE_HEADER
+                theme::SURFACE
             }
             .color(),
         );
@@ -333,17 +309,17 @@ impl AppDelegate {
         let (width, height) = (header_frame.size.width, header_frame.size.height);
         tile.divider.setFrame(NSRect::new(
             NSPoint::ZERO,
-            NSSize::new(width, theme::DIVIDER_WIDTH),
+            NSSize::new(width, theme::BORDER_WIDTH),
         ));
-        tile.divider.setFillColor(&theme::SEPARATOR.border());
+        tile.divider.setFillColor(&theme::BORDER.border());
 
         let account_name = info.account.account_name.as_str();
         let name_font = font(
-            theme::CONTROL_TEXT_SIZE,
+            TEXT_SM,
             if info.selected {
-                unsafe { NSFontWeightSemibold }
+                Weight::Semibold
             } else {
-                unsafe { NSFontWeightMedium }
+                Weight::Medium
             },
         );
         tile.name.setFont(Some(&name_font));
@@ -356,14 +332,20 @@ impl AppDelegate {
             tile.tag_label.setStringValue(&NSString::from_str(text));
             tile.tag_label.setTextColor(Some(
                 &if bad {
-                    theme::STATUS_BAD_TEXT
+                    theme::DANGER_TEXT
                 } else {
-                    theme::STATUS_WARN_TEXT
+                    theme::WARNING_TEXT
                 }
                 .color(),
             ));
-            tile.tag
-                .setFillColor(&if bad { theme::TAG_BAD } else { theme::TAG_WARN }.color());
+            tile.tag.setFillColor(
+                &if bad {
+                    theme::DANGER_SOFT
+                } else {
+                    theme::WARNING_SOFT
+                }
+                .color(),
+            );
         }
 
         let reading = self.tab_memory(info.account.id);
@@ -377,7 +359,7 @@ impl AppDelegate {
                 has_shortcut: info.shortcut.is_some(),
                 tag_width: tag
                     .as_ref()
-                    .map(|_| tile.tag_label.fittingSize().width.ceil() + 10.0),
+                    .map(|_| tile.tag_label.fittingSize().width.ceil() + theme::SPACE_3),
                 ram_width: (tile_frame.width >= TILE_RAM_MIN_TILE_WIDTH)
                     .then(|| tile.ram.fittingSize().width.ceil()),
                 name_width: tile.name.fittingSize().width.ceil(),
@@ -400,7 +382,7 @@ impl AppDelegate {
             &if info.selected {
                 theme::ACCENT_SOFT
             } else {
-                theme::KEYCAP_FILL
+                theme::MUTED
             }
             .color(),
         );
@@ -408,7 +390,7 @@ impl AppDelegate {
             &if info.selected {
                 theme::ACCENT_TEXT
             } else {
-                theme::KEYCAP_TEXT
+                theme::TEXT_SECONDARY
             }
             .color(),
         ));
