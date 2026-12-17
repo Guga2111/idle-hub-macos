@@ -149,6 +149,103 @@ python3 docs/design/2026-12-16-design-system/ferramentas/capturar.py \
     --bin app/target/release/idle-hub --out docs/design/2026-12-16-design-system/depois
 ```
 
+## 8. Componentes das telas (2026-12-17)
+
+Catálogo (`⌘K`), Nova aba (`⌘T`), cofre de logins (`⌘⇧L`), Histórico (`⌘Y`), vínculo do Mac, painel lateral (`⌘⌥L`), avisos e estados vazios passaram a usar só os tokens acima. `macos_app.rs` não tem mais `NSColor::system*`, `NSFont::systemFontOfSize*` nem medidas soltas nessas telas: tudo passa por `theme::Type`, `theme::Tone`, `SPACE_*`, `RADIUS_*` e pelos construtores abaixo.
+
+### Botões (`theme::Button::text`)
+
+| Variante | Visual | Uso |
+| --- | --- | --- |
+| `Primary` | Pílula `ACCENT_FILL`, texto `ON_ACCENT`, `RADIUS_MD` | A ação principal de cada tela: Abrir aba, Salvar login, Vincular, Adicionar conta, Abrir canal |
+| `Bordered` | `SURFACE_RAISED` + borda `BORDER`, texto `TEXT_PRIMARY` | Ações secundárias: Cancelar, Fechar, Reconectar, Ranking, Abrir no navegador |
+| `Destructive` | Pílula `DANGER_FILL` (red-600), texto `ON_ACCENT` | Só o que apaga dados: Excluir login |
+| `Borderless` / `Toggle` | Sem placa, texto `TEXT_SECONDARY`, véu `HOVER`/`PRESSED` | Barra superior, barra lateral e Grade (já existiam) |
+
+Todos têm `CONTROL_HEIGHT` (28 pt), fonte `TEXT_SM` medium e anel de foco `ACCENT`. **Desativado:** opacidade 50% (`DISABLED_OPACITY`) no botão inteiro, sem trocar a cor, então continua legível como “indisponível”. `fitting_width()` dá a largura do título + `px-3`, arredondada para múltiplos de 4. `set_style` troca a variante em uso (Abrir no navegador vira `Primary` quando a página do canal falha).
+
+### Campos de texto (`theme::style_text_field`)
+
+Bezel arredondado do sistema, fundo `SURFACE`, texto `TEXT_PRIMARY` em `TEXT_BASE` regular, com o rótulo em `Type::Label` acima (`space-1`). O anel de foco é o nativo do AppKit. Senha usa `NSSecureTextField` com o mesmo estilo.
+
+### Tipos (`theme::Type`)
+
+| Tipo | Fonte | Altura de linha | Uso |
+| --- | --- | --- | --- |
+| `Title` | `TEXT_XL` (18) bold | 24 | Título de cartão (Nova aba, vínculo, cofre) |
+| `Heading` | `TEXT_LG` (15) semibold | 20 | Cabeçalho de tela (Catálogo, Histórico, painel); nome do jogo no cartão |
+| `Section` | `TEXT_BASE` (13) semibold | 16 | Seções do Histórico (Sessões, Eventos) |
+| `Label` | `TEXT_SM` (12) medium | 16 | Rótulos de campo, estado da sessão |
+| `Body` | `TEXT_SM` regular | 16 | Texto corrido, estados vazios |
+| `Caption` / `CaptionStrong` | `TEXT_XS` (11) regular / semibold | 16 | Detalhes, URLs, etiquetas de evento |
+| `Tabular` | `TEXT_XS` medium, algarismos tabulares | 16 | Hora dos eventos |
+| `Mono` | `TEXT_BASE` monoespaçada medium | 20 | Código de vínculo |
+
+### Cartões e avisos
+
+- **Cartão** (`theme::style_card`): `SURFACE` + borda `BORDER` 1 pt. `RADIUS_XL` nos cartões centrais (Nova aba 540, vínculo 560, cofre 540 pt, centrados com margem `space-5`); `RADIUS_LG` nos cartões de jogo do Catálogo e nas sessões do Histórico; `RADIUS_MD` nas linhas de evento. Padding `space-4`/`space-5`.
+- **Aviso** (`theme::style_notice` + `theme::Tone`): véu do tom, borda do tom a 45%, `RADIUS_LG`, texto na cor do tom.
+
+| Tom | Véu | Borda | Texto | Onde |
+| --- | --- | --- | --- | --- |
+| `Neutral` | `MUTED` | `BORDER` | `TEXT_SECONDARY` | Faixa de notificações do Histórico |
+| `Info` | `ACCENT_SOFT` | `ACCENT` | `TEXT_PRIMARY` | Vínculo aguardando o navegador, orientação e confirmação do cofre |
+| `Success` | `SUCCESS_SOFT` | `SUCCESS` | `SUCCESS_TEXT` (green-800 / green-400) | Texto de estado: sessão ativa, recuperação, jogo compatível, Mac vinculado |
+| `Warning` | `WARNING_SOFT` | `WARNING` | `WARNING_TEXT` | Catálogo sem conexão (lista salva); texto de limite de contas, sessão reconectando, jogo com restrições |
+| `Danger` | `DANGER_SOFT` | `DANGER` | `DANGER_TEXT` | Erros: URL inválida ou limite na Nova aba, falha do vínculo, erro do cofre, sessão com atenção, falha da página do canal |
+
+O teste de contraste cobre os novos pares: texto de cada tom sobre o véu do tom (em `BACKGROUND` e `SURFACE`), o texto de estado sobre as superfícies e o botão destrutivo. Ele reprovou `SUCCESS_TEXT` em green-700 (4,15:1 sobre o véu verde no fundo claro), que passou a green-800.
+
+## 9. Painel lateral redimensionável
+
+O painel de lives e TopIdle (`⌘⌥L`) tem uma **divisória arrastável** à esquerda.
+
+- **Visual:** zona de toque de 9 pt (`space-2` + borda) sobre a junção; linha `BORDER` de 1 pt, que vira `ACCENT` de 2 pt com o ponteiro em cima, no arraste ou com foco do teclado. O cursor ↔ aparece ao passar o ponteiro.
+- **Limites:** mínimo **340 pt** (a coluna do chat da Twitch), máximo **960 pt**. A área do jogo **nunca fica abaixo de 360 pt**: quando a janela não comporta, o painel cede.
+- **Largura padrão: 920 pt.** É a menor largura em que a página do canal da Twitch põe vídeo e chat lado a lado. Medida com a página real (twitch.tv/alanzoka), pela fração do vídeo que `elementFromPoint` encontra no player:
+
+| Largura do painel | Vídeo à vista | Layout da Twitch |
+| --- | --- | --- |
+| **920 pt** (padrão) | **100%** (vídeo 530 × 298, chat 340 ao lado) | Vídeo e chat lado a lado |
+| 915 pt | 67% | O chat (340 pt) já cobre a direita do vídeo |
+| 640 pt | 44% | Chat sobreposto |
+| 400 pt (largura antiga) | 0% | Só o chat |
+
+- **Janela padrão (1240 × 780, barra lateral expandida):** sobram 995 pt para jogo + painel, então o painel abre com **635 pt** e o jogo fica com 360 pt. Com a barra compacta numa janela de 1440 pt ou mais, o painel tem os 920 pt.
+- **Memória:** a largura escolhida fica em `app_state.live_panel_width` (SQLite, chave nova, sem migração) e vale nas próximas aberturas e após reiniciar. Depois que a pessoa ajusta, vale a largura dela, sempre dentro dos mesmos limites.
+- **Sem recarregar:** arrastar só muda os quadros (`relayout_views`). O jogo mantém a mesma WebView e o mesmo WebContent, e a página do painel não navega de novo.
+- **Teclado e VoiceOver:** a divisória entra na ordem do Tab do painel (… → Fechar → divisória). ← alarga e → estreita em 16 pt (com Option, 64 pt). `Esc` fecha o painel, como nos outros controles dele. Para o VoiceOver é um `AXSplitter` vertical, “Largura do painel lateral”, com valor “N pontos”, e as ações *aumentar*/*diminuir* (VO-Shift-↑/↓) mudam a largura em 16 pt.
+
+## 10. Capturas das telas (antes e depois)
+
+Geradas com [`../2026-12-17-telas-painel/ferramentas/capturar.py`](../2026-12-17-telas-painel/ferramentas/capturar.py): `antes/` com o release do `main` `5988529`, `depois/` com este branch. Estado isolado como na seção 6. O catálogo vem de um serviço local (`server/assets/catalog.json`), sem rede. O vínculo roda sem `--skip-activation-for-testing`, com hub inalcançável. A página do canal é a Twitch pública, sem login. O app roda com `--no-activate-for-testing`, e a captura (`screencapture -l`) não ativa a janela.
+
+O vínculo usa `--device-name "Mac de teste"`, para não mostrar o nome real do Mac. Antes, o painel lateral ocupava 40% da área (398 pt na janela padrão, 553 pt na de 1440 pt), sem ajuste: a Twitch mostrava só o chat ou só o vídeo. Depois, na janela padrão ele cede para 635 pt e, na janela de 1440 pt, abre com os 920 pt padrão, com o vídeo ao lado do chat.
+
+| Estado | Antes (claro) | Depois (claro) | Antes (escuro) | Depois (escuro) |
+| --- | --- | --- | --- | --- |
+| Vínculo do Mac (primeiro uso, hub inalcançável) | [png](../2026-12-17-telas-painel/antes/claro-vinculo.png) | [png](../2026-12-17-telas-painel/depois/claro-vinculo.png) | [png](../2026-12-17-telas-painel/antes/escuro-vinculo.png) | [png](../2026-12-17-telas-painel/depois/escuro-vinculo.png) |
+| Nova aba | [png](../2026-12-17-telas-painel/antes/claro-nova-aba.png) | [png](../2026-12-17-telas-painel/depois/claro-nova-aba.png) | [png](../2026-12-17-telas-painel/antes/escuro-nova-aba.png) | [png](../2026-12-17-telas-painel/depois/escuro-nova-aba.png) |
+| Nova aba com aviso de erro (URL HTTP) | [png](../2026-12-17-telas-painel/antes/claro-nova-aba-erro.png) | [png](../2026-12-17-telas-painel/depois/claro-nova-aba-erro.png) | [png](../2026-12-17-telas-painel/antes/escuro-nova-aba-erro.png) | [png](../2026-12-17-telas-painel/depois/escuro-nova-aba-erro.png) |
+| Histórico sem contas | [png](../2026-12-17-telas-painel/antes/claro-historico-vazio.png) | [png](../2026-12-17-telas-painel/depois/claro-historico-vazio.png) | [png](../2026-12-17-telas-painel/antes/escuro-historico-vazio.png) | [png](../2026-12-17-telas-painel/depois/escuro-historico-vazio.png) |
+| Histórico com duas sessões | [png](../2026-12-17-telas-painel/antes/claro-historico.png) | [png](../2026-12-17-telas-painel/depois/claro-historico.png) | [png](../2026-12-17-telas-painel/antes/escuro-historico.png) | [png](../2026-12-17-telas-painel/depois/escuro-historico.png) |
+| Catálogo | [png](../2026-12-17-telas-painel/antes/claro-catalogo.png) | [png](../2026-12-17-telas-painel/depois/claro-catalogo.png) | [png](../2026-12-17-telas-painel/antes/escuro-catalogo.png) | [png](../2026-12-17-telas-painel/depois/escuro-catalogo.png) |
+| Catálogo indisponível (503, lista salva) | [png](../2026-12-17-telas-painel/antes/claro-catalogo-indisponivel.png) | [png](../2026-12-17-telas-painel/depois/claro-catalogo-indisponivel.png) | [png](../2026-12-17-telas-painel/antes/escuro-catalogo-indisponivel.png) | [png](../2026-12-17-telas-painel/depois/escuro-catalogo-indisponivel.png) |
+| Cofre de login | [png](../2026-12-17-telas-painel/antes/claro-cofre.png) | [png](../2026-12-17-telas-painel/depois/claro-cofre.png) | [png](../2026-12-17-telas-painel/antes/escuro-cofre.png) | [png](../2026-12-17-telas-painel/depois/escuro-cofre.png) |
+| Painel lateral na janela padrão (1240 pt) | [png](../2026-12-17-telas-painel/antes/claro-painel-vazio.png) | [png](../2026-12-17-telas-painel/depois/claro-painel-vazio.png) | [png](../2026-12-17-telas-painel/antes/escuro-painel-vazio.png) | [png](../2026-12-17-telas-painel/depois/escuro-painel-vazio.png) |
+| Página do canal da Twitch (janela 1440 pt, barra compacta) | [png](../2026-12-17-telas-painel/antes/claro-painel-canal.png) | [png](../2026-12-17-telas-painel/depois/claro-painel-canal.png) | [png](../2026-12-17-telas-painel/antes/escuro-painel-canal.png) | [png](../2026-12-17-telas-painel/depois/escuro-painel-canal.png) |
+
+Para regerar (o sistema em Dark Aqua; o claro é forçado só no app):
+
+```sh
+cd app && cargo build --release --locked && cd ..
+# antes: release do main 5988529 (git worktree add /tmp/ih-main 5988529 && cargo build --release --locked lá)
+python3 docs/design/2026-12-17-telas-painel/ferramentas/capturar.py \
+    --bin /tmp/ih-main/app/target/release/idle-hub --out docs/design/2026-12-17-telas-painel/antes
+python3 docs/design/2026-12-17-telas-painel/ferramentas/capturar.py \
+    --bin app/target/release/idle-hub --out docs/design/2026-12-17-telas-painel/depois
+```
+
 ## 7. De → para (nomes antigos de `theme.rs`)
 
 | Antes | Agora |

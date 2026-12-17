@@ -83,6 +83,11 @@ pub enum ControlCommand {
         url: String,
     },
     CloseLivePanel,
+    /// Solta a divisória do painel lateral na largura pedida, como ao fim de um arraste:
+    /// aplica os limites, guarda no `app_state` e responde com o `status`.
+    SetLivePanelWidth {
+        width: f64,
+    },
     RetrySession {
         account_id: String,
     },
@@ -194,6 +199,8 @@ pub enum ControlCommand {
     Window {
         state: String,
     },
+    /// Avalia `script` na WebView da conta; `account_id = "panel"` usa a página do painel
+    /// lateral (teste da largura da página do canal).
     EvalJs {
         account_id: String,
         script: String,

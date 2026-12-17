@@ -28,8 +28,8 @@ use super::theme::{
     SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_8, TEXT_2XS, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XS,
 };
 use super::{
-    make_custom_box, make_label, make_wrapping_label, ns_rect_to_json, AppDelegate, FlippedView,
-    MainOverlay,
+    make_custom_box, make_label_with, make_wrapping_label_with, ns_rect_to_json, AppDelegate,
+    FlippedView, MainOverlay,
 };
 use crate::layout::{monogram_palette_index, monogram_text, sidebar_width};
 use crate::memory::{self, TabMemory};
@@ -367,7 +367,7 @@ impl AppDelegate {
         sidebar_button.setAccessibilityHelp(Some(ns_string!("Controle Comando S")));
         bar.addSubview(&sidebar_button);
 
-        let title_label = make_label(
+        let title_label = make_label_with(
             mtm,
             "Idle Hub",
             NSRect::ZERO,
@@ -376,7 +376,7 @@ impl AppDelegate {
         );
         single_line(&title_label);
         bar.addSubview(&title_label);
-        let subtitle_label = make_label(
+        let subtitle_label = make_label_with(
             mtm,
             "",
             NSRect::ZERO,
@@ -483,7 +483,7 @@ impl AppDelegate {
         container.setContentViewMargins(NSSize::ZERO);
         let edge = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.color(), 0.0);
 
-        let section_label = make_label(
+        let section_label = make_label_with(
             mtm,
             "Jogos",
             NSRect::ZERO,
@@ -491,7 +491,7 @@ impl AppDelegate {
             &theme::TEXT_SECONDARY.color(),
         );
         container.addSubview(&section_label);
-        let total_label = make_label(
+        let total_label = make_label_with(
             mtm,
             "",
             NSRect::ZERO,
@@ -516,7 +516,7 @@ impl AppDelegate {
 
         // Memória medida do Idle Hub (jogos, painel lateral, rede/GPU e o app), fixa no rodapé.
         let memory_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-        let memory_title = make_label(
+        let memory_title = make_label_with(
             mtm,
             "Memória do Idle Hub",
             NSRect::ZERO,
@@ -526,7 +526,7 @@ impl AppDelegate {
         single_line(&memory_title);
         decorative(&memory_title);
         memory_strip.addSubview(&memory_title);
-        let memory_value = make_label(
+        let memory_value = make_label_with(
             mtm,
             "—",
             NSRect::ZERO,
@@ -541,7 +541,7 @@ impl AppDelegate {
         container.addSubview(&memory_strip);
 
         let link_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-        let account_status_label = make_label(
+        let account_status_label = make_label_with(
             mtm,
             "○ Mac não vinculado",
             NSRect::ZERO,
@@ -578,7 +578,7 @@ impl AppDelegate {
 
         // Rodapé: conta em foco, cofre e compactar.
         let footer = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-        let footer_title = make_label(
+        let footer_title = make_label_with(
             mtm,
             "",
             NSRect::ZERO,
@@ -587,7 +587,7 @@ impl AppDelegate {
         );
         single_line(&footer_title);
         footer.addSubview(&footer_title);
-        let footer_detail = make_label(
+        let footer_detail = make_label_with(
             mtm,
             "",
             NSRect::ZERO,
@@ -674,6 +674,20 @@ impl AppDelegate {
         }
     }
 
+    /// `(x, largura, altura)` da área à direita da barra lateral, abaixo da barra superior,
+    /// sem mover nada.
+    pub(super) fn content_area(&self) -> Option<(f64, f64, f64)> {
+        let root = self.ivars().window.get()?.contentView()?.bounds();
+        let (w, h) = (root.size.width, root.size.height);
+        // A divisória fica dentro da largura da barra: o jogo começa em ponto inteiro.
+        let content_x = sidebar_width(self.sidebar_state().mode, w);
+        Some((
+            content_x,
+            (w - content_x).max(0.0),
+            (h - TOP_BAR_HEIGHT).max(0.0),
+        ))
+    }
+
     /// Posiciona barra lateral e barra superior e devolve `(x, largura, altura)` da área
     /// à direita da barra lateral, abaixo da barra superior.
     pub(super) fn layout_chrome(&self) -> Option<(f64, f64, f64)> {
@@ -682,10 +696,7 @@ impl AppDelegate {
         let (w, h) = (root.size.width, root.size.height);
         let mode = self.sidebar_state().mode;
         let sw = sidebar_width(mode, w);
-        // A divisória fica dentro da largura da barra: o jogo começa em ponto inteiro.
-        let content_x = sw;
-        let content_w = (w - content_x).max(0.0);
-        let content_h = (h - TOP_BAR_HEIGHT).max(0.0);
+        let (content_x, content_w, content_h) = self.content_area()?;
 
         if let Some(sb) = self.ivars().sidebar_controls.get() {
             let expanded = mode == SidebarMode::Expanded;
@@ -1135,7 +1146,7 @@ impl AppDelegate {
             );
             banner.setBorderWidth(BORDER_WIDTH);
             banner.setBorderColor(&theme::WARNING.with_alpha(0.3, 0.3).border());
-            let label = make_wrapping_label(
+            let label = make_wrapping_label_with(
                 mtm,
                 &notice,
                 rect(
@@ -1171,7 +1182,7 @@ impl AppDelegate {
         }
         if data.groups.is_empty() && width > 100.0 {
             let empty_h = 28.0 * SPACE_1;
-            let empty = make_wrapping_label(
+            let empty = make_wrapping_label_with(
                 mtm,
                 "Nenhum jogo aberto ainda.\n\nUse + na barra superior ou ⌘T para abrir uma URL HTTPS em um perfil isolado, ou ⌘K para o catálogo.",
                 rect(INSET_X, *y + SPACE_3, width - 2.0 * INSET_X, empty_h),
@@ -1193,7 +1204,7 @@ impl AppDelegate {
         let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, width, 100.0));
         let row_w = width - 2.0 * LIST_PADDING_X;
         // Largura da coluna do tempo de sessão, medida uma vez por construção da lista.
-        out.session_width = make_label(
+        out.session_width = make_label_with(
             mtm,
             WIDEST_SESSION_LABEL,
             NSRect::ZERO,
@@ -1247,7 +1258,7 @@ impl AppDelegate {
             let add_x = x0 + row_w - SPACE_1 - SMALL_BUTTON;
             let counter_x = add_x - SPACE_1 - COUNTER_WIDTH;
             let name_x = monogram_x + MONOGRAM_SIZE + SPACE_2;
-            let name = make_label(
+            let name = make_label_with(
                 mtm,
                 &group.name,
                 rect(
@@ -1262,7 +1273,7 @@ impl AppDelegate {
             single_line(&name);
             decorative(&name);
             doc.addSubview(&name);
-            let counter = make_label(
+            let counter = make_label_with(
                 mtm,
                 &format!(
                     "{}/{}",
@@ -1484,7 +1495,7 @@ impl AppDelegate {
         let tag_font = font(TEXT_2XS, Weight::Semibold);
         let mut tag_w = 0.0;
         if let Some((text, _)) = &tag {
-            let probe = make_label(
+            let probe = make_label_with(
                 mtm,
                 text,
                 NSRect::ZERO,
@@ -1507,7 +1518,7 @@ impl AppDelegate {
                 Weight::Regular
             },
         );
-        let name = make_label(
+        let name = make_label_with(
             mtm,
             &account.account_name,
             rect(
@@ -1539,14 +1550,14 @@ impl AppDelegate {
             let ram_x = name_x + out.session_width + ROW_GAP;
             let ram_w = close_hit_x - SPACE_1 - ram_x;
             let metrics_font = font_tabular(TEXT_XS, Weight::Regular);
-            let session = make_label(
+            let session = make_label_with(
                 mtm,
                 "",
                 rect(name_x, metrics_y, out.session_width, LABEL_HEIGHT),
                 &metrics_font,
                 &theme::TEXT_SECONDARY.color(),
             );
-            let ram = make_label(
+            let ram = make_label_with(
                 mtm,
                 "",
                 rect(ram_x, metrics_y, ram_w, LABEL_HEIGHT),
@@ -1579,7 +1590,7 @@ impl AppDelegate {
             );
             decorative(&tag_box);
             doc.addSubview(&tag_box);
-            let tag_label = make_label(
+            let tag_label = make_label_with(
                 mtm,
                 text,
                 rect(tag_x, centered(tag_y, TAG_HEIGHT, 14.0), tag_w, 14.0),
@@ -1611,7 +1622,7 @@ impl AppDelegate {
             );
             decorative(&keycap);
             doc.addSubview(&keycap);
-            let keycap_label = make_label(
+            let keycap_label = make_label_with(
                 mtm,
                 text,
                 rect(
@@ -1816,7 +1827,7 @@ impl AppDelegate {
                 ),
                 TEXT_XS,
             ));
-            let counter = make_label(
+            let counter = make_label_with(
                 mtm,
                 &format!(
                     "{}/{}",
@@ -2226,6 +2237,8 @@ impl AppDelegate {
                 "panel.channel" => Some(&panel.channel_button),
                 "panel.play" => Some(&panel.play_button),
                 "panel.browser" => Some(&panel.browser_button),
+                "panel.close" => Some(&panel.close_button),
+                "panel.divider" => Some(&panel.divider),
                 _ => None,
             };
             if let Some(view) = view {
@@ -2641,7 +2654,7 @@ fn monogram_view(
     monogram.setContentViewMargins(NSSize::ZERO);
     let text_h = font_size + SPACE_1;
     let font = font(font_size, Weight::Bold);
-    let label = make_label(
+    let label = make_label_with(
         mtm,
         &monogram_text(&group_view.group.name),
         rect(

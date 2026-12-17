@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::catalog::{CatalogFetch, CatalogFreshness, CatalogRefresh, CatalogSnapshot};
 use crate::hub_client::HubApiError;
-use crate::layout::{select_grid_account_ids, select_shortcut_account_ids};
+use crate::layout::{
+    clamp_live_panel_preference, select_grid_account_ids, select_shortcut_account_ids,
+    LIVE_PANEL_DEFAULT_WIDTH,
+};
 use crate::model::{
     AccountProfile, GameGroup, GameGroupView, HubError, NewSessionEvent, NewTabPrefill,
     SessionEvent, SidebarMode, SidebarState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
@@ -42,6 +45,8 @@ pub struct HubManager {
     view_mode: ViewMode,
     sidebar: SidebarState,
     web_panel_data_store_uuid: Uuid,
+    /// Largura preferida do painel lateral (divisória), já dentro dos limites.
+    live_panel_width: f64,
 }
 
 impl HubManager {
@@ -61,6 +66,11 @@ impl HubManager {
         let view_mode = storage.get_view_mode()?;
         let sidebar = storage.get_sidebar_state()?;
         let web_panel_data_store_uuid = storage.web_panel_data_store_uuid()?;
+        let live_panel_width = clamp_live_panel_preference(
+            storage
+                .get_live_panel_width()?
+                .unwrap_or(LIVE_PANEL_DEFAULT_WIDTH),
+        );
 
         let resolved_selected = stored_selected
             .filter(|id| accounts.iter().any(|acc| acc.id == *id && acc.is_active))
@@ -78,6 +88,7 @@ impl HubManager {
             view_mode,
             sidebar,
             web_panel_data_store_uuid,
+            live_panel_width,
         };
         if let Some(account) =
             resolved_selected.and_then(|id| accounts.into_iter().find(|acc| acc.id == id))
@@ -185,6 +196,22 @@ impl HubManager {
     pub fn shortcut_account_ids(&self) -> Result<Vec<Uuid>, HubError> {
         let active = self.active_accounts()?;
         Ok(select_shortcut_account_ids(&active, self.current_group_id))
+    }
+
+    /// Largura preferida do painel lateral: a última escolhida na divisória, ou o padrão.
+    pub fn live_panel_width(&self) -> f64 {
+        self.live_panel_width
+    }
+
+    /// Guarda a largura escolhida na divisória, limitada a [`LIVE_PANEL_MIN_WIDTH`,
+    /// `LIVE_PANEL_MAX_WIDTH`]; devolve o valor guardado.
+    pub fn set_live_panel_width(&mut self, width: f64) -> Result<f64, HubError> {
+        let width = clamp_live_panel_preference(width);
+        if self.live_panel_width != width {
+            self.storage.set_live_panel_width(width)?;
+            self.live_panel_width = width;
+        }
+        Ok(self.live_panel_width)
     }
 
     pub fn sidebar_state(&self) -> SidebarState {
@@ -1072,6 +1099,23 @@ mod tests {
             reopened.set_sidebar_mode(SidebarMode::Expanded).unwrap(),
             SidebarState::new(SidebarMode::Expanded, SidebarMode::Expanded)
         );
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_panel_width_defaults_clamps_and_persists() {
+        use crate::layout::{LIVE_PANEL_MAX_WIDTH, LIVE_PANEL_MIN_WIDTH};
+        let (dir, db_path) = temp_db_path("live-panel-width");
+        {
+            let mut hub = HubManager::open(&db_path).unwrap();
+            assert_eq!(hub.live_panel_width(), LIVE_PANEL_DEFAULT_WIDTH);
+            assert_eq!(hub.set_live_panel_width(1.0).unwrap(), LIVE_PANEL_MIN_WIDTH);
+            assert_eq!(hub.set_live_panel_width(1e9).unwrap(), LIVE_PANEL_MAX_WIDTH);
+            assert_eq!(hub.set_live_panel_width(611.6).unwrap(), 612.0);
+        }
+        let reopened = HubManager::open(&db_path).unwrap();
+        assert_eq!(reopened.live_panel_width(), 612.0);
         drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }

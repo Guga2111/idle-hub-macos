@@ -29,7 +29,7 @@ use super::sidebar::session_tag;
 use super::theme::{
     self, font, font_tabular, ButtonStyle, Weight, ICON_MD, RADIUS_SM, TEXT_2XS, TEXT_SM, TEXT_XS,
 };
-use super::{make_custom_box, make_label, ns_rect_to_json, to_ns_rect, AppDelegate};
+use super::{make_custom_box, make_label_with, ns_rect_to_json, to_ns_rect, AppDelegate};
 use crate::layout::{
     compute_tile_header_layout, grid_selection_ring_frame, monogram_palette_index, monogram_text,
     GridTileGeometry, TileHeaderContent, TileHeaderLayout, TILE_LABEL_HEIGHT,
@@ -101,7 +101,7 @@ fn decorative_label(
     font: &NSFont,
     color: theme::Color,
 ) -> Retained<NSTextField> {
-    let label = make_label(mtm, "", NSRect::ZERO, font, &color.color());
+    let label = make_label_with(mtm, "", NSRect::ZERO, font, &color.color());
     label.setAccessibilityElement(false);
     label
 }

@@ -69,11 +69,16 @@ pub fn select_shortcut_account_ids(
         .collect()
 }
 
-/// Largura mínima e máxima do painel de lives ao lado da área dos jogos.
+/// Limites da largura do painel lateral (lives e TopIdle), ajustada pela divisória.
 pub const LIVE_PANEL_MIN_WIDTH: f64 = 340.0;
-pub const LIVE_PANEL_MAX_WIDTH: f64 = 560.0;
-/// Largura mínima preservada para a área dos jogos com o painel de lives aberto.
-pub const LIVE_PANEL_MIN_GAME_WIDTH: f64 = 240.0;
+pub const LIVE_PANEL_MAX_WIDTH: f64 = 960.0;
+/// Largura do painel antes de o usuário arrastar a divisória.
+pub const LIVE_PANEL_DEFAULT_WIDTH: f64 = 920.0;
+/// Passo do ajuste pelo teclado e pelo VoiceOver (setas; com Option, o passo largo).
+pub const LIVE_PANEL_STEP: f64 = 16.0;
+pub const LIVE_PANEL_LARGE_STEP: f64 = 64.0;
+/// Largura mínima preservada para a área dos jogos com o painel aberto.
+pub const LIVE_PANEL_MIN_GAME_WIDTH: f64 = 360.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RectF {
@@ -486,17 +491,31 @@ pub fn compute_webview_visibility(
     }
 }
 
-/// Largura do painel de lives para a largura disponível à direita da sidebar.
-///
-/// O painel ocupa ~40% dessa largura, limitado a [`LIVE_PANEL_MIN_WIDTH`,
-/// `LIVE_PANEL_MAX_WIDTH`], e nunca deixa a área dos jogos com menos de
-/// [`LIVE_PANEL_MIN_GAME_WIDTH`]. Em larguras menores, o painel cede espaço antes do jogo.
-pub fn live_panel_width(available_width: f64) -> f64 {
-    let preferred = (available_width * 0.4).clamp(LIVE_PANEL_MIN_WIDTH, LIVE_PANEL_MAX_WIDTH);
-    preferred
+/// Largura preferida do painel, como é guardada: dentro de [`LIVE_PANEL_MIN_WIDTH`,
+/// `LIVE_PANEL_MAX_WIDTH`], em pontos inteiros. Um valor não finito volta ao padrão.
+pub fn clamp_live_panel_preference(width: f64) -> f64 {
+    if !width.is_finite() {
+        return LIVE_PANEL_DEFAULT_WIDTH;
+    }
+    width
+        .clamp(LIVE_PANEL_MIN_WIDTH, LIVE_PANEL_MAX_WIDTH)
+        .round()
+}
+
+/// Maior largura que o painel pode ocupar em `available_width` (a área à direita da sidebar,
+/// menos a divisória): a área dos jogos nunca fica com menos de [`LIVE_PANEL_MIN_GAME_WIDTH`].
+pub fn live_panel_max_width(available_width: f64) -> f64 {
+    LIVE_PANEL_MAX_WIDTH
         .min(available_width - LIVE_PANEL_MIN_GAME_WIDTH)
         .max(0.0)
         .floor()
+}
+
+/// Largura efetiva do painel: a preferida (guardada pela divisória), limitada pela área
+/// disponível. Em janelas estreitas o painel cede espaço antes do jogo, abaixo até do mínimo,
+/// e a preferência continua guardada para quando a janela voltar a crescer.
+pub fn live_panel_width(available_width: f64, preferred: f64) -> f64 {
+    clamp_live_panel_preference(preferred).min(live_panel_max_width(available_width))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1272,19 +1291,51 @@ mod tests {
 
     #[test]
     fn live_panel_width_is_bounded_and_preserves_game_area() {
-        // Janela no tamanho mínimo (860 pt - sidebar 277 pt).
-        assert_eq!(live_panel_width(583.0), LIVE_PANEL_MIN_WIDTH);
-        // Janela padrão (1240 pt - 277 pt): ~40% da área.
-        assert_eq!(live_panel_width(963.0), 385.0);
-        // Telas largas: limitado ao máximo.
-        assert_eq!(live_panel_width(2400.0), LIVE_PANEL_MAX_WIDTH);
+        let default = LIVE_PANEL_DEFAULT_WIDTH;
+        // Janela padrão (1240 pt - barra lateral 244 pt - divisória): o padrão de 920 pt não
+        // cabe; o painel cede e o jogo fica com o mínimo.
+        assert_eq!(
+            live_panel_width(995.0, default),
+            995.0 - LIVE_PANEL_MIN_GAME_WIDTH
+        );
+        // Com espaço (barra lateral compacta, janela larga), vale o padrão.
+        assert_eq!(live_panel_width(1400.0, default), default);
+        assert_eq!(live_panel_width(995.0, 480.0), 480.0);
+        // Telas largas: a preferência vale até o máximo.
+        assert_eq!(live_panel_width(2400.0, 5000.0), LIVE_PANEL_MAX_WIDTH);
+        assert_eq!(live_panel_width(2400.0, 10.0), LIVE_PANEL_MIN_WIDTH);
         // Área estreita: o painel cede para manter o jogo com a largura mínima.
-        assert_eq!(live_panel_width(500.0), 500.0 - LIVE_PANEL_MIN_GAME_WIDTH);
-        assert_eq!(live_panel_width(100.0), 0.0);
-        for available in [0.0, 240.0, 583.0, 963.0, 1600.0, 4000.0] {
-            let panel = live_panel_width(available);
-            assert!((0.0..=LIVE_PANEL_MAX_WIDTH).contains(&panel));
-            assert!(available - panel >= LIVE_PANEL_MIN_GAME_WIDTH.min(available));
+        assert_eq!(
+            live_panel_width(615.0, default),
+            615.0 - LIVE_PANEL_MIN_GAME_WIDTH
+        );
+        assert_eq!(live_panel_width(100.0, default), 0.0);
+        for available in [0.0, 240.0, 615.0, 995.0, 1600.0, 4000.0] {
+            for preferred in [0.0, LIVE_PANEL_MIN_WIDTH, default, 900.0, f64::NAN] {
+                let panel = live_panel_width(available, preferred);
+                assert!((0.0..=LIVE_PANEL_MAX_WIDTH).contains(&panel));
+                assert!(available - panel >= LIVE_PANEL_MIN_GAME_WIDTH.min(available));
+                assert_eq!(panel, panel.floor());
+            }
+        }
+    }
+
+    #[test]
+    fn live_panel_preference_is_clamped_and_whole() {
+        assert_eq!(
+            clamp_live_panel_preference(f64::NAN),
+            LIVE_PANEL_DEFAULT_WIDTH
+        );
+        assert_eq!(
+            clamp_live_panel_preference(f64::INFINITY),
+            LIVE_PANEL_DEFAULT_WIDTH
+        );
+        assert_eq!(clamp_live_panel_preference(1.0), LIVE_PANEL_MIN_WIDTH);
+        assert_eq!(clamp_live_panel_preference(99_999.0), LIVE_PANEL_MAX_WIDTH);
+        assert_eq!(clamp_live_panel_preference(600.4), 600.0);
+        const {
+            assert!(LIVE_PANEL_MIN_WIDTH <= LIVE_PANEL_DEFAULT_WIDTH);
+            assert!(LIVE_PANEL_DEFAULT_WIDTH <= LIVE_PANEL_MAX_WIDTH);
         }
     }
 }

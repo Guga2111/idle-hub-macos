@@ -99,6 +99,7 @@ class IdleHub:
             "--keychain-service", services[0],
             "--login-vault-service", services[1],
             "--skip-activation-for-testing",
+            "--no-activate-for-testing",
             "--window-state", "hidden",
         ]
         self.proc: subprocess.Popen[str] | None = None

@@ -18,6 +18,7 @@ const VIEW_MODE_KEY: &str = "view_mode";
 const SIDEBAR_MODE_KEY: &str = "sidebar_mode";
 const SIDEBAR_LAST_VISIBLE_KEY: &str = "sidebar_last_visible";
 const WEB_PANEL_DATA_STORE_KEY: &str = "web_panel_data_store_uuid";
+const LIVE_PANEL_WIDTH_KEY: &str = "live_panel_width";
 const MAX_STORED_SESSION_EVENTS: i64 = 1_000;
 
 pub struct HubStorage {
@@ -474,6 +475,34 @@ impl HubStorage {
                 "INSERT INTO app_state (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![VIEW_MODE_KEY, mode.as_str()],
+            )
+            .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    /// Largura do painel lateral escolhida na divisória, em pontos. `None` quando nunca foi
+    /// ajustada ou o valor guardado não é um número finito.
+    pub fn get_live_panel_width(&self) -> Result<Option<f64>, HubError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                [LIVE_PANEL_WIDTH_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+        Ok(val
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .filter(|width| width.is_finite()))
+    }
+
+    pub fn set_live_panel_width(&mut self, width: f64) -> Result<(), HubError> {
+        self.conn
+            .execute(
+                "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![LIVE_PANEL_WIDTH_KEY, width.to_string()],
             )
             .map_err(map_db_err)?;
         Ok(())
@@ -1160,6 +1189,33 @@ mod tests {
         storage.delete_account(acc.id).unwrap();
         assert!(storage.list_accounts().unwrap().is_empty());
         assert!(storage.list_groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn persists_live_panel_width_in_app_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "idle-hub-db-panel-width-{}",
+            Uuid::new_v4().simple()
+        ));
+        let db_path = dir.join("idle-hub.sqlite3");
+        {
+            let mut storage = HubStorage::open(&db_path).unwrap();
+            assert_eq!(storage.get_live_panel_width().unwrap(), None);
+            storage.set_live_panel_width(612.0).unwrap();
+            storage.set_live_panel_width(640.0).unwrap();
+        }
+        let reopened = HubStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.get_live_panel_width().unwrap(), Some(640.0));
+        // Valor corrompido não vira largura.
+        reopened
+            .conn
+            .execute(
+                "UPDATE app_state SET value = 'NaN' WHERE key = ?1",
+                [LIVE_PANEL_WIDTH_KEY],
+            )
+            .unwrap();
+        assert_eq!(reopened.get_live_panel_width().unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
