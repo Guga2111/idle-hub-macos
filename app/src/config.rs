@@ -126,6 +126,8 @@ pub struct AppConfig {
     pub trust_loopback_tls_for_testing: bool,
     pub capture_browser_url_for_testing: bool,
     pub skip_activation_for_testing: bool,
+    /// Só testes: mostra a janela sem ativar o app nem tomar o teclado de quem usa o Mac.
+    pub no_activate_for_testing: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -151,6 +153,7 @@ impl Default for AppConfig {
             trust_loopback_tls_for_testing: false,
             capture_browser_url_for_testing: false,
             skip_activation_for_testing: false,
+            no_activate_for_testing: false,
             show_help: false,
             show_version: false,
         }
@@ -240,6 +243,9 @@ impl AppConfig {
                 "--skip-activation-for-testing" => {
                     config.skip_activation_for_testing = true;
                 }
+                "--no-activate-for-testing" => {
+                    config.no_activate_for_testing = true;
+                }
                 other if other.starts_with("-psn_") => {
                     // Argumento legado do LaunchServices do macOS ao abrir bundles .app.
                 }
@@ -273,6 +279,7 @@ Opções:
   --trust-loopback-tls-for-testing   Aceita certificado TLS local apenas em 127.0.0.1/localhost para testes E2E
   --capture-browser-url-for-testing  Captura a URL de vínculo sem abrir aba no navegador externo em testes E2E
   --skip-activation-for-testing      Ignora tela inicial de ativação apenas em suítes locais de regressão
+  --no-activate-for-testing          Mostra a janela sem ativar o app nem tirar o foco do teclado de outro app (suítes locais)
   -V, --version                      Mostra a versão e o SHA embutido
   -h, --help                         Mostra esta ajuda"
     }
@@ -424,6 +431,17 @@ mod tests {
         assert_eq!(cfg.device_name, "Mac Studio M4");
         assert!(cfg.capture_browser_url_for_testing);
         assert!(!cfg.skip_activation_for_testing);
+        assert!(!cfg.no_activate_for_testing, "desligada por padrão");
+
+        let cfg = AppConfig::from_args([
+            "idle-hub".into(),
+            "--skip-activation-for-testing".into(),
+            "--no-activate-for-testing".into(),
+        ])
+        .unwrap();
+        assert!(cfg.skip_activation_for_testing);
+        assert!(cfg.no_activate_for_testing);
+        assert!(AppConfig::usage().contains("--no-activate-for-testing"));
 
         assert!(AppConfig::from_args([
             "idle-hub".into(),

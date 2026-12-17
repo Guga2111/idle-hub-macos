@@ -13,13 +13,17 @@ Cenário A — retorno do foco do teclado (Evolve 2 contas + Trimps 1):
   * clique no cabeçalho de um quadro da Grade foca o jogo daquele quadro.
 
 Cenário B — Esc de teclado real (System Events, `key code 53`) no campo de URL da Nova aba.
+  Ativa o app: roda por último, só com `--real-screen`. As demais instâncias usam
+  `--no-activate-for-testing` e não tiram o foco de quem está usando o Mac.
   O Esc sintético (`post_key`) não chega ao editor de campo como o real; por isso este passo
   usa um evento de hardware, só depois de confirmar que a janela de teste é a da frente. Sem a
   frente garantida, o passo é registrado como pulado, nunca como aprovado.
 
 Cenário C — árvore de acessibilidade real (System Events), como o VoiceOver a recebe, com a
   barra expandida e compacta, em Foco e em Grade: todo botão tem rótulo; contas e grupos
-  expõem `AXValueDescription` (estado, ⌘N, RAM) e `AXSelected` coerentes com a seleção.
+  expõem `AXValueDescription` (estado, ⌘N, RAM, tempo de sessão) e `AXSelected` coerentes com
+  a seleção. Sem ativar o app, só roda se a janela estiver no Space em uso; senão fica
+  registrado como pulado (nunca aprovado), e `--real-screen` o repete no fim, com a janela ativa.
 
 Com `--shots`, captura a janela em Dark Aqua e em Aqua (barra expandida/compacta/oculta,
 Foco/Grade, janela larga/estreita). A Aqua é forçada só no app com a chave
@@ -216,7 +220,8 @@ def scenario_focus(binary: Path, root: Path) -> list[dict[str, Any]]:
 
 
 def scenario_hardware_esc(binary: Path, root: Path) -> dict[str, Any]:
-    with IdleHub(binary, root) as app:
+    # Ativa o app (teclado real): sem `--no-activate-for-testing`, curto e no fim, com `--real-screen`.
+    with IdleHub(binary, root, no_activate=False) as app:
         ident = app.open(TRIMPS, "Trimps", "Teste")
         wait_ready(app, ident, TRIMPS)
         app.cmd({"cmd": "select_account", "account_id": ident})
@@ -239,12 +244,22 @@ def scenario_hardware_esc(binary: Path, root: Path) -> dict[str, Any]:
 # Cenário C: árvore de acessibilidade real
 
 
-def scenario_ax(binary: Path, root: Path) -> dict[str, Any]:
+def ax_window_count(pid: int) -> int:
+    res = osascript(f'tell application "System Events" to count windows of (first process whose unix id is {pid})')
+    return int(res.stdout.strip() or 0) if res.returncode == 0 else 0
+
+
+def scenario_ax(binary: Path, root: Path, activate: bool = False) -> dict[str, Any]:
     report: dict[str, Any] = {}
-    with IdleHub(binary, root) as app:
+    with IdleHub(binary, root, no_activate=not activate) as app:
         ids = open_sessions(app)
         time.sleep(6.5)  # primeira amostra de RAM
         pid = app.status()["pid"]
+        front(app)
+        if not activate and ax_window_count(pid) == 0:
+            # Sem ativar, a janela fica no Space em que foi criada; se quem usa o Mac está em
+            # outro (por exemplo, um app em tela cheia), o System Events não a enxerga.
+            return {"skipped": "a janela de teste não está no Space em uso e o app não pode ser ativado; rode com --real-screen"}
         for sidebar in ("expanded", "compact"):
             app.cmd({"cmd": "set_sidebar_mode", "mode": sidebar})
             for view in ("focus", "grid"):
@@ -272,7 +287,7 @@ def scenario_ax(binary: Path, root: Path) -> dict[str, Any]:
                     node = buttons.get(label, [None])[0]
                     check(node is not None, f"{where}: conta {label!r} fora da árvore AX")
                     vd = node["value_description"]
-                    check(vd.startswith("ativa") and "memória" in vd and "MiB" in vd, f"{where}/{label}: valor acessível {vd!r}")
+                    check(vd.startswith("ativa") and "memória" in vd and "MiB" in vd and "sessão aberta há" in vd, f"{where}/{label}: valor acessível {vd!r}")
                     check(node["selected"] == ("true" if ident == selected else "false"), f"{where}/{label}: AXSelected {node['selected']!r}")
                 for group, count in (("Evolve", "2 de 4 contas ativas"), ("Trimps", "1 de 4 contas ativas")):
                     node = buttons.get(group, [None])[0]
@@ -341,6 +356,7 @@ def main() -> int:
     parser.add_argument("--bin", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--shots", type=Path, help="diretório para capturas em Dark Aqua e Aqua")
+    parser.add_argument("--real-screen", action="store_true", help="roda no fim, ativando o app por alguns segundos, o Esc de teclado real e (se a janela não estava no Space em uso) a árvore AX")
     args = parser.parse_args()
     binary = args.bin.resolve()
     report: dict[str, Any] = {"binary": str(binary)}
@@ -350,16 +366,27 @@ def main() -> int:
             print("=== Cenário A: retorno do foco do teclado ===")
             report["focus"] = scenario_focus(binary, root / "a")
             print(f"  [OK] {len(report['focus'])} passos com o foco onde devia")
-            print("=== Cenário B: Esc de teclado real na Nova aba ===")
-            report["hardware_esc"] = scenario_hardware_esc(binary, root / "b")
-            print(f"  [{'PULADO' if 'skipped' in report['hardware_esc'] else 'OK'}] {report['hardware_esc']}")
             print("=== Cenário C: árvore de acessibilidade real ===")
             report["accessibility"] = scenario_ax(binary, root / "c")
-            print(f"  [OK] rótulos, valores e seleção em {len(report['accessibility'])} combinações")
+            if "skipped" in report["accessibility"]:
+                print(f"  [PULADO] {report['accessibility']['skipped']}")
+            else:
+                print(f"  [OK] rótulos, valores e seleção em {len(report['accessibility'])} combinações")
             if args.shots:
                 print("=== Capturas: Dark Aqua e Aqua ===")
                 report["appearance"] = capture_both(binary, root / "d", args.shots)
                 print(f"  [OK] {report['appearance']}")
+            # Por último, numa execução curta e só a pedido: os únicos passos que ativam o app.
+            if args.real_screen and "skipped" in report["accessibility"]:
+                print("=== Cenário C (com a janela ativa) ===")
+                report["accessibility"] = scenario_ax(binary, root / "c2", activate=True)
+                print(f"  [OK] rótulos, valores e seleção em {len(report['accessibility'])} combinações")
+            print("=== Cenário B: Esc de teclado real na Nova aba ===")
+            if args.real_screen:
+                report["hardware_esc"] = scenario_hardware_esc(binary, root / "b")
+            else:
+                report["hardware_esc"] = {"skipped": "exige ativar o app e o teclado real; rode com --real-screen"}
+            print(f"  [{'PULADO' if 'skipped' in report['hardware_esc'] else 'OK'}] {report['hardware_esc']}")
     except Failure as err:
         report["failure"] = str(err)
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False))

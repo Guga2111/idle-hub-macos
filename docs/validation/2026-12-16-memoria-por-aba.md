@@ -46,6 +46,7 @@ Leituras especiais:
 **Amostragem.** A amostra roda a cada 5 s, com tolerância de 1 s, no laço principal. Só ali as WebViews podem ser lidas. Ela só lê PIDs e faz uma chamada de sistema por processo, sem recarregar ou tocar as páginas. A RAM é atualizada no lugar:
 
 - **Barra lateral:** valores acessíveis, dicas e rodapé mudam sem refazer a lista, então o foco do teclado e o do VoiceOver ficam onde estavam.
+- **Depois desta validação:** a barra lateral expandida passou a mostrar a RAM em cada conta ativa (2ª linha), o tempo de sessão e a memória total do app num rodapé fixo. A dica do total saiu do contador “N ativas”. Veja [`docs/design/2026-12-16-metricas-sidebar`](../design/2026-12-16-metricas-sidebar/README.md).
 - **Grade:** os rótulos mudam sem novo layout. O layout só é refeito quando a largura do rótulo muda.
 
 O temporizador só existe com alguma leitura à vista (`memory::readings_in_view`). A janela precisa estar visível, não minimizada e não coberta (`occlusionState`), com uma aba ativa e a barra lateral visível ou a Grade à mostra. Fora disso, o temporizador é invalidado. Ao voltar, ou quando uma aba abre, fecha, termina de navegar ou perde o processo, a amostra sai na próxima volta do laço, sem esperar 5 s.

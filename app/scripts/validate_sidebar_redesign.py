@@ -3,7 +3,8 @@
 
 Cada execução usa `--state-dir` e socket de controle temporários, serviços de Keychain
 exclusivos de teste, `--skip-activation-for-testing` e o hub em `127.0.0.1:9`
-(inalcançável), sem tocar no estado real do app.
+(inalcançável), sem tocar no estado real do app. Com `--no-activate-for-testing`, a janela
+aparece sem ativar o app: o foco do teclado continua com quem está usando o Mac.
 
 Cenário A — dois jogos, 4 contas no Evolve e 2 no Trimps:
   * cabeçalho de grupo selecionável; o grupo atual segue a conta selecionada;
@@ -15,7 +16,9 @@ Cenário A — dois jogos, 4 contas no Evolve e 2 no Trimps:
     rodapé e trilho), sem recriar WebViews e devolvendo o espaço ao jogo;
   * janela estreita (860×540) com títulos longos: nada sai da barra nem se sobrepõe, e as
     ações globais continuam visíveis;
-  * cadeia de teclado (`nextKeyView`) na ordem visual.
+  * cadeia de teclado (`nextKeyView`) na ordem visual;
+  * métricas: conta ativa em duas linhas (tempo de sessão e RAM), encerrada em uma, sem nada
+    truncado ou sobreposto; memória do app no rodapé fixo só com a barra expandida.
 
 Cenário B — dois jogos com 2 + 2 sessões (a Grade mostra as 4):
   * só as sessões do grupo atual recebem ⌘N; ⌘3 e ⌘4 não pulam para o outro jogo;
@@ -57,8 +60,11 @@ def check(cond: bool, message: str) -> None:
 
 
 class IdleHub:
-    def __init__(self, binary: Path, state_dir: Path, keychain_service: str = KEYCHAIN):
+    def __init__(self, binary: Path, state_dir: Path, keychain_service: str = KEYCHAIN, no_activate: bool = True):
         self.binary = binary
+        # Padrão: a janela aparece sem ativar o app nem tirar o teclado de quem usa o Mac.
+        # Só passos que precisam de teclado real (Esc de hardware) pedem `no_activate=False`.
+        self.no_activate = no_activate
         self.state_dir = state_dir
         self.keychain_service = keychain_service
         # Caminho curto: sockets Unix aceitam no máximo ~104 bytes.
@@ -75,6 +81,7 @@ class IdleHub:
                 "--keychain-service", self.keychain_service,
                 "--login-vault-service", self.keychain_service + "-login",
                 "--skip-activation-for-testing",
+                *(["--no-activate-for-testing"] if self.no_activate else []),
                 "--scheduling-policy", "none",
                 "--window-state", "visible",
             ],
@@ -269,6 +276,7 @@ def check_layout(st: dict[str, Any], where: str) -> dict[str, Any]:
     check(bar["frame"]["x"] == sb["width"], f"{where}: barra superior começa em {bar['frame']['x']}, barra lateral mede {sb['width']}")
     if sb["mode"] != "hidden":
         check(not sb["list_vertical_scroller_visible"] or sb["list_document_frame"]["height"] > sb["list_frame"]["height"], f"{where}: barra de rolagem sem conteúdo excedente")
+    check_metrics_layout(st, where)
     return {
         "mode": sb["mode"],
         "width": sb["width"],
@@ -277,6 +285,31 @@ def check_layout(st: dict[str, Any], where: str) -> dict[str, Any]:
         "top_bar_visible": visible,
         "picker_items": bar["picker_items"] if not controls["account_picker"]["hidden"] else None,
     }
+
+
+def check_metrics_layout(st: dict[str, Any], where: str) -> None:
+    """Métricas na barra lateral: 2ª linha só nas contas ativas da lista expandida, rodapé fixo
+    com a memória do app só na expandida, nada truncado nem sobreposto (`parts_overlap`)."""
+    sb = st["sidebar"]
+    active = {acc["id"]: acc["is_active"] for g in st["sidebar_groups"] for acc in g["accounts"]}
+    for r in sb["rows"]:
+        if r["kind"] == "account":
+            shows = r["ram_text"] is not None and r["session_text"] is not None
+            check(shows == active[r["id"]], f"{where}: {r['title']} ativa={active[r['id']]} com RAM/tempo {r['ram_text']!r}/{r['session_text']!r}")
+            height = r["frames"]["row"]["height"]
+            check(height == (40 if active[r["id"]] else 28), f"{where}: {r['title']} com {height} pt de altura")
+            if shows:
+                for part in ("ram", "session"):
+                    f, row_f = r["frames"][part], r["frames"]["row"]
+                    check(f["y"] >= row_f["y"] - 0.5 and f["y"] + f["height"] <= row_f["y"] + row_f["height"] + 0.5, f"{where}: {part} fora da linha de {r['title']}")
+        elif r["kind"] == "rail_account":
+            check(r["ram_text"] is None and r["session_text"] is None, f"{where}: trilho com texto de métricas")
+    strip = sb["app_memory"]
+    check(strip["hidden"] == (sb["mode"] != "expanded"), f"{where}: rodapé da memória oculto={strip['hidden']} na barra {sb['mode']}")
+    if sb["mode"] == "expanded":
+        check(not strip["truncated"] and strip["frame"]["width"] == sb["width"], f"{where}: rodapé da memória {strip}")
+        lst = sb["list_frame"]
+        check(strip["frame"]["y"] + strip["frame"]["height"] <= lst["y"] + 0.5, f"{where}: rodapé da memória cobre a lista")
 
 
 def check_game_area(st: dict[str, Any], where: str) -> None:

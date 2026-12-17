@@ -37,7 +37,7 @@ use crate::model::{
     AccountProfile, AttentionKind, GameGroupView, SessionHealthState, SidebarMode, SidebarState,
     ViewMode,
 };
-use crate::recovery::SessionHealthSnapshot;
+use crate::recovery::{format_session_elapsed, spoken_session_elapsed, SessionHealthSnapshot};
 
 // Métricas da barra superior e da barra lateral, todas na escala de 4 pt de `theme`.
 
@@ -64,6 +64,14 @@ const DISCLOSURE_WIDTH: f64 = SPACE_5;
 const MONOGRAM_SIZE: f64 = SPACE_5;
 const COUNTER_WIDTH: f64 = 7.0 * SPACE_1;
 const ROW_HEIGHT: f64 = CONTROL_HEIGHT;
+/// Conta com sessão ativa: nome na 1ª linha; tempo de sessão e RAM na 2ª.
+const ACTIVE_ROW_HEIGHT: f64 = 10.0 * SPACE_1;
+/// Maior tempo de sessão curto: a 2ª linha reserva esta largura para o tempo, e a RAM fica
+/// num quadro fixo alinhado à direita, sem “pular” a cada amostra (algarismos de largura fixa).
+const WIDEST_SESSION_LABEL: &str = "88 h 88";
+/// Faixa fixa da memória do app, acima do vínculo do Mac; o total cabe até `99.999 MiB`.
+const MEMORY_STRIP_HEIGHT: f64 = CONTROL_HEIGHT;
+const MEMORY_VALUE_WIDTH: f64 = 16.0 * SPACE_1;
 const ROW_MARGIN_TOP: f64 = SPACE_1;
 const ROW_INDENT: f64 = 7.0 * SPACE_1;
 const ROW_GAP: f64 = SPACE_2;
@@ -98,6 +106,10 @@ pub(super) struct SidebarControls {
     total_label: Retained<NSTextField>,
     pub(super) scroll_view: Retained<NSScrollView>,
     link_separator: Retained<NSBox>,
+    /// Rodapé fixo com a memória medida do Idle Hub (só na barra expandida).
+    memory_strip: Retained<NSView>,
+    memory_title: Retained<NSTextField>,
+    memory_value: Retained<NSTextField>,
     link_strip: Retained<NSView>,
     pub(super) account_status_label: Retained<NSTextField>,
     pub(super) verify_link_button: Retained<theme::Button>,
@@ -147,32 +159,63 @@ pub(super) struct SidebarRowRecord {
     shortcut: Option<String>,
     tag: Option<String>,
     parts: Vec<(&'static str, Retained<NSView>)>,
-    /// Valor acessível e dica da conta ativa sem a leitura de RAM, que muda a cada amostra.
-    memory: Option<RowMemoryText>,
+    /// Métricas da conta ativa (RAM e tempo de sessão), que mudam com as amostras.
+    metrics: Option<RowMetrics>,
 }
 
-struct RowMemoryText {
+/// Valor acessível e dica da conta ativa sem as métricas, e os textos visíveis delas.
+struct RowMetrics {
     value: String,
     tip: String,
-    /// ", selecionada" do trilho, mantido no fim do valor, depois da RAM.
+    /// ", selecionada" do trilho, mantido no fim do valor, depois das métricas.
     selected_suffix: &'static str,
+    /// 2ª linha da lista expandida; no trilho as métricas ficam só na dica e no valor.
+    ram: Option<Retained<NSTextField>>,
+    session: Option<Retained<NSTextField>>,
 }
 
-impl RowMemoryText {
-    /// Junta a leitura de RAM ao valor acessível e à dica do controle da conta.
-    fn apply(&self, control: &NSView, reading: Option<&TabMemory>) {
-        control.setAccessibilityValueDescription(Some(&NSString::from_str(&format!(
-            "{}, {}{}",
-            self.value,
-            memory::spoken(reading),
-            self.selected_suffix
-        ))));
-        control.setToolTip(Some(&NSString::from_str(&format!(
-            "{} · {}\n{}",
-            self.tip,
-            memory::short_label(reading),
-            memory::detail(reading)
-        ))));
+/// Troca o texto só quando ele muda: a amostra de 5 s não reescreve nem anuncia o mesmo valor.
+fn set_text_if_changed(label: &NSTextField, text: &str) {
+    if label.stringValue().to_string() != text {
+        label.setStringValue(&NSString::from_str(text));
+    }
+}
+
+impl RowMetrics {
+    /// Junta RAM e tempo de sessão ao controle da conta e às legendas da 2ª linha.
+    /// `elapsed` é o tempo desde a abertura da sessão nesta execução, em segundos.
+    fn apply(&self, control: &NSView, reading: Option<&TabMemory>, elapsed: Option<i64>) {
+        let ram = memory::short_label(reading);
+        let session = elapsed.map(format_session_elapsed);
+        let mut value = format!("{}, {}", self.value, memory::spoken(reading));
+        let mut tip = format!("{} · {ram}\n{}", self.tip, memory::detail(reading));
+        if let Some(secs) = elapsed {
+            value.push_str(&format!(", {}", spoken_session_elapsed(secs)));
+            tip.push_str(&format!(
+                "\nSessão: {} — {} nesta execução do Idle Hub; reconexões automáticas não zeram o tempo",
+                format_session_elapsed(secs),
+                spoken_session_elapsed(secs)
+            ));
+        }
+        value.push_str(self.selected_suffix);
+        // Sem notificação de acessibilidade: o VoiceOver lê o valor atual ao chegar à conta,
+        // sem anunciar cada amostra; e só reescreve quando o texto muda.
+        if control
+            .accessibilityValueDescription()
+            .map(|s| s.to_string())
+            != Some(value.clone())
+        {
+            control.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
+        }
+        if control.toolTip().map(|s| s.to_string()) != Some(tip.clone()) {
+            control.setToolTip(Some(&NSString::from_str(&tip)));
+        }
+        if let Some(label) = &self.ram {
+            set_text_if_changed(label, &ram);
+        }
+        if let (Some(label), Some(text)) = (&self.session, &session) {
+            set_text_if_changed(label, text);
+        }
     }
 }
 
@@ -470,6 +513,33 @@ impl AppDelegate {
         // Vínculo do Mac: estado e ações, acima do rodapé da conta.
         let link_separator = make_custom_box(mtm, NSRect::ZERO, &theme::BORDER.border(), 0.0);
         container.addSubview(&link_separator);
+
+        // Memória medida do Idle Hub (jogos, painel lateral, rede/GPU e o app), fixa no rodapé.
+        let memory_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        let memory_title = make_label(
+            mtm,
+            "Memória do Idle Hub",
+            NSRect::ZERO,
+            &font(TEXT_XS, Weight::Regular),
+            &theme::TEXT_SECONDARY.color(),
+        );
+        single_line(&memory_title);
+        decorative(&memory_title);
+        memory_strip.addSubview(&memory_title);
+        let memory_value = make_label(
+            mtm,
+            "—",
+            NSRect::ZERO,
+            &font_tabular(TEXT_XS, Weight::Semibold),
+            &theme::TEXT_PRIMARY.color(),
+        );
+        memory_value.setAlignment(NSTextAlignment::Right);
+        single_line(&memory_value);
+        // O VoiceOver lê o total como “Memória do Idle Hub, 1.234 MiB”, com a origem na ajuda.
+        memory_value.setAccessibilityLabel(Some(ns_string!("Memória do Idle Hub")));
+        memory_strip.addSubview(&memory_value);
+        container.addSubview(&memory_strip);
+
         let link_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         let account_status_label = make_label(
             mtm,
@@ -580,6 +650,9 @@ impl AppDelegate {
             total_label,
             scroll_view,
             link_separator: link_separator.clone(),
+            memory_strip,
+            memory_title,
+            memory_value,
             link_strip,
             account_status_label,
             verify_link_button,
@@ -629,6 +702,7 @@ impl AppDelegate {
                 &*sb.section_label as &NSView,
                 &sb.total_label,
                 &sb.link_separator,
+                &sb.memory_strip,
                 &sb.link_strip,
                 &sb.footer,
             ] {
@@ -690,7 +764,25 @@ impl AppDelegate {
                     verify_x - SPACE_1 - INSET_X,
                     LABEL_HEIGHT,
                 ));
-                let list_bottom = FOOTER_HEIGHT + LINK_STRIP_HEIGHT;
+                // Memória do app, acima do vínculo: título à esquerda, total à direita.
+                let memory_y = FOOTER_HEIGHT + LINK_STRIP_HEIGHT;
+                sb.memory_strip
+                    .setFrame(rect(0.0, memory_y, sw, MEMORY_STRIP_HEIGHT));
+                let memory_label_y = centered(0.0, MEMORY_STRIP_HEIGHT, LABEL_HEIGHT);
+                let value_w = MEMORY_VALUE_WIDTH;
+                sb.memory_value.setFrame(rect(
+                    sw - INSET_X - value_w,
+                    memory_label_y,
+                    value_w,
+                    LABEL_HEIGHT,
+                ));
+                sb.memory_title.setFrame(rect(
+                    INSET_X,
+                    memory_label_y,
+                    sw - 2.0 * INSET_X - value_w - SPACE_2,
+                    LABEL_HEIGHT,
+                ));
+                let list_bottom = memory_y + MEMORY_STRIP_HEIGHT;
                 sb.link_separator
                     .setFrame(rect(0.0, list_bottom, sw, BORDER_WIDTH));
                 // Em pontos inteiros: meia linha a mais faria a lista rolar sem precisar.
@@ -813,6 +905,7 @@ impl AppDelegate {
                 n => format!("{n} ativas"),
             }));
         self.sync_sidebar_footer(sidebar, &data);
+        self.sync_app_memory_strip(sidebar);
 
         let mut builder = ListBuilder::default();
         let build = |list_w: f64, builder: &mut ListBuilder| match mode {
@@ -961,25 +1054,64 @@ impl AppDelegate {
             .setToolTip(Some(&NSString::from_str(&tip)));
     }
 
-    /// Atualiza as leituras de RAM da barra lateral no lugar, sem refazer a lista: o foco do
-    /// teclado e o do VoiceOver continuam onde estavam.
+    /// Segundos desde a abertura da sessão nesta execução, se ela está aberta.
+    fn session_elapsed(&self, account_id: Uuid) -> Option<i64> {
+        let opened = self
+            .ivars()
+            .recovery
+            .borrow()
+            .session_opened_at(account_id)?;
+        Some((super::unix_now() - opened).max(0))
+    }
+
+    /// RAM e tempo de sessão de uma conta no controle e na 2ª linha dela.
+    fn apply_row_metrics(&self, account_id: Uuid, metrics: &RowMetrics, control: &NSView) {
+        metrics.apply(
+            control,
+            self.tab_memory(account_id).as_ref(),
+            self.session_elapsed(account_id),
+        );
+    }
+
+    /// Atualiza as métricas da barra lateral no lugar, a cada amostra de memória (5 s, só com
+    /// leitura à vista), sem refazer a lista: o foco do teclado e o do VoiceOver continuam onde
+    /// estavam. O tempo de sessão, em minutos, só reescreve o texto quando ele muda.
     pub(super) fn refresh_sidebar_memory(&self) {
         let Some(sidebar) = self.ivars().sidebar_controls.get() else {
             return;
         };
         for record in self.ivars().sidebar_rows.borrow().iter() {
-            let Some(text) = &record.memory else {
+            let Some(metrics) = &record.metrics else {
                 continue;
             };
             if let Some((_, control)) = record.parts.iter().find(|(part, _)| *part == "select") {
-                text.apply(control, self.tab_memory(record.id).as_ref());
+                self.apply_row_metrics(record.id, metrics, control);
             }
         }
         self.sync_footer_memory(sidebar);
-        // O total do app (com rede, GPU e o próprio app) fica separado da leitura das abas.
-        let summary = self.app_memory_summary().map(|s| NSString::from_str(&s));
-        sidebar.total_label.setToolTip(summary.as_deref());
-        sidebar.total_label.setAccessibilityHelp(summary.as_deref());
+        self.sync_app_memory_strip(sidebar);
+    }
+
+    /// Total medido do Idle Hub no rodapé fixo, com a origem do número na dica e na ajuda
+    /// acessível. Sem sessão ativa não há amostra (#279), e o total mostra “—”.
+    fn sync_app_memory_strip(&self, sidebar: &SidebarControls) {
+        let has_tabs = !self.ivars().webviews.borrow().is_empty();
+        let app = self.app_memory().filter(|_| has_tabs);
+        set_text_if_changed(
+            &sidebar.memory_value,
+            &memory::app_total_label(app.as_ref()),
+        );
+        let tip = match &app {
+            Some(app) => memory::app_summary(app),
+            None if has_tabs => "Memória do Idle Hub ainda não medida".to_string(),
+            None => "Memória do Idle Hub: medida enquanto há sessões de jogo ativas".to_string(),
+        };
+        if sidebar.memory_value.toolTip().map(|s| s.to_string()) != Some(tip.clone()) {
+            let tip = NSString::from_str(&tip);
+            sidebar.memory_value.setToolTip(Some(&tip));
+            sidebar.memory_title.setToolTip(Some(&tip));
+            sidebar.memory_value.setAccessibilityHelp(Some(&tip));
+        }
     }
 
     fn add_notice_and_empty_state(
@@ -1060,6 +1192,17 @@ impl AppDelegate {
     ) -> Retained<FlippedView> {
         let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, width, 100.0));
         let row_w = width - 2.0 * LIST_PADDING_X;
+        // Largura da coluna do tempo de sessão, medida uma vez por construção da lista.
+        out.session_width = make_label(
+            mtm,
+            WIDEST_SESSION_LABEL,
+            NSRect::ZERO,
+            &font_tabular(TEXT_XS, Weight::Regular),
+            &theme::TEXT_SECONDARY.color(),
+        )
+        .fittingSize()
+        .width
+        .ceil();
         let x0 = LIST_PADDING_X;
         let mut y = 0.0;
         self.add_notice_and_empty_state(mtm, &doc, data, width, &mut y);
@@ -1240,7 +1383,7 @@ impl AppDelegate {
                     ("chevron", as_view(&chevron)),
                     ("add", as_view(&add)),
                 ],
-                memory: None,
+                metrics: None,
             });
             y += GROUP_HEIGHT;
 
@@ -1249,8 +1392,17 @@ impl AppDelegate {
             }
             for account in &group_view.accounts {
                 y += ROW_MARGIN_TOP;
-                self.build_account_row(mtm, &doc, data, account, &group.name, x0, y, row_w, out);
-                y += ROW_HEIGHT;
+                y += self.build_account_row(
+                    mtm,
+                    &doc,
+                    data,
+                    account,
+                    &group.name,
+                    x0,
+                    y,
+                    row_w,
+                    out,
+                );
             }
         }
 
@@ -1270,7 +1422,7 @@ impl AppDelegate {
         y: f64,
         row_w: f64,
         out: &mut ListBuilder,
-    ) {
+    ) -> f64 {
         let acc_idx = out.account_ids.len() as isize;
         out.account_ids.push(account.id);
         let health = self.ivars().recovery.borrow().health_snapshot(account.id);
@@ -1278,10 +1430,22 @@ impl AppDelegate {
         let selected = data.shown_id == Some(account.id);
         let shortcut = data.shortcut_label(account.id);
         let mut tag = session_tag(account, &health);
+        // Conta ativa em duas linhas: nome, estado e ⌘N em cima; tempo de sessão e RAM embaixo.
+        // Encerrada, uma linha só, sem métricas.
+        let row_h = if account.is_active {
+            ACTIVE_ROW_HEIGHT
+        } else {
+            ROW_HEIGHT
+        };
+        let (line_y, line_h) = if account.is_active {
+            (centered(y, row_h, NAME_HEIGHT + LABEL_HEIGHT), NAME_HEIGHT)
+        } else {
+            (y, ROW_HEIGHT)
+        };
 
         let background = make_custom_box(
             mtm,
-            rect(x0, y, row_w, ROW_HEIGHT),
+            rect(x0, y, row_w, row_h),
             &fill_if(selected, theme::SURFACE_RAISED),
             RADIUS_MD,
         );
@@ -1293,7 +1457,7 @@ impl AppDelegate {
             doc.addSubview(&mark_label(
                 mtm,
                 x0 + MARK_INSET,
-                centered(y, ROW_HEIGHT, MARK_BOX),
+                centered(line_y, line_h, MARK_BOX),
             ));
         }
         let dot = status_dot(
@@ -1301,7 +1465,7 @@ impl AppDelegate {
             &state,
             rect(
                 x0 + DOT_X,
-                centered(y, ROW_HEIGHT, DOT_SIZE),
+                centered(line_y, line_h, DOT_SIZE),
                 DOT_SIZE,
                 DOT_SIZE,
             ),
@@ -1348,7 +1512,7 @@ impl AppDelegate {
             &account.account_name,
             rect(
                 name_x,
-                centered(y, ROW_HEIGHT, NAME_HEIGHT),
+                centered(line_y, line_h, NAME_HEIGHT),
                 name_right - ROW_GAP - name_x,
                 NAME_HEIGHT,
             ),
@@ -1367,9 +1531,41 @@ impl AppDelegate {
         let mut parts: Vec<(&'static str, Retained<NSView>)> =
             vec![("row", as_view(&background)), ("name", as_view(&name))];
 
+        // 2ª linha: tempo de sessão sob o nome, numa largura reservada, e RAM num quadro fixo
+        // alinhado à direita da coluna do ⌘N: os valores mudam sem deslocar nada. Decorativas:
+        // o VoiceOver lê as duas no valor da conta.
+        let metric_labels = account.is_active.then(|| {
+            let metrics_y = line_y + NAME_HEIGHT;
+            let ram_x = name_x + out.session_width + ROW_GAP;
+            let ram_w = close_hit_x - SPACE_1 - ram_x;
+            let metrics_font = font_tabular(TEXT_XS, Weight::Regular);
+            let session = make_label(
+                mtm,
+                "",
+                rect(name_x, metrics_y, out.session_width, LABEL_HEIGHT),
+                &metrics_font,
+                &theme::TEXT_SECONDARY.color(),
+            );
+            let ram = make_label(
+                mtm,
+                "",
+                rect(ram_x, metrics_y, ram_w, LABEL_HEIGHT),
+                &metrics_font,
+                &theme::TEXT_SECONDARY.color(),
+            );
+            ram.setAlignment(NSTextAlignment::Right);
+            for (part, label) in [("session", &session), ("ram", &ram)] {
+                single_line(label);
+                decorative(label);
+                doc.addSubview(label);
+                parts.push((part, as_view(label)));
+            }
+            (ram, session)
+        });
+
         if let Some((text, bad)) = &tag {
             // Etiqueta de estado em pílula (`rounded-full`).
-            let tag_y = centered(y, ROW_HEIGHT, TAG_HEIGHT);
+            let tag_y = centered(line_y, line_h, TAG_HEIGHT);
             let tag_box = make_custom_box(
                 mtm,
                 rect(tag_x, tag_y, tag_w, TAG_HEIGHT),
@@ -1401,7 +1597,7 @@ impl AppDelegate {
             parts.push(("tag", as_view(&tag_label)));
         }
         if let Some(text) = &shortcut {
-            let keycap_y = centered(y, ROW_HEIGHT, KEYCAP_HEIGHT);
+            let keycap_y = centered(line_y, line_h, KEYCAP_HEIGHT);
             let keycap = make_custom_box(
                 mtm,
                 rect(keycap_x, keycap_y, KEYCAP_WIDTH, KEYCAP_HEIGHT),
@@ -1442,7 +1638,7 @@ impl AppDelegate {
         let select = self.make_chrome_button(
             mtm,
             "",
-            rect(x0, y, close_hit_x - x0, ROW_HEIGHT),
+            rect(x0, y, close_hit_x - x0, row_h),
             ButtonStyle::Borderless,
             sel!(selectAccountFromSidebar:),
             acc_idx,
@@ -1471,14 +1667,16 @@ impl AppDelegate {
         if !account.is_active {
             tip.push_str(" · clique para reabrir no perfil salvo");
         }
-        // Conta ativa: a RAM entra na dica e no valor acessível (#279).
-        let row_memory = account.is_active.then(|| RowMemoryText {
+        // Conta ativa: RAM e tempo de sessão na 2ª linha, na dica e no valor acessível.
+        let row_metrics = metric_labels.map(|(ram, session)| RowMetrics {
             value: value.clone(),
             tip: tip.clone(),
             selected_suffix: "",
+            ram: Some(ram),
+            session: Some(session),
         });
-        match &row_memory {
-            Some(text) => text.apply(&select, self.tab_memory(account.id).as_ref()),
+        match &row_metrics {
+            Some(metrics) => self.apply_row_metrics(account.id, metrics, &select),
             None => {
                 select.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
                 select.setToolTip(Some(&NSString::from_str(&tip)));
@@ -1494,7 +1692,7 @@ impl AppDelegate {
             let close = self.make_chrome_button(
                 mtm,
                 "",
-                rect(close_hit_x, y, CLOSE_TARGET, ROW_HEIGHT),
+                rect(close_hit_x, y, CLOSE_TARGET, row_h),
                 ButtonStyle::Borderless,
                 sel!(closeSessionFromSidebar:),
                 acc_idx,
@@ -1512,7 +1710,7 @@ impl AppDelegate {
             let delete = self.make_chrome_button(
                 mtm,
                 "",
-                rect(close_hit_x, y, CLOSE_TARGET, ROW_HEIGHT),
+                rect(close_hit_x, y, CLOSE_TARGET, row_h),
                 ButtonStyle::Borderless,
                 sel!(deleteAccountFromSidebar:),
                 acc_idx,
@@ -1539,8 +1737,9 @@ impl AppDelegate {
             shortcut,
             tag: tag.map(|(text, _)| text),
             parts,
-            memory: row_memory,
+            metrics: row_metrics,
         });
+        row_h
     }
 
     /// Menu da conta (clique secundário): encerrar, remover e cofre, também no trilho.
@@ -1672,7 +1871,7 @@ impl AppDelegate {
                 shortcut: None,
                 tag: None,
                 parts: vec![("row", as_view(&background)), ("select", as_view(&select))],
-                memory: None,
+                metrics: None,
             });
 
             // Contas numeradas pela posição entre as ativas do grupo: no grupo atual, é o ⌘N.
@@ -1742,14 +1941,17 @@ impl AppDelegate {
                     Some(text) => format!("{} · {text} — {label}", account.account_name),
                     None => format!("{} — {label}", account.account_name),
                 };
-                // No trilho, a RAM fica na dica e no valor acessível (#273 § 8.7).
-                let rail_memory = account.is_active.then(|| RowMemoryText {
+                // No trilho de 56 pt não cabe texto: RAM e tempo de sessão ficam na dica e no
+                // valor acessível (#273 § 8.7).
+                let rail_metrics = account.is_active.then(|| RowMetrics {
                     value: label.to_lowercase(),
                     tip: tip.clone(),
                     selected_suffix: if is_selected { ", selecionada" } else { "" },
+                    ram: None,
+                    session: None,
                 });
-                match &rail_memory {
-                    Some(text) => text.apply(&button, self.tab_memory(account.id).as_ref()),
+                match &rail_metrics {
+                    Some(metrics) => self.apply_row_metrics(account.id, metrics, &button),
                     None => {
                         button.setAccessibilityValueDescription(Some(&NSString::from_str(&value)));
                         button.setToolTip(Some(&NSString::from_str(&tip)));
@@ -1767,7 +1969,7 @@ impl AppDelegate {
                     shortcut,
                     tag: number.map(|n| n.to_string()),
                     parts: vec![("select", as_view(&button))],
-                    memory: rail_memory,
+                    metrics: rail_metrics,
                 });
                 ay += RAIL_ACCOUNT_STEP;
             }
@@ -2193,6 +2395,14 @@ impl AppDelegate {
                 let mut frames = serde_json::Map::new();
                 let mut all_inside = true;
                 let mut visible_parts = Vec::new();
+                let text_part = |name: &str| {
+                    record
+                        .parts
+                        .iter()
+                        .find(|(part, _)| *part == name)
+                        .and_then(|(_, view)| view.downcast_ref::<NSTextField>())
+                        .map(|label| label.stringValue().to_string())
+                };
                 for (part, view) in &record.parts {
                     let r = window_rect(view);
                     frames.insert((*part).to_string(), ns_rect_to_json(r));
@@ -2201,17 +2411,30 @@ impl AppDelegate {
                         visible_parts.push((*part, r));
                     }
                 }
-                // Peças de texto e de ação nunca se sobrepõem (o nome trunca antes).
+                // Peças de texto e de ação nunca se sobrepõem (o nome trunca antes); a conta
+                // ativa tem duas linhas, então a sobreposição conta nos dois eixos.
                 let overlaps = visible_parts.iter().enumerate().any(|(i, (a, ra))| {
                     visible_parts.iter().skip(i + 1).any(|(b, rb)| {
                         let pair = [*a, *b];
                         let text_or_action = |p: &str| {
-                            matches!(p, "name" | "tag" | "shortcut" | "close" | "add" | "counter")
+                            matches!(
+                                p,
+                                "name"
+                                    | "tag"
+                                    | "shortcut"
+                                    | "close"
+                                    | "add"
+                                    | "counter"
+                                    | "ram"
+                                    | "session"
+                            )
                         };
                         text_or_action(pair[0])
                             && text_or_action(pair[1])
                             && ra.origin.x < rb.origin.x + rb.size.width - 0.01
                             && rb.origin.x < ra.origin.x + ra.size.width - 0.01
+                            && ra.origin.y < rb.origin.y + rb.size.height - 0.01
+                            && rb.origin.y < ra.origin.y + ra.size.height - 0.01
                     })
                 });
                 json!({
@@ -2234,6 +2457,8 @@ impl AppDelegate {
                         .find(|(part, _)| *part == "select")
                         .and_then(|(_, view)| view.toolTip())
                         .map(|s| s.to_string()),
+                    "ram_text": text_part("ram"),
+                    "session_text": text_part("session"),
                     "inside_sidebar": all_inside,
                     "parts_overlap": overlaps,
                 })
@@ -2319,7 +2544,15 @@ impl AppDelegate {
             "footer_detail_truncated": sidebar.map(|sb| {
                 sb.footer_detail.fittingSize().width > sb.footer_detail.frame().size.width + 0.5
             }),
-            "total_tooltip": sidebar.and_then(|sb| sb.total_label.toolTip()).map(|s| s.to_string()),
+            "app_memory": sidebar.map(|sb| json!({
+                "text": sb.memory_value.stringValue().to_string(),
+                "tooltip": sb.memory_value.toolTip().map(|s| s.to_string()),
+                "accessibility_label": sb.memory_value.accessibilityLabel().map(|s| s.to_string()),
+                "accessibility_help": sb.memory_value.accessibilityHelp().map(|s| s.to_string()),
+                "frame": ns_rect_to_json(window_rect(&sb.memory_strip)),
+                "hidden": sb.memory_strip.isHiddenOrHasHiddenAncestor(),
+                "truncated": sb.memory_value.fittingSize().width > sb.memory_value.frame().size.width + 0.5,
+            })),
             "top_bar": top_bar,
         })
     }
@@ -2349,6 +2582,8 @@ fn fit_document(sidebar: &SidebarControls) {
 #[derive(Default)]
 struct ListBuilder {
     records: Vec<SidebarRowRecord>,
+    /// Largura reservada para o tempo de sessão nas linhas de conta.
+    session_width: f64,
     key_views: Vec<Retained<NSView>>,
     account_ids: Vec<Uuid>,
     group_ids: Vec<Uuid>,

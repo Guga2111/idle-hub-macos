@@ -12,12 +12,17 @@ Cenário A — quatro sessões do mesmo jogo:
     acessível e na dica das contas (lista e trilho), em janela larga e estreita;
   * a memória medida do app conta cada processo medido uma vez e separa rede/GPU e o próprio
     app das abas;
-  * fechar uma aba remove a leitura dela.
+  * fechar uma aba remove a leitura dela;
+  * barra lateral (métricas): cada conta ativa mostra na 2ª linha a RAM (`short_label`, igual à
+    leitura) e o tempo de sessão (coerente com a abertura registrada); contas encerradas não
+    mostram nenhum dos dois; o rodapé fixo mostra a memória medida do app (`app_summary` na
+    dica), e o app e a soma das abas batem com `footprint -p`; depois de mais de um minuto, o
+    tempo já não é `< 1 min`.
 
 Cenário B — outro grupo, encerramento e troca de processo:
   * duas sessões de outro jogo têm leituras próprias;
   * encerrar o WebContent de uma aba deixa a leitura indisponível (“RAM —”) e, depois da
-    recuperação, a leitura segue o processo novo.
+    recuperação, a leitura segue o processo novo; o tempo de sessão não zera na reconexão.
 
 Cenário C — amostragem só com leitura à vista:
   * Foco com barra oculta, janela minimizada ou oculta param o temporizador e as amostras;
@@ -52,10 +57,41 @@ MIB = 1024 * 1024
 INTERVAL = 5.0
 
 
+def session_label(secs: int) -> str:
+    """Espelho de `recovery::format_session_elapsed`."""
+    m = max(secs, 0) // 60
+    if m == 0:
+        return "< 1 min"
+    if m < 60:
+        return f"{m} min"
+    if m < 1440:
+        return f"{m // 60} h {m % 60:02d}"
+    return f"{m // 1440} d {m // 60 % 24:02d}"
+
+
+def mib_label(n: int) -> str:
+    """Espelho de `memory::format_mib`."""
+    return f"{round(n / MIB):,} MiB".replace(",", ".")
+
+
 def front(app: IdleHub) -> None:
-    """Traz a janela de teste para a frente: coberta, ela não tem leitura à vista e não amostra."""
-    pid = app.status()["pid"]
-    subprocess.run(["osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'], capture_output=True)
+    """Põe a janela de teste na tela: coberta, ela não tem leitura à vista e não amostra.
+
+    Com `--no-activate-for-testing` (padrão do `IdleHub`), o estado `visible` mostra a janela sem
+    ativar o app, e ela pode ficar atrás das janelas de quem usa o Mac; o app então ignora só a
+    cobertura ao decidir se há leitura à vista. Só a instância lançada sem a flag é ativada pelo
+    System Events.
+    """
+    if app.no_activate:
+        # A janela pode ficar atrás das de quem usa o Mac: o app ignora só a cobertura
+        # (`window_occlusion_ignored_for_testing`); oculta ou minimizada continua pausando.
+        app.cmd({"cmd": "window", "state": "visible"})
+        st = app.status()
+        check(st["window_visible"] and st["window_occlusion_ignored_for_testing"], f"janela de teste não ficou visível: {st['window_visible']}")
+        return
+    else:
+        pid = app.status()["pid"]
+        subprocess.run(["osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'], capture_output=True)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         st = app.status()
@@ -120,12 +156,23 @@ def check_tab_readings(st: dict[str, Any], ids: list[str], where: str) -> dict[s
         check(reading and reading["kind"] == "exclusive", f"{where}/{name}: leitura {reading}")
         check(reading["pid"] == accs[ident]["web_content_pid"], f"{where}/{name}: PID {reading['pid']} ≠ WebView {accs[ident]['web_content_pid']}")
         check(r["detail"].startswith(r["label"] + " — "), f"{where}/{name}: rótulo {r['label']!r} / {r['detail']!r}")
+        acc = accs[ident]
+        check(acc["session_opened_at"] is not None and acc["session_elapsed_secs"] >= 0, f"{where}/{name}: sessão sem abertura {acc}")
+        # O texto é da última amostra (≤ 5 s + tolerância antes do status).
+        recent = {session_label(acc["session_elapsed_secs"] - lag) for lag in range(0, int(INTERVAL) + 3)}
         for kind in ("account", "rail_account"):
             row = rows.get((kind, ident))
             if row is None:
                 continue
             check(row["accessibility_value"] and r["spoken"] in row["accessibility_value"], f"{where}/{name}: valor acessível {row['accessibility_value']!r}")
-            check(row["tooltip"] and r["label"] in row["tooltip"], f"{where}/{name}: dica {row['tooltip']!r}")
+            check("sessão aberta há" in row["accessibility_value"], f"{where}/{name}: valor acessível sem tempo de sessão {row['accessibility_value']!r}")
+            check(row["tooltip"] and r["label"] in row["tooltip"] and "Sessão: " in row["tooltip"], f"{where}/{name}: dica {row['tooltip']!r}")
+            if kind == "account":
+                # Expandida: RAM e tempo à vista, sem passar o mouse.
+                check(row["ram_text"] == r["label"], f"{where}/{name}: RAM na linha {row['ram_text']!r} ≠ {r['label']!r}")
+                check(row["session_text"] in recent, f"{where}/{name}: tempo na linha {row['session_text']!r} ∉ {recent}")
+            else:
+                check(row["ram_text"] is None and row["session_text"] is None, f"{where}/{name}: trilho com texto de métricas {row}")
         tile = tiles.get(ident)
         if tile is not None:
             check(r["spoken"] in tile["select_accessibility_value"], f"{where}/{name}: quadro {tile['select_accessibility_value']!r}")
@@ -144,8 +191,19 @@ def check_tab_readings(st: dict[str, Any], ids: list[str], where: str) -> dict[s
     check(app_mem["tabs_bytes"] == tab_sum, f"{where}: total das abas {app_mem['tabs_bytes']} ≠ soma {tab_sum}")
     check(app_mem["total_bytes"] == app_mem["app_bytes"] + app_mem["tabs_bytes"] + app_mem["live_panel_bytes"] + app_mem["shared_services_bytes"], f"{where}: total {app_mem}")
     check(app_mem["app_bytes"] > 0 and app_mem["shared_services_bytes"] > 0, f"{where}: app ou serviços sem medição {app_mem}")
-    check(st["sidebar"]["total_tooltip"] and st["sidebar"]["total_tooltip"].startswith("Memória medida do Idle Hub: ") and "soma dos processos medidos" in st["sidebar"]["total_tooltip"], f"{where}: dica do total {st['sidebar']['total_tooltip']!r}")
+    check_app_memory_strip(st, where)
     return out
+
+
+def check_app_memory_strip(st: dict[str, Any], where: str) -> None:
+    """Rodapé fixo: total medido do app, com a origem na dica e na ajuda acessível."""
+    strip = st["sidebar"]["app_memory"]
+    app_mem = st["memory"]["app"]
+    check(strip["hidden"] == (st["sidebar"]["mode"] != "expanded"), f"{where}: rodapé da memória oculto={strip['hidden']} na barra {st['sidebar']['mode']}")
+    check(strip["text"] == mib_label(app_mem["total_bytes"]), f"{where}: total {strip['text']!r} ≠ {mib_label(app_mem['total_bytes'])}")
+    check(strip["tooltip"] == st["memory"]["app_summary"] and strip["tooltip"].startswith("Memória medida do Idle Hub: ") and "soma dos processos medidos" in strip["tooltip"], f"{where}: dica do total {strip['tooltip']!r}")
+    check(strip["accessibility_label"] == "Memória do Idle Hub" and strip["accessibility_help"] == strip["tooltip"], f"{where}: total acessível {strip}")
+    check(not strip["truncated"], f"{where}: total truncado {strip}")
 
 
 def compare_with_macos(st: dict[str, Any], ids: list[str]) -> list[dict[str, Any]]:
@@ -162,6 +220,16 @@ def compare_with_macos(st: dict[str, Any], ids: list[str]) -> list[dict[str, Any
         tol = max(16.0, 0.10 * ref)
         check(abs(ours - ref) <= tol, f"{accs[ident]['account_name']}: Idle Hub {ours:.1f} MiB vs footprint {ref:.1f} MiB")
         rows.append({"account": accs[ident]["account_name"], "pid": pid, "idle_hub_mib": round(ours, 1), **{k: (round(v, 1) if v is not None else None) for k, v in mac.items()}})
+    # O próprio app (parcela do total do rodapé) também bate com `footprint`.
+    app_pid = st["pid"]
+    mac = macos_reading(app_pid)
+    ours = st["memory"]["app"]["app_bytes"] / MIB
+    ref = mac["footprint_mib"]
+    check(ref is not None and abs(ours - ref) <= max(16.0, 0.10 * ref), f"app: Idle Hub {ours:.1f} MiB vs footprint {ref}")
+    rows.append({"account": "(app Idle Hub)", "pid": app_pid, "idle_hub_mib": round(ours, 1), **{k: (round(v, 1) if v is not None else None) for k, v in mac.items()}})
+    tabs_ref = sum(r["footprint_mib"] for r in rows[:-1])
+    tabs_ours = st["memory"]["app"]["tabs_bytes"] / MIB
+    check(abs(tabs_ours - tabs_ref) <= max(32.0, 0.10 * tabs_ref), f"abas: Idle Hub {tabs_ours:.1f} MiB vs footprint {tabs_ref:.1f} MiB")
     return rows
 
 
@@ -222,8 +290,21 @@ def scenario_a(binary: Path, root: Path, shots: Path | None) -> dict[str, Any]:
         screenshot(st, shots, "foco-ram-rodape-1240")
         report["focus_footer"] = st["sidebar"]["footer_detail"]
         report["focus_footer_tooltip"] = st["sidebar"]["footer_detail_tooltip"]
-        report["total_tooltip"] = st["sidebar"]["total_tooltip"]
-        report["row_example"] = next(r for r in st["sidebar"]["rows"] if r["kind"] == "account")["accessibility_value"]
+        report["total_tooltip"] = st["sidebar"]["app_memory"]["tooltip"]
+        example = next(r for r in st["sidebar"]["rows"] if r["kind"] == "account")
+        report["row_example"] = {k: example[k] for k in ("accessibility_value", "ram_text", "session_text", "tooltip")}
+        report["app_memory_strip"] = st["sidebar"]["app_memory"]
+
+        # Passado mais de um minuto da abertura, o tempo da linha anda sem refazer a lista.
+        first = accounts(st)[ids[0]]
+        wait = 62 - first["session_elapsed_secs"]
+        if wait > 0:
+            time.sleep(wait)
+        st = wait_sample(app, lambda s: True, "tempo de sessão após 1 min")
+        row = next(r for r in st["sidebar"]["rows"] if r["kind"] == "account" and r["id"] == ids[0])
+        check(row["session_text"] != "< 1 min" and row["session_text"].endswith(" min"), f"tempo de sessão não andou: {row['session_text']!r}")
+        check_tab_readings(st, ids, "após 1 min")
+        report["session_after_1_min"] = {"elapsed_secs": accounts(st)[ids[0]]["session_elapsed_secs"], "row": row["session_text"]}
 
         # Fechar uma aba remove a leitura dela.
         closed = ids[1]
@@ -235,6 +316,8 @@ def scenario_a(binary: Path, root: Path, shots: Path | None) -> dict[str, Any]:
         check_tab_readings(st, rest, "após fechar uma aba")
         row = next(r for r in st["sidebar"]["rows"] if r["kind"] == "account" and r["id"] == closed)
         check("RAM" not in (row["tooltip"] or "") and "memória" not in (row["accessibility_value"] or ""), f"conta encerrada ainda com RAM: {row}")
+        check(row["ram_text"] is None and row["session_text"] is None and "sessão aberta" not in (row["accessibility_value"] or ""), f"conta encerrada com métricas: {row}")
+        check(accounts(st)[closed]["session_opened_at"] is None, "conta encerrada ainda com abertura de sessão")
         check_identity(app, {k: v for k, v in base.items() if k != closed}, {k: v for k, v in ram.items() if k != closed}, "cenário A")
         report["cost"] = cost(st)
     return report
@@ -259,6 +342,7 @@ def scenario_b(binary: Path, root: Path, shots: Path | None) -> dict[str, Any]:
         # Encerrar o processo: leitura indisponível, depois o processo novo.
         victim = trimps[1]
         old_pid = accounts(st)[victim]["web_content_pid"]
+        opened = accounts(st)[victim]["session_opened_at"]
         app.cmd({"cmd": "terminate_web_content", "account_id": victim})
         st = wait_sample(app, lambda s: readings(s)[victim]["reading"] and readings(s)[victim]["reading"]["kind"] == "unavailable", "processo encerrado", timeout=10, fresh=False)
         report["after_kill"] = {"label": readings(st)[victim]["label"], "detail": readings(st)[victim]["detail"], "spoken": readings(st)[victim]["spoken"]}
@@ -271,6 +355,8 @@ def scenario_b(binary: Path, root: Path, shots: Path | None) -> dict[str, Any]:
         new_pid = readings(st)[victim]["reading"]["pid"]
         check(new_pid != old_pid and new_pid == accounts(st)[victim]["web_content_pid"], f"PID {old_pid} → {new_pid}")
         report["process_swap"] = {"old_pid": old_pid, "new_pid": new_pid}
+        check(accounts(st)[victim]["session_opened_at"] == opened, f"reconexão zerou o tempo de sessão: {opened} → {accounts(st)[victim]['session_opened_at']}")
+        report["session_kept_after_reconnect"] = {"opened_at": opened, "session_label": accounts(st)[victim]["session_label"]}
         check_tab_readings(st, evolve + trimps, "após troca de processo")
         report["cost"] = cost(st)
     return report
@@ -312,6 +398,9 @@ def scenario_c(binary: Path, root: Path) -> dict[str, Any]:
 
         app.cmd({"cmd": "set_sidebar_mode", "mode": "hidden"})
         paused("foco + barra oculta")
+        # Sem amostras, a linha (fora de vista) não é reescrita: nada de trabalho escondido.
+        st = app.status()
+        report["hidden_sidebar_samples_frozen"] = st["memory"]["sampling"]["samples"]
         resumed("grade + barra oculta", {"cmd": "set_view_mode", "mode": "grid"})
         app.cmd({"cmd": "set_sidebar_mode", "mode": "expanded"})
         app.cmd({"cmd": "window", "state": "minimized"})
@@ -336,7 +425,7 @@ def main() -> int:
     try:
         print("=== Cenário A: quatro sessões do mesmo jogo ===")
         result["scenario_a"] = scenario_a(binary, root, args.shots)
-        print("  [OK] leituras por PID, comparação com footprint/top, alocação isolada, janela e barra, fechar aba")
+        print("  [OK] leituras por PID, comparação com footprint/top, alocação isolada, janela e barra, métricas na barra lateral, fechar aba")
         print("=== Cenário B: outro grupo, encerramento e troca de processo ===")
         result["scenario_b"] = scenario_b(binary, root, args.shots)
         print("  [OK] dois grupos, RAM — após encerrar, leitura segue o processo novo")

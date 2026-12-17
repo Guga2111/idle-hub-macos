@@ -26,8 +26,8 @@ use uuid::Uuid;
 use super::{unix_now, AppDelegate, MainOverlay, ACTIVE_DELEGATE};
 use crate::config::WindowState;
 use crate::memory::{
-    self, app_summary, attribute, readings_in_view, MemorySnapshot, ProcessLookup, SampleInput,
-    TabMemory, SAMPLE_INTERVAL_SECS, SAMPLE_TOLERANCE_SECS,
+    self, app_summary, attribute, readings_in_view, AppMemory, MemorySnapshot, ProcessLookup,
+    SampleInput, TabMemory, SAMPLE_INTERVAL_SECS, SAMPLE_TOLERANCE_SECS,
 };
 
 /// Processo auxiliar do WebKit ligado a uma `WKWebView`.
@@ -106,20 +106,29 @@ impl AppDelegate {
             .copied()
     }
 
-    pub(super) fn app_memory_summary(&self) -> Option<String> {
+    /// Memória medida do app na última amostra (`None` antes da primeira).
+    pub(super) fn app_memory(&self) -> Option<AppMemory> {
         let state = self.ivars().memory.borrow();
-        (state.samples > 0).then(|| app_summary(&state.snapshot.app))
+        (state.samples > 0).then_some(state.snapshot.app)
+    }
+
+    pub(super) fn app_memory_summary(&self) -> Option<String> {
+        self.app_memory().map(|app| app_summary(&app))
     }
 
     fn memory_readings_in_view(&self) -> bool {
         if self.ivars().is_terminating.get() {
             return false;
         }
+        // Com `--no-activate-for-testing`, a janela da suíte pode ficar atrás das janelas de quem
+        // usa o Mac; só a cobertura deixa de contar (oculta e minimizada continuam pausando).
+        let ignore_occlusion = self.no_activate_for_testing();
         let window_on_screen = self.ivars().window_state.get() == WindowState::Visible
             && self.ivars().window.get().is_some_and(|w| {
                 w.isVisible()
                     && !w.isMiniaturized()
-                    && w.occlusionState().contains(NSWindowOcclusionState::Visible)
+                    && (ignore_occlusion
+                        || w.occlusionState().contains(NSWindowOcclusionState::Visible))
             });
         let game_area_shown =
             self.ivars().overlay.get() == MainOverlay::None && self.activation_allows_games();
