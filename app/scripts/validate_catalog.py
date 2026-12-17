@@ -154,6 +154,8 @@ class IdleHub:
             "--hub-url", hub_url,
             "--keychain-service", keychain_service,
             "--skip-activation-for-testing",
+            # A janela aparece (passo do Esc) sem ativar o app nem tirar o foco de quem usa o Mac.
+            "--no-activate-for-testing",
             "--scheduling-policy", "none",
             "--window-state", "hidden",
             "--capture-browser-url-for-testing",

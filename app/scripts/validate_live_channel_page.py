@@ -245,8 +245,8 @@ def run_steps(app: IdleHub, checks: list[str], evidence: dict[str, Any], created
     chain = panel()["key_view_chain"]
     evidence["key_view_chain"] = chain
     check(
-        chain == ["url_field", "channel_button", "play_button", "browser_button", "close_button"],
-        f"ordem do Tab: campo → Abrir canal → Assistir → Abrir no navegador → Fechar ({chain})",
+        chain == ["url_field", "channel_button", "play_button", "browser_button", "close_button", "divider"],
+        f"ordem do Tab: campo → Abrir canal → Assistir → Abrir no navegador → Fechar → divisória ({chain})",
         checks,
     )
     app.cmd({"cmd": "play_live_channel", "url": twitch["pasted"]})

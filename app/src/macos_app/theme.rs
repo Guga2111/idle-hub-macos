@@ -30,7 +30,7 @@ use objc2_app_kit::{
     NSSegmentedControl, NSShadow, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSWorkspace,
 };
-use objc2_app_kit::{NSBox, NSWindow};
+use objc2_app_kit::{NSBox, NSTextField, NSTextFieldBezelStyle, NSWindow};
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSArray, NSDictionary, NSInsetRect, NSPoint, NSPointInRect,
     NSRect, NSSize, NSString,
@@ -142,8 +142,8 @@ pub(super) const SURFACE_SELECTED: Color = solid(
 // Bordas (1 pt; o contraste aumentado dobra a opacidade)
 /// Divisórias, contorno dos quadros e das placas.
 pub(super) const BORDER: Color = tint((ZINC.at(950), 0.10), (WHITE, 0.10));
-/// Contorno de controles (botão com borda, segmento ativo).
-const BORDER_STRONG: Color = tint((ZINC.at(950), 0.15), (WHITE, 0.15));
+/// Contorno de controles (botão com borda, segmento ativo, campo de texto).
+pub(super) const BORDER_STRONG: Color = tint((ZINC.at(950), 0.15), (WHITE, 0.15));
 
 // Estados interativos (véus sobre qualquer superfície)
 const HOVER: Color = tint((ZINC.at(950), 0.05), (WHITE, 0.06));
@@ -167,6 +167,8 @@ pub(super) const ACCENT: Color = solid(BLUE.at(600), BLUE.at(500));
 pub(super) const ACCENT_TEXT: Color = solid(BLUE.at(700), BLUE.at(400));
 /// Fundo do botão primário.
 const ACCENT_FILL: Color = solid(BLUE.at(600), BLUE.at(600));
+/// Fundo do botão destrutivo (texto `on-accent`).
+const DANGER_FILL: Color = solid(RED.at(600), RED.at(600));
 /// Tecla ⌘N da seleção.
 pub(super) const ACCENT_SOFT: Color = tint((BLUE.at(600), 0.10), (BLUE.at(500), 0.15));
 pub(super) const ON_ACCENT: Color = solid(WHITE, WHITE);
@@ -179,6 +181,8 @@ pub(super) const WARNING_TEXT: Color = solid(AMBER.at(800), AMBER.at(300));
 pub(super) const DANGER_TEXT: Color = solid(RED.at(700), RED.at(300));
 pub(super) const WARNING_SOFT: Color = tint((AMBER.at(500), 0.15), (AMBER.at(400), 0.15));
 pub(super) const DANGER_SOFT: Color = tint((RED.at(500), 0.12), (RED.at(400), 0.15));
+pub(super) const SUCCESS_TEXT: Color = solid(GREEN.at(800), GREEN.at(400));
+pub(super) const SUCCESS_SOFT: Color = tint((GREEN.at(500), 0.12), (GREEN.at(400), 0.15));
 /// Texto sobre `danger` (contador de atenção).
 const ON_DANGER: Color = solid(WHITE, ZINC.at(950));
 
@@ -218,6 +222,8 @@ pub(super) const TEXT_XS: f64 = 11.0;
 pub(super) const TEXT_SM: f64 = 12.0;
 pub(super) const TEXT_BASE: f64 = 13.0;
 pub(super) const TEXT_LG: f64 = 15.0;
+/// Título das telas (Catálogo, Histórico, Nova aba, cofre, vínculo).
+pub(super) const TEXT_XL: f64 = 18.0;
 
 /// Ícones SF Symbols.
 pub(super) const ICON_XS: f64 = 10.0;
@@ -253,6 +259,137 @@ pub(super) fn font(size: f64, weight: Weight) -> Retained<NSFont> {
 /// Algarismos de largura fixa (`tabular-nums`): contadores, RAM e ⌘N.
 pub(super) fn font_tabular(size: f64, weight: Weight) -> Retained<NSFont> {
     NSFont::monospacedDigitSystemFontOfSize_weight(size, weight.value())
+}
+
+/// Escala tipográfica das telas: cada papel é um tamanho e um peso da escala acima.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Type {
+    /// Título da tela ou do cartão: `xl` bold.
+    Title,
+    /// Título do painel lateral e nome do jogo no catálogo: `lg` semibold.
+    Heading,
+    /// Título de seção (Histórico): `base` semibold.
+    Section,
+    /// Rótulo de campo, título de linha e estado: `sm` medium.
+    Label,
+    /// Texto corrido, avisos e estados vazios: `sm` regular.
+    Body,
+    /// Legendas, detalhes e dicas: `xs` regular.
+    Caption,
+    /// Etiqueta de evento: `xs` semibold.
+    CaptionStrong,
+    /// Hora dos eventos: `xs` medium com algarismos de largura fixa.
+    Tabular,
+    /// Senha revelada: `base` medium monoespaçada.
+    Mono,
+}
+
+impl Type {
+    pub(super) fn font(self) -> Retained<NSFont> {
+        match self {
+            Type::Title => font(TEXT_XL, Weight::Bold),
+            Type::Heading => font(TEXT_LG, Weight::Semibold),
+            Type::Section => font(TEXT_BASE, Weight::Semibold),
+            Type::Label => font(TEXT_SM, Weight::Medium),
+            Type::Body => font(TEXT_SM, Weight::Regular),
+            Type::Caption => font(TEXT_XS, Weight::Regular),
+            Type::CaptionStrong => font(TEXT_XS, Weight::Semibold),
+            Type::Tabular => font_tabular(TEXT_XS, Weight::Medium),
+            Type::Mono => {
+                NSFont::monospacedSystemFontOfSize_weight(TEXT_BASE, Weight::Medium.value())
+            }
+        }
+    }
+
+    /// Altura de uma linha do papel (para posicionar rótulos sem cortar descendentes).
+    pub(super) const fn line_height(self) -> f64 {
+        match self {
+            Type::Title => SPACE_6,
+            Type::Heading | Type::Mono => SPACE_5,
+            Type::Section
+            | Type::Label
+            | Type::Body
+            | Type::Caption
+            | Type::CaptionStrong
+            | Type::Tabular => SPACE_4,
+        }
+    }
+}
+
+/// Tom de avisos, faixas e estados (`bg-*-500/15`, borda e texto do mesmo matiz).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Tone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl Tone {
+    /// Fundo do aviso: véu do tom sobre a superfície.
+    pub(super) fn fill(self) -> Color {
+        match self {
+            Tone::Neutral => MUTED,
+            Tone::Info => ACCENT_SOFT,
+            Tone::Success => SUCCESS_SOFT,
+            Tone::Warning => WARNING_SOFT,
+            Tone::Danger => DANGER_SOFT,
+        }
+    }
+
+    /// Contorno do aviso (1 pt): o indicador do tom, ou `border` no neutro.
+    pub(super) fn border(self) -> Color {
+        match self {
+            Tone::Neutral => BORDER,
+            Tone::Info => ACCENT,
+            Tone::Success => SUCCESS,
+            Tone::Warning => WARNING,
+            Tone::Danger => DANGER,
+        }
+    }
+
+    /// Texto sobre o aviso, ou texto de estado solto (≥ 4,5:1 nos dois temas).
+    pub(super) fn text(self) -> Color {
+        match self {
+            Tone::Neutral => TEXT_SECONDARY,
+            Tone::Info => TEXT_PRIMARY,
+            Tone::Success => SUCCESS_TEXT,
+            Tone::Warning => WARNING_TEXT,
+            Tone::Danger => DANGER_TEXT,
+        }
+    }
+}
+
+/// Cartão (`bg-white border rounded-xl` / `rounded-lg`): telas sobrepostas, fichas do catálogo
+/// e linhas do Histórico. Refeito quando o contraste aumentado muda.
+pub(super) fn style_card(card: &NSBox, radius: f64) {
+    card.setFillColor(&SURFACE.color());
+    card.setBorderWidth(BORDER_WIDTH);
+    card.setBorderColor(&BORDER.border());
+    card.setCornerRadius(radius);
+}
+
+/// Aviso com o tom dado: fundo e contorno no `box`, texto no rótulo.
+pub(super) fn style_notice(notice: &NSBox, label: &NSTextField, tone: Tone) {
+    notice.setFillColor(&tone.fill().color());
+    notice.setBorderWidth(BORDER_WIDTH);
+    notice.setBorderColor(&tone.border().with_alpha(0.45, 0.45).border());
+    notice.setCornerRadius(RADIUS_LG);
+    label.setTextColor(Some(&tone.text().color()));
+}
+
+/// Campo de texto (`h-7 rounded-md border`): fonte `base`, texto primário e o contorno
+/// arredondado do sistema, que já desenha o anel de foco.
+pub(super) fn style_text_field(field: &NSTextField) {
+    field.setEditable(true);
+    field.setSelectable(true);
+    field.setBezeled(true);
+    field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    field.setDrawsBackground(true);
+    field.setBackgroundColor(Some(&SURFACE.color()));
+    field.setTextColor(Some(&TEXT_PRIMARY.color()));
+    field.setFont(Some(&font(TEXT_BASE, Weight::Regular)));
 }
 
 /// Bordas e anel de foco (`border`, `ring-2`).
@@ -500,15 +637,37 @@ impl Text {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ButtonStyle {
+    /// Botão de ícone ou texto sem fundo (barra lateral, barra superior).
     Borderless,
+    /// Alternável (painéis abertos na barra superior).
     Toggle,
+    /// Secundário: placa `surface-raised` com contorno e `shadow-sm`.
     Bordered,
+    /// Ação principal: `accent-fill` com texto `on-accent`.
     Primary,
+    /// Ação destrutiva: `danger-fill` com texto `on-accent`.
+    Destructive,
 }
 
+impl ButtonStyle {
+    /// Cor do título de texto de cada variante.
+    fn title_color(self) -> Color {
+        match self {
+            ButtonStyle::Primary | ButtonStyle::Destructive => ON_ACCENT,
+            ButtonStyle::Bordered => TEXT_PRIMARY,
+            ButtonStyle::Borderless | ButtonStyle::Toggle => TEXT_SECONDARY,
+        }
+    }
+}
+
+/// Opacidade de controles desabilitados (`disabled:opacity-50`).
+const DISABLED_OPACITY: f64 = 0.5;
+
 pub(super) struct ButtonIvars {
-    style: ButtonStyle,
+    style: Cell<ButtonStyle>,
     attention: Cell<usize>,
+    /// Cor do título, reaplicada quando o título muda.
+    title_color: Cell<Option<Color>>,
 }
 
 define_class!(
@@ -521,11 +680,13 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             let rect = self.bounds();
-            let style = self.ivars().style;
+            let style = self.ivars().style.get();
             let selected = style == ButtonStyle::Toggle && self.state() == NSControlStateValueOn;
             let pressed = self.isEnabled() && self.cell().is_some_and(|cell| cell.isHighlighted());
             if style == ButtonStyle::Primary {
                 draw_pill(rect, RADIUS_MD, &ACCENT_FILL.color());
+            } else if style == ButtonStyle::Destructive {
+                draw_pill(rect, RADIUS_MD, &DANGER_FILL.color());
             } else if style == ButtonStyle::Bordered {
                 // A sombra fica dentro dos limites: a placa encolhe 1 pt embaixo.
                 let mut plate = rect;
@@ -586,14 +747,33 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
             unsafe { msg_send![super(self), resignFirstResponder] }
         }
+
+        // Um título novo chega sem atributos: a cor da variante volta a ser aplicada.
+        #[unsafe(method(setTitle:))]
+        fn set_title(&self, title: &NSString) {
+            unsafe { let _: () = msg_send![super(self), setTitle: title]; }
+            if let Some(color) = self.ivars().title_color.get() {
+                title_color(self, color);
+            }
+        }
+
+        #[unsafe(method(setEnabled:))]
+        fn set_enabled(&self, enabled: bool) {
+            unsafe { let _: () = msg_send![super(self), setEnabled: enabled]; }
+            // Só os botões de texto apagam inteiros; os de ícone já esmaecem a imagem.
+            if self.ivars().title_color.get().is_some() {
+                self.setAlphaValue(if enabled { 1.0 } else { DISABLED_OPACITY });
+            }
+        }
     }
 );
 
 impl Button {
     pub(super) fn new(mtm: MainThreadMarker, frame: NSRect, style: ButtonStyle) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ButtonIvars {
-            style,
+            style: Cell::new(style),
             attention: Cell::new(0),
+            title_color: Cell::new(None),
         });
         let button: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         button.setBordered(false);
@@ -639,7 +819,37 @@ impl Button {
         NSView::setNeedsDisplay(self, true);
     }
 
+    /// Botão de texto das telas: título `sm` medium na cor da variante, altura `h-7`.
+    pub(super) fn text(
+        mtm: MainThreadMarker,
+        title: &str,
+        frame: NSRect,
+        style: ButtonStyle,
+    ) -> Retained<Self> {
+        let button = Self::new(mtm, frame, style);
+        button.setFont(Some(&font(TEXT_SM, Weight::Medium)));
+        button.set_title_color(style.title_color());
+        button.setTitle(&NSString::from_str(title));
+        button
+    }
+
+    /// Troca a variante (ex.: **Abrir no navegador** vira primário quando a página falha).
+    pub(super) fn set_style(&self, style: ButtonStyle) {
+        if self.ivars().style.replace(style) != style {
+            self.set_title_color(style.title_color());
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+
+    /// Largura do botão de texto: título + `px-3` de cada lado, arredondada a 4 pt.
+    pub(super) fn fitting_width(&self) -> f64 {
+        let font = self.font().unwrap_or_else(|| font(TEXT_SM, Weight::Medium));
+        let title = Text::new(self.title(), &font, TEXT_PRIMARY);
+        ((title.size.width + 2.0 * SPACE_3) / SPACE_1).ceil() * SPACE_1
+    }
+
     pub(super) fn set_title_color(&self, color: Color) {
+        self.ivars().title_color.set(Some(color));
         title_color(self, color);
     }
 }
@@ -956,6 +1166,20 @@ mod tests {
             pairs.push(("etiqueta erro", DANGER_TEXT, vec![base, DANGER_SOFT], 4.5));
         }
         pairs.push(("botão primário", ON_ACCENT, vec![ACCENT_FILL], 4.5));
+        pairs.push(("botão destrutivo", ON_ACCENT, vec![DANGER_FILL], 4.5));
+        // Avisos das telas: texto do tom sobre o véu do tom, em cartões e no fundo.
+        for base in [BACKGROUND, SURFACE] {
+            for tone in [
+                Tone::Neutral,
+                Tone::Info,
+                Tone::Success,
+                Tone::Warning,
+                Tone::Danger,
+            ] {
+                pairs.push(("aviso", tone.text(), vec![base, tone.fill()], 4.5));
+                pairs.push(("texto de estado", tone.text(), vec![base], 4.5));
+            }
+        }
         pairs.push(("contador de atenção", ON_DANGER, vec![DANGER], 4.5));
 
         let mut failures = Vec::new();

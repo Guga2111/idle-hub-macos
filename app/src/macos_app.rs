@@ -13,11 +13,10 @@ use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView, NSSecureTextField,
-    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSBackingStoreType, NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSFont, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
+    NSSecureTextField, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
     NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
@@ -57,8 +56,8 @@ use crate::keychain::{
     DeviceCredentialStore, MacOsGameLoginStore, MacOsKeychainStore, StoredDeviceCredential,
 };
 use crate::layout::{
-    compute_grid_tile_rects, compute_webview_visibility, live_panel_width, select_grid_account_ids,
-    RectF, MAX_GRID_TILES,
+    compute_grid_tile_rects, compute_webview_visibility, select_grid_account_ids, RectF,
+    LIVE_PANEL_MIN_WIDTH, MAX_GRID_TILES,
 };
 use crate::live_channel::{
     is_allowed_panel_navigation, parse_live_channel_link, LiveChannel, LiveService,
@@ -81,6 +80,8 @@ use crate::url_policy::secure_web_host;
 
 #[path = "macos_app/grid.rs"]
 mod grid;
+#[path = "macos_app/panel_divider.rs"]
+mod panel_divider;
 #[path = "macos_app/sidebar.rs"]
 mod sidebar;
 #[path = "macos_app/tab_memory.rs"]
@@ -88,23 +89,42 @@ mod tab_memory;
 #[path = "macos_app/theme.rs"]
 mod theme;
 use grid::{GridTileControls, TileInfo};
+use panel_divider::PanelDivider;
 use sidebar::{SidebarControls, SidebarRowRecord, TopBarControls};
 use tab_memory::{webkit_process, MemoryUiState, WebKitProcess};
 
-use theme::{ButtonStyle, GRID_GAP, GRID_PADDING, GRID_TILE_BORDER_INSET, GRID_TILE_HEADER_HEIGHT};
+use theme::{
+    ButtonStyle, Tone, Type, GRID_GAP, GRID_PADDING, GRID_TILE_BORDER_INSET,
+    GRID_TILE_HEADER_HEIGHT,
+};
 
+// Medidas das telas, compostas das escalas de `theme` (a altura dos cartões é a soma da pilha
+// de cada um: recuo `SPACE_6`, título, texto, campos `h-7`, aviso e botões).
 const NEW_TAB_CARD_WIDTH: f64 = 540.0;
-const NEW_TAB_CARD_HEIGHT: f64 = 420.0;
+const NEW_TAB_CARD_HEIGHT: f64 = 404.0;
 const ACTIVATION_CARD_WIDTH: f64 = 560.0;
-const ACTIVATION_CARD_HEIGHT: f64 = 440.0;
+const ACTIVATION_CARD_HEIGHT: f64 = 408.0;
 const LOGIN_CARD_WIDTH: f64 = 540.0;
-const LOGIN_CARD_HEIGHT: f64 = 466.0;
+const LOGIN_CARD_HEIGHT: f64 = 476.0;
+/// Aviso de duas linhas de texto (`py-2`).
+const NOTICE_HEIGHT: f64 = 2.0 * theme::SPACE_4 + 2.0 * theme::SPACE_2;
+/// Aviso do vínculo: até quatro linhas.
+const ACTIVATION_STATUS_HEIGHT: f64 = 4.0 * theme::SPACE_4 + 2.0 * theme::SPACE_2;
+/// Cabeçalho do Histórico e do Catálogo: `py-3`, título `xl` e resumo.
+const SCREEN_HEADER_HEIGHT: f64 =
+    2.0 * theme::SPACE_3 + theme::SPACE_6 + theme::SPACE_1 + theme::SPACE_4;
+/// Espaço reservado aos botões à direita do cabeçalho das telas.
+const SCREEN_HEADER_BUTTONS_WIDTH: f64 = 280.0;
 /// Segundos até limpar a senha copiada, se a área de transferência não mudou nesse meio-tempo.
 const COPIED_PASSWORD_CLEAR_SECS: u64 = 60;
 /// Marca de conteúdo sensível respeitada por gerenciadores de área de transferência
 /// (convenção nspasteboard.org): a senha copiada não entra no histórico deles.
 const CONCEALED_PASTEBOARD_TYPE: &str = "org.nspasteboard.ConcealedType";
-const LIVE_PANEL_HEADER_HEIGHT: f64 = 150.0;
+/// Cabeçalho do painel lateral: três linhas de controles `h-7` e o estado em duas linhas.
+const LIVE_PANEL_HEADER_HEIGHT: f64 = theme::SPACE_3
+    + 3.0 * (theme::CONTROL_HEIGHT + theme::SPACE_2)
+    + 2.0 * theme::SPACE_4
+    + theme::SPACE_2;
 const LIVE_PANEL_TITLE: &str = "Lives · Twitch e Kick";
 const LIVE_PANEL_IDLE_MESSAGE: &str =
     "Cole o link de um canal e clique em Abrir canal (com chat) ou Assistir (só o player). Nada toca antes disso.";
@@ -193,13 +213,13 @@ struct ActiveWebView {
 
 /// Controles do painel lateral (à direita da área dos jogos): lives e páginas do TopIdle.
 struct LivePanelControls {
-    divider: Retained<NSBox>,
+    divider: Retained<PanelDivider>,
     panel: Retained<SidePanelView>,
     title_label: Retained<NSTextField>,
     url_field: Retained<NSTextField>,
     channel_button: Retained<NSButton>,
     play_button: Retained<NSButton>,
-    browser_button: Retained<NSButton>,
+    browser_button: Retained<theme::Button>,
     close_button: Retained<NSButton>,
     status_label: Retained<NSTextField>,
     body: Retained<NSView>,
@@ -866,6 +886,8 @@ struct AppDelegateIvars {
     /// Links entregues ao navegador padrão com `--capture-browser-url-for-testing`.
     captured_browser_urls: RefCell<Vec<String>>,
     showing_live_panel: Cell<bool>,
+    /// Largura pedida durante o arraste da divisória, antes de ser guardada.
+    live_panel_drag_width: Cell<Option<f64>>,
     menu_controls: OnceCell<MenuControls>,
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
     status_menu_actions: RefCell<Vec<(String, isize)>>,
@@ -1560,6 +1582,16 @@ define_class!(
                     tile.divider.setFillColor(&theme::BORDER.border());
                 }
             }
+            // Cartões das telas sobrepostas; Histórico e Catálogo são refeitos abaixo.
+            let cards = [
+                self.ivars().new_tab_controls.get().map(|c| c.card.clone()),
+                self.ivars().activation_controls.get().map(|c| c.card.clone()),
+                self.ivars().login_controls.get().map(|c| c.card.clone()),
+            ];
+            for card in cards.into_iter().flatten() {
+                theme::style_card(&card, theme::RADIUS_XL);
+            }
+            self.rebuild_info_panel();
             self.relayout_views();
             self.invalidate_chrome();
         }
@@ -1650,6 +1682,7 @@ impl AppDelegate {
             web_panel_data_store: OnceCell::new(),
             captured_browser_urls: RefCell::new(Vec::new()),
             showing_live_panel: Cell::new(false),
+            live_panel_drag_width: Cell::new(None),
             menu_controls: OnceCell::new(),
             status_item: RefCell::new(None),
             status_menu_actions: RefCell::new(Vec::new()),
@@ -2454,8 +2487,9 @@ impl AppDelegate {
         let live_panel_controls = self.build_live_panel(mtm, root_bounds.size.height);
         live_panel_controls.divider.setHidden(true);
         live_panel_controls.panel.setHidden(true);
-        root_view.addSubview(&live_panel_controls.divider);
         root_view.addSubview(&live_panel_controls.panel);
+        // A zona de arraste invade 4 pt de cada lado: fica por cima do jogo e do painel.
+        root_view.addSubview(&live_panel_controls.divider);
 
         root_view.addSubview(&top_bar_controls.bar);
 
@@ -2477,49 +2511,47 @@ impl AppDelegate {
     }
 
     fn build_live_panel(&self, mtm: MainThreadMarker, height: f64) -> LivePanelControls {
-        let width = 400.0;
+        let width = LIVE_PANEL_MIN_WIDTH;
         let height = height.max(LIVE_PANEL_HEADER_HEIGHT + 120.0);
         let body_height = height - LIVE_PANEL_HEADER_HEIGHT;
+        let pad = theme::SPACE_4;
 
-        let divider = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height)),
-        );
-        divider.setBoxType(NSBoxType::Separator);
+        let divider = PanelDivider::new(mtm, self);
 
         let panel = SidePanelView::new_with_frame(
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
         );
 
-        // Cabeçalho: título, link do canal, Abrir canal (principal), Assistir (só o
-        // player), Abrir no navegador (secundária) e estado
-        let header = NSView::initWithFrame(
-            NSView::alloc(mtm),
+        // Cabeçalho sobre `surface`, como a barra superior: título e Fechar; link do canal e
+        // Abrir canal (principal); Assistir (só o player) e Abrir no navegador; estado.
+        let header = make_custom_box(
+            mtm,
             NSRect::new(
                 NSPoint::new(0.0, body_height),
                 NSSize::new(width, LIVE_PANEL_HEADER_HEIGHT),
             ),
+            &theme::SURFACE.color(),
+            0.0,
         );
         header.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
         );
-
-        let title_label = make_label(
-            mtm,
-            LIVE_PANEL_TITLE,
-            NSRect::new(NSPoint::new(14.0, 116.0), NSSize::new(width - 120.0, 22.0)),
-            &NSFont::boldSystemFontOfSize(14.0),
-            &NSColor::labelColor(),
+        let mut rows = Column::new(
+            pad,
+            width - 2.0 * pad,
+            LIVE_PANEL_HEADER_HEIGHT - theme::SPACE_3,
         );
-        title_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        header.addSubview(&title_label);
+        let title_row = rows.take(theme::CONTROL_HEIGHT, theme::SPACE_2);
+        let url_row = rows.take(theme::CONTROL_HEIGHT, theme::SPACE_2);
+        let actions_row = rows.take(theme::CONTROL_HEIGHT, theme::SPACE_2);
+        let status_row = rows.take(2.0 * Type::Caption.line_height(), 0.0);
 
         let close_button = self.make_button(
             mtm,
             "Fechar",
-            NSRect::new(NSPoint::new(width - 92.0, 112.0), NSSize::new(78.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(closeWebPanel:),
             -1,
         );
@@ -2529,13 +2561,60 @@ impl AppDelegate {
         close_button.setAccessibilityHelp(Some(ns_string!(
             "Fecha a janela de login aberta ou o painel e libera a página; atalho Esc ou Comando Option L"
         )));
+        place_buttons_right(&[&close_button], width - pad, title_row.origin.y);
         close_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         header.addSubview(&close_button);
+
+        let title_label = make_label(
+            mtm,
+            LIVE_PANEL_TITLE,
+            NSRect::new(
+                NSPoint::new(
+                    pad,
+                    title_row.origin.y
+                        + (theme::CONTROL_HEIGHT - Type::Heading.line_height()) / 2.0,
+                ),
+                NSSize::new(
+                    close_button.frame().origin.x - pad - theme::SPACE_2,
+                    Type::Heading.line_height(),
+                ),
+            ),
+            Type::Heading,
+            theme::TEXT_PRIMARY,
+        );
+        title_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        header.addSubview(&title_label);
+
+        let channel_button = self.make_button(
+            mtm,
+            "Abrir canal",
+            NSRect::ZERO,
+            ButtonStyle::Primary,
+            sel!(openLiveChannelPage:),
+            -1,
+        );
+        channel_button.setToolTip(Some(ns_string!(
+            "Abrir a página do canal, com chat, no painel (login guardado no perfil do painel); ⌘+clique abre no navegador padrão"
+        )));
+        channel_button.setAccessibilityLabel(Some(ns_string!("Abrir canal no painel")));
+        channel_button.setAccessibilityHelp(Some(ns_string!(
+            "Abre a página completa do canal, com chat, ao lado do jogo; com Comando, abre no navegador padrão"
+        )));
+        place_buttons_right(&[&channel_button], width - pad, url_row.origin.y);
+        channel_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        header.addSubview(&channel_button);
 
         let url_field = make_input_field(
             mtm,
             "https://www.twitch.tv/canal ou https://kick.com/canal",
-            NSRect::new(NSPoint::new(14.0, 76.0), NSSize::new(width - 128.0, 26.0)),
+            NSRect::new(
+                url_row.origin,
+                NSSize::new(
+                    channel_button.frame().origin.x - pad - theme::SPACE_2,
+                    theme::CONTROL_HEIGHT,
+                ),
+            ),
         );
         url_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         url_field.setAccessibilityLabel(Some(ns_string!("Link do canal da Twitch ou da Kick")));
@@ -2548,27 +2627,11 @@ impl AppDelegate {
         }
         header.addSubview(&url_field);
 
-        let channel_button = self.make_button(
-            mtm,
-            "Abrir canal",
-            NSRect::new(NSPoint::new(width - 108.0, 74.0), NSSize::new(94.0, 30.0)),
-            sel!(openLiveChannelPage:),
-            -1,
-        );
-        channel_button.setToolTip(Some(ns_string!(
-            "Abrir a página do canal, com chat, no painel (login guardado no perfil do painel); ⌘+clique abre no navegador padrão"
-        )));
-        channel_button.setAccessibilityLabel(Some(ns_string!("Abrir canal no painel")));
-        channel_button.setAccessibilityHelp(Some(ns_string!(
-            "Abre a página completa do canal, com chat, ao lado do jogo; com Comando, abre no navegador padrão"
-        )));
-        channel_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-        header.addSubview(&channel_button);
-
         let play_button = self.make_button(
             mtm,
             "Assistir",
-            NSRect::new(NSPoint::new(14.0, 40.0), NSSize::new(94.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(playLiveChannel:),
             -1,
         );
@@ -2579,12 +2642,18 @@ impl AppDelegate {
         play_button.setAccessibilityHelp(Some(ns_string!(
             "Carrega só o player da live no painel, sem chat; com Comando, abre o canal no navegador padrão"
         )));
+        let play_w = play_button.fitting_width();
+        play_button.setFrame(NSRect::new(
+            actions_row.origin,
+            NSSize::new(play_w, theme::CONTROL_HEIGHT),
+        ));
         header.addSubview(&play_button);
 
         let browser_button = self.make_button(
             mtm,
             "Abrir no navegador",
-            NSRect::new(NSPoint::new(114.0, 40.0), NSSize::new(170.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(openLiveInBrowser:),
             -1,
         );
@@ -2594,28 +2663,31 @@ impl AppDelegate {
         browser_button.setAccessibilityHelp(Some(ns_string!(
             "Abre no navegador padrão a página exibida no painel ou o canal do link"
         )));
+        browser_button.setFrame(NSRect::new(
+            NSPoint::new(pad + play_w + theme::SPACE_2, actions_row.origin.y),
+            NSSize::new(browser_button.fitting_width(), theme::CONTROL_HEIGHT),
+        ));
         header.addSubview(&browser_button);
 
         let status_label = make_wrapping_label(
             mtm,
             LIVE_PANEL_IDLE_MESSAGE,
-            NSRect::new(NSPoint::new(14.0, 4.0), NSSize::new(width - 28.0, 34.0)),
-            &NSFont::systemFontOfSize(11.0),
-            &NSColor::secondaryLabelColor(),
+            status_row,
+            Type::Caption,
+            theme::TEXT_SECONDARY,
         );
         status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         header.addSubview(&status_label);
 
-        let header_sep = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 1.0)),
+        let header_rule = make_hairline(
+            mtm,
+            NSRect::new(NSPoint::ZERO, NSSize::new(width, theme::BORDER_WIDTH)),
         );
-        header_sep.setBoxType(NSBoxType::Separator);
-        header_sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        header.addSubview(&header_sep);
+        header_rule.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&header_rule);
         panel.addSubview(&header);
 
-        // Corpo: aviso enquanto nada é carregado; a WKWebView entra aqui após Abrir
+        // Corpo: estado vazio enquanto nada é carregado; a WKWebView entra aqui após Abrir
         // canal, Assistir ou um link do TopIdle
         let body = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -2625,15 +2697,19 @@ impl AppDelegate {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        let placeholder_height = 6.0 * Type::Body.line_height();
         let placeholder_label = make_wrapping_label(
             mtm,
-            "Aceita links de twitch.tv e kick.com: Abrir canal mostra a página com chat; Assistir, só o player. A votação e o ranking do TopIdle (⌘K) também abrem aqui. O perfil do painel, separado das contas de jogo, guarda o login; fechar o painel encerra a página.",
+            "Aceita links de twitch.tv e kick.com: Abrir canal mostra a página com chat; Assistir, só o player. A votação e o ranking do TopIdle (⌘K) também abrem aqui. O perfil do painel, separado das contas de jogo, guarda o login; fechar o painel encerra a página. Arraste a divisória à esquerda para mudar a largura.",
             NSRect::new(
-                NSPoint::new(24.0, (body_height * 0.5 - 50.0).max(0.0)),
-                NSSize::new(width - 48.0, 100.0),
+                NSPoint::new(
+                    theme::SPACE_6,
+                    ((body_height - placeholder_height) / 2.0).max(0.0).round(),
+                ),
+                NSSize::new(width - 2.0 * theme::SPACE_6, placeholder_height),
             ),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::secondaryLabelColor(),
+            Type::Body,
+            theme::TEXT_SECONDARY,
         );
         placeholder_label.setAlignment(NSTextAlignment::Center);
         placeholder_label.setAutoresizingMask(
@@ -2649,7 +2725,8 @@ impl AppDelegate {
             channel_button.setNextKeyView(Some(&play_button));
             play_button.setNextKeyView(Some(&browser_button));
             browser_button.setNextKeyView(Some(&close_button));
-            close_button.setNextKeyView(Some(&url_field));
+            close_button.setNextKeyView(Some(&divider));
+            divider.setNextKeyView(Some(&url_field));
         }
 
         LivePanelControls {
@@ -2657,10 +2734,10 @@ impl AppDelegate {
             panel,
             title_label,
             url_field,
-            channel_button,
-            play_button,
+            channel_button: Retained::into_super(channel_button),
+            play_button: Retained::into_super(play_button),
             browser_button,
-            close_button,
+            close_button: Retained::into_super(close_button),
             status_label,
             body,
             placeholder_label,
@@ -3200,7 +3277,6 @@ impl AppDelegate {
         }
     }
 
-    /// Atualiza o estado do painel; `offer_browser` destaca **Abrir no navegador**.
     fn set_live_status(&self, message: &str, tone: LiveStatusTone, offer_browser: bool) {
         let Some(controls) = self.ivars().live_panel_controls.get() else {
             return;
@@ -3209,14 +3285,16 @@ impl AppDelegate {
             .status_label
             .setStringValue(&NSString::from_str(message));
         let color = match tone {
-            LiveStatusTone::Info => NSColor::secondaryLabelColor(),
-            LiveStatusTone::Error => NSColor::systemRedColor(),
+            LiveStatusTone::Info => theme::TEXT_SECONDARY,
+            LiveStatusTone::Error => Tone::Danger.text(),
         };
-        controls.status_label.setTextColor(Some(&color));
-        let accent = NSColor::controlAccentColor();
-        controls
-            .browser_button
-            .setBezelColor(offer_browser.then_some(&*accent));
+        controls.status_label.setTextColor(Some(&color.color()));
+        // Quando a página falha, Abrir no navegador vira a ação principal.
+        controls.browser_button.set_style(if offer_browser {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Bordered
+        });
     }
 
     fn build_new_tab_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> NewTabControls {
@@ -3226,141 +3304,106 @@ impl AppDelegate {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
 
-        let card_x = ((bounds.size.width - NEW_TAB_CARD_WIDTH) * 0.5).max(24.0);
-        let card_y = ((bounds.size.height - NEW_TAB_CARD_HEIGHT) * 0.5).max(24.0);
-        let card = make_custom_box(
+        let card = make_card(
             mtm,
-            NSRect::new(
-                NSPoint::new(card_x, card_y),
-                NSSize::new(NEW_TAB_CARD_WIDTH, NEW_TAB_CARD_HEIGHT),
-            ),
-            &theme::BACKGROUND.color(),
-            12.0,
+            centered_card_rect(bounds, NEW_TAB_CARD_WIDTH, NEW_TAB_CARD_HEIGHT),
+            theme::RADIUS_XL,
         );
-        card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::separatorColor());
-
-        let content_w = NEW_TAB_CARD_WIDTH - 48.0;
+        let pad = theme::SPACE_6;
+        let mut column = Column::new(
+            pad,
+            NEW_TAB_CARD_WIDTH - 2.0 * pad,
+            NEW_TAB_CARD_HEIGHT - pad,
+        );
 
         let heading = make_label(
             mtm,
             "Abrir nova aba de jogo",
-            NSRect::new(NSPoint::new(24.0, 366.0), NSSize::new(content_w, 26.0)),
-            &NSFont::boldSystemFontOfSize(19.0),
-            &NSColor::labelColor(),
+            column.take(Type::Title.line_height(), theme::SPACE_2),
+            Type::Title,
+            theme::TEXT_PRIMARY,
         );
         card.addSubview(&heading);
 
         let subtitle = make_wrapping_label(
             mtm,
             "Informe a URL HTTPS do jogo. Cada aba roda em um perfil isolado e cada jogo permite até 4 sessões simultâneas.",
-            NSRect::new(NSPoint::new(24.0, 324.0), NSSize::new(content_w, 36.0)),
-            &NSFont::systemFontOfSize(12.5),
-            &NSColor::secondaryLabelColor(),
+            column.take(2.0 * Type::Body.line_height(), theme::SPACE_4),
+            Type::Body,
+            theme::TEXT_SECONDARY,
         );
         card.addSubview(&subtitle);
 
-        let medium_label_font =
-            unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
-
-        let url_label = make_label(
-            mtm,
+        let field = |label: &str, placeholder: &str, column: &mut Column| {
+            let label = make_label(
+                mtm,
+                label,
+                column.take(Type::Label.line_height(), theme::SPACE_1),
+                Type::Label,
+                theme::TEXT_PRIMARY,
+            );
+            card.addSubview(&label);
+            let field = make_input_field(
+                mtm,
+                placeholder,
+                column.take(theme::CONTROL_HEIGHT, theme::SPACE_3),
+            );
+            card.addSubview(&field);
+            field
+        };
+        let url_field = field(
             "URL HTTPS do jogo",
-            NSRect::new(NSPoint::new(24.0, 294.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
-        );
-        card.addSubview(&url_label);
-
-        let url_field = make_input_field(
-            mtm,
             "https://pmotschmann.github.io/Evolve/",
-            NSRect::new(NSPoint::new(24.0, 262.0), NSSize::new(content_w, 28.0)),
+            &mut column,
         );
-        card.addSubview(&url_field);
-
-        let game_label = make_label(
-            mtm,
+        let game_name_field = field(
             "Nome do jogo (opcional)",
-            NSRect::new(NSPoint::new(24.0, 232.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
-        );
-        card.addSubview(&game_label);
-
-        let game_name_field = make_input_field(
-            mtm,
             "Ex.: Evolve Idle (se vazio, usa o domínio)",
-            NSRect::new(NSPoint::new(24.0, 200.0), NSSize::new(content_w, 28.0)),
+            &mut column,
         );
-        card.addSubview(&game_name_field);
-
-        let account_label = make_label(
-            mtm,
+        let account_name_field = field(
             "Nome ou identificação da conta (opcional)",
-            NSRect::new(NSPoint::new(24.0, 170.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
-        );
-        card.addSubview(&account_label);
-
-        let account_name_field = make_input_field(
-            mtm,
             "Ex.: Principal, Farm 2 (se vazio, gera Conta 1, Conta 2...)",
-            NSRect::new(NSPoint::new(24.0, 138.0), NSSize::new(content_w, 28.0)),
+            &mut column,
         );
-        card.addSubview(&account_name_field);
 
-        // Banner inline de erro/orientação (URL não-HTTPS ou limite 4/4 atingido)
-        let error_box = make_custom_box(
+        // Aviso inline de erro/orientação (URL não-HTTPS ou limite 4/4 atingido)
+        column.top -= theme::SPACE_1;
+        let (error_box, error_label) = make_notice(
             mtm,
-            NSRect::new(NSPoint::new(24.0, 66.0), NSSize::new(content_w, 58.0)),
-            &NSColor::systemRedColor().colorWithAlphaComponent(0.12),
-            8.0,
+            column.take(NOTICE_HEIGHT, theme::SPACE_4),
+            Tone::Danger,
         );
-        error_box.setBorderWidth(1.0);
-        error_box.setBorderColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.45));
         error_box.setHidden(true);
-
-        let error_label = make_wrapping_label(
-            mtm,
-            "",
-            NSRect::new(NSPoint::new(12.0, 8.0), NSSize::new(content_w - 24.0, 42.0)),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::systemRedColor(),
-        );
-        error_box.addSubview(&error_label);
         card.addSubview(&error_box);
+        debug_assert!(column.top >= pad + theme::CONTROL_HEIGHT);
 
-        let submit_button = self.make_chrome_button(
+        let submit_button = self.make_button(
             mtm,
             "Abrir jogo",
-            NSRect::new(
-                NSPoint::new(NEW_TAB_CARD_WIDTH - 134.0, 20.0),
-                NSSize::new(110.0, theme::CONTROL_HEIGHT),
-            ),
+            NSRect::ZERO,
             ButtonStyle::Primary,
             sel!(submitNewTab:),
             -1,
         );
-        submit_button.set_title_color(theme::ON_ACCENT);
         submit_button.setKeyEquivalent(ns_string!("\r"));
         card.addSubview(&submit_button);
 
-        let cancel_button = self.make_chrome_button(
+        let cancel_button = self.make_button(
             mtm,
             "Cancelar",
-            NSRect::new(
-                NSPoint::new(NEW_TAB_CARD_WIDTH - 240.0, 20.0),
-                NSSize::new(96.0, theme::CONTROL_HEIGHT),
-            ),
+            NSRect::ZERO,
             ButtonStyle::Bordered,
             sel!(cancelNewTab:),
             -1,
         );
-        cancel_button.set_title_color(theme::TEXT_PRIMARY);
         cancel_button.setKeyEquivalent(ns_string!("\u{1b}"));
         card.addSubview(&cancel_button);
+        place_buttons_right(
+            &[&submit_button, &cancel_button],
+            NEW_TAB_CARD_WIDTH - pad,
+            pad,
+        );
 
         // Anel completo de keyView para Tab / Shift-Tab no formulário Nova Aba
         unsafe {
@@ -3386,6 +3429,63 @@ impl AppDelegate {
         }
     }
 
+    /// Cabeçalho das telas de consulta (Histórico e Catálogo): título, resumo e, à direita,
+    /// os botões (o último da lista fica mais à direita), sobre `surface` com `border-b`.
+    fn build_screen_header(
+        &self,
+        mtm: MainThreadMarker,
+        width: f64,
+        title: &str,
+        buttons: &[&theme::Button],
+    ) -> (Retained<NSBox>, Retained<NSTextField>) {
+        let header = make_custom_box(
+            mtm,
+            NSRect::new(NSPoint::ZERO, NSSize::new(width, SCREEN_HEADER_HEIGHT)),
+            &theme::SURFACE.color(),
+            0.0,
+        );
+        let pad = theme::SPACE_6;
+        let text_width = (width - 2.0 * pad - SCREEN_HEADER_BUTTONS_WIDTH).max(200.0);
+        let mut column = Column::new(pad, text_width, SCREEN_HEADER_HEIGHT - theme::SPACE_3);
+        let title_label = make_label(
+            mtm,
+            title,
+            column.take(Type::Title.line_height(), theme::SPACE_1),
+            Type::Title,
+            theme::TEXT_PRIMARY,
+        );
+        title_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&title_label);
+        let summary_label = make_label(
+            mtm,
+            "",
+            column.take(Type::Body.line_height(), 0.0),
+            Type::Body,
+            theme::TEXT_SECONDARY,
+        );
+        summary_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        summary_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&summary_label);
+
+        let ordered: Vec<&theme::Button> = buttons.iter().rev().copied().collect();
+        place_buttons_right(
+            &ordered,
+            width - pad,
+            ((SCREEN_HEADER_HEIGHT - theme::CONTROL_HEIGHT) / 2.0).round(),
+        );
+        for button in buttons {
+            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            header.addSubview(button);
+        }
+        let rule = make_hairline(
+            mtm,
+            NSRect::new(NSPoint::ZERO, NSSize::new(width, theme::BORDER_WIDTH)),
+        );
+        rule.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&rule);
+        (header, summary_label)
+    }
+
     fn build_history_panel(&self, mtm: MainThreadMarker, bounds: NSRect) -> HistoryControls {
         let overlay = NSView::initWithFrame(NSView::alloc(mtm), bounds);
         overlay.setAutoresizingMask(
@@ -3396,104 +3496,62 @@ impl AppDelegate {
 
         let w = bounds.size.width.max(400.0);
         let h = bounds.size.height.max(300.0);
-        let header_h = 68.0;
-        let notif_h = 46.0;
-
-        let header_bar = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, h - header_h), NSSize::new(w, header_h)),
-        );
-        header_bar.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
-
-        let title_label = make_label(
-            mtm,
-            "Histórico e estado das sessões",
-            NSRect::new(
-                NSPoint::new(22.0, 34.0),
-                NSSize::new((w - 290.0).max(200.0), 24.0),
-            ),
-            &NSFont::boldSystemFontOfSize(18.0),
-            &NSColor::labelColor(),
-        );
-        header_bar.addSubview(&title_label);
-
-        let summary_label = make_label(
-            mtm,
-            "0 ativas · 0 reconectando · 0 atenção necessária",
-            NSRect::new(
-                NSPoint::new(22.0, 12.0),
-                NSSize::new((w - 290.0).max(200.0), 18.0),
-            ),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::secondaryLabelColor(),
-        );
-        header_bar.addSubview(&summary_label);
+        let pad = theme::SPACE_6;
 
         let reevaluate_button = self.make_button(
             mtm,
             "Reavaliar sessões",
-            NSRect::new(NSPoint::new(w - 266.0, 20.0), NSSize::new(134.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(reevaluateSessionsNow:),
             -1,
         );
-        reevaluate_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         reevaluate_button.setToolTip(Some(ns_string!(
             "Verificar saúde e conectividade de todas as sessões ativas"
         )));
-        header_bar.addSubview(&reevaluate_button);
-
         let close_button = self.make_button(
             mtm,
             "Voltar ao jogo",
-            NSRect::new(NSPoint::new(w - 124.0, 20.0), NSSize::new(106.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(closeHistoryPanel:),
             -1,
         );
-        close_button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         close_button.setKeyEquivalent(ns_string!("\u{1b}"));
-        header_bar.addSubview(&close_button);
-
-        let sep = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, 1.0)),
+        let (header_bar, summary_label) = self.build_screen_header(
+            mtm,
+            w,
+            "Histórico e estado das sessões",
+            &[&reevaluate_button, &close_button],
         );
-        sep.setBoxType(NSBoxType::Separator);
-        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        header_bar.addSubview(&sep);
+        header_bar.setFrameOrigin(NSPoint::new(0.0, h - SCREEN_HEADER_HEIGHT));
+        header_bar.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+        summary_label.setStringValue(ns_string!(
+            "0 ativas · 0 reconectando · 0 atenção necessária"
+        ));
         overlay.addSubview(&header_bar);
 
-        let notification_banner = make_custom_box(
+        let (notification_banner, notification_label) = make_notice(
             mtm,
             NSRect::new(
-                NSPoint::new(18.0, h - header_h - notif_h - 10.0),
-                NSSize::new((w - 36.0).max(200.0), notif_h),
+                NSPoint::new(
+                    pad,
+                    h - SCREEN_HEADER_HEIGHT - theme::SPACE_4 - NOTICE_HEIGHT,
+                ),
+                NSSize::new((w - 2.0 * pad).max(200.0), NOTICE_HEIGHT),
             ),
-            &NSColor::controlBackgroundColor(),
-            8.0,
+            Tone::Neutral,
         );
-        notification_banner.setBorderWidth(1.0);
-        notification_banner.setBorderColor(&NSColor::separatorColor());
+        notification_label.setStringValue(ns_string!("Notificações do macOS: inicializando..."));
+        notification_label.setFont(Some(&Type::Caption.font()));
         notification_banner.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
         );
-
-        let notification_label = make_wrapping_label(
-            mtm,
-            "Notificações do macOS: inicializando...",
-            NSRect::new(
-                NSPoint::new(12.0, 6.0),
-                NSSize::new((w - 60.0).max(160.0), notif_h - 12.0),
-            ),
-            &NSFont::systemFontOfSize(11.5),
-            &NSColor::secondaryLabelColor(),
-        );
-        notification_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        notification_banner.addSubview(&notification_label);
         overlay.addSubview(&notification_banner);
 
-        let scroll_h = (h - header_h - notif_h - 22.0).max(120.0);
+        let scroll_h = (h - SCREEN_HEADER_HEIGHT - NOTICE_HEIGHT - 2.0 * theme::SPACE_4).max(120.0);
         let scroll_view = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, scroll_h)),
@@ -3509,10 +3567,10 @@ impl AppDelegate {
 
         HistoryControls {
             overlay,
-            header_bar,
+            header_bar: Retained::into_super(header_bar),
             summary_label,
-            reevaluate_button,
-            close_button,
+            reevaluate_button: Retained::into_super(reevaluate_button),
+            close_button: Retained::into_super(close_button),
             notification_banner,
             notification_label,
             scroll_view,
@@ -3526,52 +3584,44 @@ impl AppDelegate {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
 
-        let card_x = ((bounds.size.width - ACTIVATION_CARD_WIDTH) * 0.5).max(24.0);
-        let card_y = ((bounds.size.height - ACTIVATION_CARD_HEIGHT) * 0.5).max(24.0);
-        let card = make_custom_box(
+        let card = make_card(
             mtm,
-            NSRect::new(
-                NSPoint::new(card_x, card_y),
-                NSSize::new(ACTIVATION_CARD_WIDTH, ACTIVATION_CARD_HEIGHT),
-            ),
-            &NSColor::controlBackgroundColor(),
-            12.0,
+            centered_card_rect(bounds, ACTIVATION_CARD_WIDTH, ACTIVATION_CARD_HEIGHT),
+            theme::RADIUS_XL,
         );
-        card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::separatorColor());
-
-        let content_w = ACTIVATION_CARD_WIDTH - 48.0;
+        let pad = theme::SPACE_6;
+        let mut column = Column::new(
+            pad,
+            ACTIVATION_CARD_WIDTH - 2.0 * pad,
+            ACTIVATION_CARD_HEIGHT - pad,
+        );
 
         let heading_label = make_label(
             mtm,
             "Vincular este Mac ao Idle Hub",
-            NSRect::new(NSPoint::new(24.0, 386.0), NSSize::new(content_w, 26.0)),
-            &NSFont::boldSystemFontOfSize(19.0),
-            &NSColor::labelColor(),
+            column.take(Type::Title.line_height(), theme::SPACE_2),
+            Type::Title,
+            theme::TEXT_PRIMARY,
         );
         card.addSubview(&heading_label);
 
         let subtitle_label = make_wrapping_label(
             mtm,
             "No primeiro uso, o Idle Hub abre seu navegador padrão para entrar ou criar sua conta e salvar a credencial localmente nas Chaves do macOS (Keychain). Depois de ativado, seus jogos continuam funcionando mesmo se o servidor do hub estiver indisponível.",
-            NSRect::new(NSPoint::new(24.0, 316.0), NSSize::new(content_w, 64.0)),
-            &NSFont::systemFontOfSize(12.5),
-            &NSColor::secondaryLabelColor(),
+            column.take(4.0 * Type::Body.line_height(), theme::SPACE_4),
+            Type::Body,
+            theme::TEXT_SECONDARY,
         );
         card.addSubview(&subtitle_label);
-
-        let medium_label_font =
-            unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
 
         let hub_url_label = make_label(
             mtm,
             "Servidor do Idle Hub",
-            NSRect::new(NSPoint::new(24.0, 286.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
+            column.take(Type::Label.line_height(), theme::SPACE_1),
+            Type::Label,
+            theme::TEXT_PRIMARY,
         );
         card.addSubview(&hub_url_label);
-
         let initial_hub_url = self
             .ivars()
             .activation
@@ -3581,7 +3631,7 @@ impl AppDelegate {
         let hub_url_field = make_input_field(
             mtm,
             "https://hub.exemplo.com ou http://127.0.0.1:3000",
-            NSRect::new(NSPoint::new(24.0, 254.0), NSSize::new(content_w, 28.0)),
+            column.take(theme::CONTROL_HEIGHT, theme::SPACE_3),
         );
         hub_url_field.setStringValue(&NSString::from_str(&initial_hub_url));
         card.addSubview(&hub_url_field);
@@ -3589,12 +3639,11 @@ impl AppDelegate {
         let device_label = make_label(
             mtm,
             "Nome deste Mac",
-            NSRect::new(NSPoint::new(24.0, 222.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
+            column.take(Type::Label.line_height(), theme::SPACE_1),
+            Type::Label,
+            theme::TEXT_PRIMARY,
         );
         card.addSubview(&device_label);
-
         let initial_device_name = self
             .ivars()
             .activation
@@ -3604,41 +3653,25 @@ impl AppDelegate {
         let device_name_field = make_input_field(
             mtm,
             "Ex.: MacBook Pro de Trabalho",
-            NSRect::new(NSPoint::new(24.0, 190.0), NSSize::new(content_w, 28.0)),
+            column.take(theme::CONTROL_HEIGHT, theme::SPACE_4),
         );
         device_name_field.setStringValue(&NSString::from_str(&initial_device_name));
         card.addSubview(&device_name_field);
 
-        let status_box = make_custom_box(
+        let (status_box, status_label) = make_notice(
             mtm,
-            NSRect::new(NSPoint::new(24.0, 74.0), NSSize::new(content_w, 98.0)),
-            &NSColor::controlAccentColor().colorWithAlphaComponent(0.10),
-            8.0,
+            column.take(ACTIVATION_STATUS_HEIGHT, theme::SPACE_4),
+            Tone::Info,
         );
-        status_box.setBorderWidth(1.0);
-        status_box.setBorderColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.40));
         status_box.setHidden(true);
-
-        let status_label = make_wrapping_label(
-            mtm,
-            "",
-            NSRect::new(
-                NSPoint::new(12.0, 10.0),
-                NSSize::new(content_w - 24.0, 78.0),
-            ),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::labelColor(),
-        );
-        status_box.addSubview(&status_label);
         card.addSubview(&status_box);
+        debug_assert!(column.top >= pad + theme::CONTROL_HEIGHT);
 
         let link_button = self.make_button(
             mtm,
             "Vincular no navegador padrão",
-            NSRect::new(
-                NSPoint::new(ACTIVATION_CARD_WIDTH - 246.0, 20.0),
-                NSSize::new(222.0, 34.0),
-            ),
+            NSRect::ZERO,
+            ButtonStyle::Primary,
             sel!(startDeviceLink:),
             -1,
         );
@@ -3648,16 +3681,22 @@ impl AppDelegate {
         let cancel_button = self.make_button(
             mtm,
             "Cancelar tentativa",
-            NSRect::new(
-                NSPoint::new(ACTIVATION_CARD_WIDTH - 404.0, 20.0),
-                NSSize::new(148.0, 34.0),
-            ),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(cancelDeviceLink:),
             -1,
         );
         cancel_button.setKeyEquivalent(ns_string!("\u{1b}"));
         cancel_button.setHidden(true);
         card.addSubview(&cancel_button);
+        // Os títulos mudam com o estado: as larguras cabem o mais longo de cada botão.
+        link_button.setTitle(ns_string!("Vincular novamente no navegador"));
+        place_buttons_right(
+            &[&link_button, &cancel_button],
+            ACTIVATION_CARD_WIDTH - pad,
+            pad,
+        );
+        link_button.setTitle(ns_string!("Vincular no navegador padrão"));
 
         unsafe {
             hub_url_field.setNextKeyView(Some(&device_name_field));
@@ -3677,8 +3716,8 @@ impl AppDelegate {
             device_name_field,
             status_box,
             status_label,
-            link_button,
-            cancel_button,
+            link_button: Retained::into_super(link_button),
+            cancel_button: Retained::into_super(cancel_button),
         }
     }
 
@@ -4243,15 +4282,7 @@ impl AppDelegate {
                     if let Some(ref ts) = snap.revoked_at {
                         msg.push_str(&format!("\nRevogado em: {ts}"));
                     }
-                    controls
-                        .status_box
-                        .setFillColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.12));
-                    controls
-                        .status_box
-                        .setBorderColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.45));
-                    controls
-                        .status_label
-                        .setTextColor(Some(&NSColor::systemRedColor()));
+                    theme::style_notice(&controls.status_box, &controls.status_label, Tone::Danger);
                     controls
                         .status_label
                         .setStringValue(&NSString::from_str(&msg));
@@ -4279,15 +4310,7 @@ impl AppDelegate {
                             snap.pending_redirect_uri.as_deref().unwrap_or("127.0.0.1")
                         )
                     };
-                    controls
-                        .status_box
-                        .setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.10));
-                    controls.status_box.setBorderColor(
-                        &NSColor::controlAccentColor().colorWithAlphaComponent(0.45),
-                    );
-                    controls
-                        .status_label
-                        .setTextColor(Some(&NSColor::labelColor()));
+                    theme::style_notice(&controls.status_box, &controls.status_label, Tone::Info);
                     controls
                         .status_label
                         .setStringValue(&NSString::from_str(&msg));
@@ -4308,15 +4331,11 @@ impl AppDelegate {
                     controls.device_name_field.setEditable(true);
 
                     if let Some(ref err) = snap.last_error {
-                        controls
-                            .status_box
-                            .setFillColor(&NSColor::systemRedColor().colorWithAlphaComponent(0.12));
-                        controls.status_box.setBorderColor(
-                            &NSColor::systemRedColor().colorWithAlphaComponent(0.45),
+                        theme::style_notice(
+                            &controls.status_box,
+                            &controls.status_label,
+                            Tone::Danger,
                         );
-                        controls
-                            .status_label
-                            .setTextColor(Some(&NSColor::systemRedColor()));
                         controls
                             .status_label
                             .setStringValue(&NSString::from_str(err));
@@ -4338,7 +4357,7 @@ impl AppDelegate {
                         .setStringValue(&NSString::from_str(&text));
                     sidebar
                         .account_status_label
-                        .setTextColor(Some(&NSColor::systemGreenColor()));
+                        .setTextColor(Some(&Tone::Success.text().color()));
                     sidebar
                         .account_status_label
                         .setToolTip(Some(&NSString::from_str(&format!(
@@ -4359,7 +4378,7 @@ impl AppDelegate {
                         .setStringValue(&NSString::from_str(&text));
                     sidebar
                         .account_status_label
-                        .setTextColor(Some(&NSColor::systemOrangeColor()));
+                        .setTextColor(Some(&Tone::Warning.text().color()));
                     let tip = format!(
                         "Servidor do Idle Hub indisponível ({}). Seus jogos continuam funcionando normalmente usando a credencial local no Keychain.",
                         snap.unavailable_reason.as_deref().unwrap_or("sem conexão")
@@ -4379,7 +4398,7 @@ impl AppDelegate {
                         .setStringValue(ns_string!("⚠ Vínculo revogado"));
                     sidebar
                         .account_status_label
-                        .setTextColor(Some(&NSColor::systemRedColor()));
+                        .setTextColor(Some(&Tone::Danger.text().color()));
                     sidebar.verify_link_button.setHidden(true);
                     sidebar.unlink_button.setHidden(true);
                 }
@@ -4426,9 +4445,7 @@ impl AppDelegate {
     ) -> Retained<theme::Button> {
         let button = theme::Button::new(mtm, frame, style);
         button.setTitle(&NSString::from_str(title));
-        button.setFont(Some(&*unsafe {
-            NSFont::systemFontOfSize_weight(theme::TEXT_SM, NSFontWeightMedium)
-        }));
+        button.setFont(Some(&theme::font(theme::TEXT_SM, theme::Weight::Medium)));
         button.setTag(tag);
         unsafe {
             button.setTarget(Some(self));
@@ -4437,24 +4454,23 @@ impl AppDelegate {
         button
     }
 
+    /// Botão de texto das telas na variante pedida (`theme::Button::text`).
     fn make_button(
         &self,
         mtm: MainThreadMarker,
         title: &str,
         frame: NSRect,
+        style: ButtonStyle,
         action: objc2::runtime::Sel,
         tag: isize,
-    ) -> Retained<NSButton> {
-        let btn = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
-        let ns_title = NSString::from_str(title);
-        btn.setTitle(&ns_title);
-        btn.setBezelStyle(NSBezelStyle::Push);
-        btn.setTag(tag);
+    ) -> Retained<theme::Button> {
+        let button = theme::Button::text(mtm, title, frame, style);
+        button.setTag(tag);
         unsafe {
-            btn.setTarget(Some(self));
-            btn.setAction(Some(action));
+            button.setTarget(Some(self));
+            button.setAction(Some(action));
         }
-        btn
+        button
     }
 
     fn create_webview_for_account(
@@ -5058,27 +5074,25 @@ impl AppDelegate {
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, 200.0)),
         );
 
-        let pad_x = 18.0;
+        let pad_x = theme::SPACE_6;
         let inner_w = (doc_w - pad_x * 2.0).max(320.0);
-        let mut y = 12.0;
+        let mut y = theme::SPACE_2;
         let mut action_account_ids: Vec<Uuid> = Vec::new();
-
-        let section_font = unsafe { NSFont::systemFontOfSize_weight(13.5, NSFontWeightSemibold) };
-        let item_title_font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
-        let badge_font = unsafe { NSFont::systemFontOfSize_weight(11.0, NSFontWeightSemibold) };
-        let mono_font =
-            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightMedium) };
+        let section_gap = theme::SPACE_2;
 
         // Seção 1: Estado atual das sessões
         let status_heading = make_label(
             mtm,
             "Estado atual das sessões",
-            NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
-            &section_font,
-            &NSColor::labelColor(),
+            NSRect::new(
+                NSPoint::new(pad_x, y),
+                NSSize::new(inner_w, Type::Section.line_height()),
+            ),
+            Type::Section,
+            theme::TEXT_PRIMARY,
         );
         doc_view.addSubview(&status_heading);
-        y += 26.0;
+        y += Type::Section.line_height() + section_gap;
 
         let all_accounts: Vec<(&str, &AccountProfile)> = groups
             .iter()
@@ -5093,12 +5107,15 @@ impl AppDelegate {
             let empty_lbl = make_label(
                 mtm,
                 "Nenhuma conta configurada ainda.",
-                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
-                &NSFont::systemFontOfSize(12.0),
-                &NSColor::secondaryLabelColor(),
+                NSRect::new(
+                    NSPoint::new(pad_x, y),
+                    NSSize::new(inner_w, Type::Body.line_height()),
+                ),
+                Type::Body,
+                theme::TEXT_SECONDARY,
             );
             doc_view.addSubview(&empty_lbl);
-            y += 30.0;
+            y += Type::Body.line_height() + theme::SPACE_3;
         } else {
             let recovery = self.ivars().recovery.borrow();
             for (game_name, acc) in all_accounts {
@@ -5106,38 +5123,29 @@ impl AppDelegate {
                 action_account_ids.push(acc.id);
 
                 let health = recovery.health_snapshot(acc.id);
-                let row_h = 54.0;
-                let (fill_color, border_color, badge_color) = match &health.state {
-                    SessionHealthState::AttentionRequired { .. } => (
-                        NSColor::systemRedColor().colorWithAlphaComponent(0.08),
-                        NSColor::systemRedColor().colorWithAlphaComponent(0.45),
-                        NSColor::systemRedColor(),
-                    ),
-                    SessionHealthState::Reconnecting { .. } => (
-                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.09),
-                        NSColor::systemOrangeColor().colorWithAlphaComponent(0.45),
-                        NSColor::systemOrangeColor(),
-                    ),
-                    SessionHealthState::Active => (
-                        NSColor::controlBackgroundColor(),
-                        NSColor::separatorColor(),
-                        NSColor::systemGreenColor(),
-                    ),
-                    _ => (
-                        NSColor::controlBackgroundColor().colorWithAlphaComponent(0.6),
-                        NSColor::separatorColor(),
-                        NSColor::secondaryLabelColor(),
-                    ),
+                // Linha da sessão (`py-2 px-3`): título, detalhe no tom do estado e ações.
+                let row_h = 2.0 * theme::SPACE_2 + 2.0 * theme::SPACE_4 + theme::SPACE_1;
+                let tone = match &health.state {
+                    SessionHealthState::AttentionRequired { .. } => Some(Tone::Danger),
+                    SessionHealthState::Reconnecting { .. } => Some(Tone::Warning),
+                    SessionHealthState::Active => None,
+                    _ => None,
+                };
+                let detail_color = match &health.state {
+                    SessionHealthState::Active => Tone::Success.text(),
+                    _ => tone.map_or(theme::TEXT_SECONDARY, Tone::text),
                 };
 
-                let card = make_custom_box(
+                let card = make_card(
                     mtm,
                     NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, row_h)),
-                    &fill_color,
-                    8.0,
+                    theme::RADIUS_LG,
                 );
-                card.setBorderWidth(1.0);
-                card.setBorderColor(&border_color);
+                if let Some(tone) = tone {
+                    // Sessões pedindo atenção ganham o véu e o contorno do tom.
+                    card.setFillColor(&tone.fill().color());
+                    card.setBorderColor(&tone.border().with_alpha(0.45, 0.45).border());
+                }
 
                 let prefix = health_prefix(&health.state, acc.is_active);
                 let heading_text = format!("{prefix} {game_name} · {}", acc.account_name);
@@ -5145,9 +5153,15 @@ impl AppDelegate {
                 let title_lbl = make_label(
                     mtm,
                     &heading_text,
-                    NSRect::new(NSPoint::new(12.0, 8.0), NSSize::new(title_w, 18.0)),
-                    &item_title_font,
-                    &NSColor::labelColor(),
+                    NSRect::new(
+                        NSPoint::new(
+                            theme::SPACE_3,
+                            theme::SPACE_2 + theme::SPACE_4 + theme::SPACE_1,
+                        ),
+                        NSSize::new(title_w, theme::SPACE_4),
+                    ),
+                    Type::Label,
+                    theme::TEXT_PRIMARY,
                 );
                 title_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 card.addSubview(&title_lbl);
@@ -5172,113 +5186,142 @@ impl AppDelegate {
                 let detail_lbl = make_label(
                     mtm,
                     &detail_line,
-                    NSRect::new(NSPoint::new(12.0, 29.0), NSSize::new(title_w, 17.0)),
-                    &NSFont::systemFontOfSize(11.0),
-                    &badge_color,
+                    NSRect::new(
+                        NSPoint::new(theme::SPACE_3, theme::SPACE_2),
+                        NSSize::new(title_w, theme::SPACE_4),
+                    ),
+                    Type::Caption,
+                    detail_color,
                 );
                 detail_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 card.addSubview(&detail_lbl);
 
+                let open_btn = self.make_button(
+                    mtm,
+                    if acc.is_active { "Abrir" } else { "Reabrir" },
+                    NSRect::ZERO,
+                    ButtonStyle::Bordered,
+                    sel!(openAccountFromHistory:),
+                    tag,
+                );
+                card.addSubview(&open_btn);
+                let button_y = ((row_h - theme::CONTROL_HEIGHT) / 2.0).round();
                 if acc.is_active {
                     let retry_btn = self.make_button(
                         mtm,
                         "Reconectar",
-                        NSRect::new(NSPoint::new(inner_w - 186.0, 13.0), NSSize::new(92.0, 26.0)),
+                        NSRect::ZERO,
+                        ButtonStyle::Bordered,
                         sel!(retryAccountFromHistory:),
                         tag,
                     );
-                    retry_btn.setFont(Some(&NSFont::systemFontOfSize(11.0)));
                     card.addSubview(&retry_btn);
+                    place_buttons_right(
+                        &[&open_btn, &retry_btn],
+                        inner_w - theme::SPACE_3,
+                        button_y,
+                    );
+                } else {
+                    place_buttons_right(&[&open_btn], inner_w - theme::SPACE_3, button_y);
                 }
 
-                let open_btn = self.make_button(
-                    mtm,
-                    if acc.is_active { "Abrir" } else { "Reabrir" },
-                    NSRect::new(NSPoint::new(inner_w - 86.0, 13.0), NSSize::new(74.0, 26.0)),
-                    sel!(openAccountFromHistory:),
-                    tag,
-                );
-                open_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-                card.addSubview(&open_btn);
-
                 doc_view.addSubview(&card);
-                y += row_h + 6.0;
+                y += row_h + theme::SPACE_2;
             }
         }
 
-        y += 14.0;
+        y += theme::SPACE_4;
 
         // Seção 2: Histórico local de eventos em SQLite
         let events_heading = make_label(
             mtm,
             &format!("Histórico local ({} evento(s) recente(s))", events.len()),
-            NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
-            &section_font,
-            &NSColor::labelColor(),
+            NSRect::new(
+                NSPoint::new(pad_x, y),
+                NSSize::new(inner_w, Type::Section.line_height()),
+            ),
+            Type::Section,
+            theme::TEXT_PRIMARY,
         );
         doc_view.addSubview(&events_heading);
-        y += 26.0;
+        y += Type::Section.line_height() + section_gap;
 
         if events.is_empty() {
             let empty_ev = make_label(
                 mtm,
                 "Nenhum evento de queda, reconexão, login ou retomada registrado ainda.",
-                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
-                &NSFont::systemFontOfSize(12.0),
-                &NSColor::secondaryLabelColor(),
+                NSRect::new(
+                    NSPoint::new(pad_x, y),
+                    NSSize::new(inner_w, Type::Body.line_height()),
+                ),
+                Type::Body,
+                theme::TEXT_SECONDARY,
             );
             doc_view.addSubview(&empty_ev);
-            y += 28.0;
+            y += Type::Body.line_height() + theme::SPACE_3;
         } else {
+            // Linha do evento: hora | etiqueta | conta e detalhe (`px-3`, `rounded-md`).
+            let row_h = 2.0 * theme::SPACE_4 + 3.0 * theme::SPACE_1;
+            let time_w = 16.0 * theme::SPACE_1;
+            let badge_x = theme::SPACE_3 + time_w + theme::SPACE_2;
+            let badge_w = 21.0 * theme::SPACE_1;
+            let text_x = badge_x + badge_w + theme::SPACE_2;
+            let text_w = (inner_w - text_x - theme::SPACE_3).max(160.0);
+            let mid_y = (row_h - theme::SPACE_4) / 2.0;
+            let text_y = (row_h - 2.0 * theme::SPACE_4) / 2.0;
             for ev in &events {
-                let row_h = 44.0;
-                let row = make_custom_box(
+                let row = make_card(
                     mtm,
                     NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, row_h)),
-                    &NSColor::controlBackgroundColor().colorWithAlphaComponent(0.75),
-                    6.0,
+                    theme::RADIUS_MD,
                 );
-                row.setBorderWidth(1.0);
-                row.setBorderColor(&NSColor::separatorColor());
 
                 let ts = format_unix_time_utc_short(ev.created_at);
                 let ts_lbl = make_label(
                     mtm,
                     &ts,
-                    NSRect::new(NSPoint::new(10.0, 13.0), NSSize::new(62.0, 16.0)),
-                    &mono_font,
-                    &NSColor::secondaryLabelColor(),
+                    NSRect::new(
+                        NSPoint::new(theme::SPACE_3, mid_y),
+                        NSSize::new(time_w, theme::SPACE_4),
+                    ),
+                    Type::Tabular,
+                    theme::TEXT_SECONDARY,
                 );
                 row.addSubview(&ts_lbl);
 
                 let badge_color = match ev.event_kind {
                     SessionEventKind::Disconnected | SessionEventKind::ReconnectExhausted => {
-                        NSColor::systemRedColor()
+                        Tone::Danger.text()
                     }
                     SessionEventKind::LoginRequired | SessionEventKind::ReconnectAttempt => {
-                        NSColor::systemOrangeColor()
+                        Tone::Warning.text()
                     }
-                    SessionEventKind::Recovered => NSColor::systemGreenColor(),
-                    SessionEventKind::ReconnectCancelled => NSColor::secondaryLabelColor(),
-                    SessionEventKind::WakeReevaluation => NSColor::controlAccentColor(),
+                    SessionEventKind::Recovered => Tone::Success.text(),
+                    SessionEventKind::ReconnectCancelled => theme::TEXT_SECONDARY,
+                    SessionEventKind::WakeReevaluation => theme::ACCENT_TEXT,
                 };
                 let badge_lbl = make_label(
                     mtm,
                     ev.event_kind.display_badge(),
-                    NSRect::new(NSPoint::new(76.0, 13.0), NSSize::new(82.0, 16.0)),
-                    &badge_font,
-                    &badge_color,
+                    NSRect::new(
+                        NSPoint::new(badge_x, mid_y),
+                        NSSize::new(badge_w, theme::SPACE_4),
+                    ),
+                    Type::CaptionStrong,
+                    badge_color,
                 );
                 row.addSubview(&badge_lbl);
 
-                let text_w = (inner_w - 172.0).max(160.0);
                 let account_line = format!("{} · {}", ev.game_name, ev.account_name);
                 let acc_lbl = make_label(
                     mtm,
                     &account_line,
-                    NSRect::new(NSPoint::new(162.0, 6.0), NSSize::new(text_w, 16.0)),
-                    &item_title_font,
-                    &NSColor::labelColor(),
+                    NSRect::new(
+                        NSPoint::new(text_x, text_y + theme::SPACE_4),
+                        NSSize::new(text_w, theme::SPACE_4),
+                    ),
+                    Type::Label,
+                    theme::TEXT_PRIMARY,
                 );
                 acc_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 row.addSubview(&acc_lbl);
@@ -5286,19 +5329,22 @@ impl AppDelegate {
                 let det_lbl = make_label(
                     mtm,
                     &ev.detail,
-                    NSRect::new(NSPoint::new(162.0, 23.0), NSSize::new(text_w, 16.0)),
-                    &NSFont::systemFontOfSize(11.0),
-                    &NSColor::secondaryLabelColor(),
+                    NSRect::new(
+                        NSPoint::new(text_x, text_y),
+                        NSSize::new(text_w, theme::SPACE_4),
+                    ),
+                    Type::Caption,
+                    theme::TEXT_SECONDARY,
                 );
                 det_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 row.addSubview(&det_lbl);
 
                 doc_view.addSubview(&row);
-                y += row_h + 5.0;
+                y += row_h + theme::SPACE_1;
             }
         }
 
-        let final_h = (y + 12.0).max(scroll_bounds.size.height);
+        let final_h = (y + theme::SPACE_3).max(scroll_bounds.size.height);
         doc_view.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(doc_w, final_h),
@@ -5341,34 +5387,30 @@ impl AppDelegate {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
 
-        let card = make_custom_box(
+        let card = make_card(
             mtm,
             centered_card_rect(bounds, LOGIN_CARD_WIDTH, LOGIN_CARD_HEIGHT),
-            &NSColor::controlBackgroundColor(),
-            12.0,
+            theme::RADIUS_XL,
         );
-        card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::separatorColor());
-
-        let content_w = LOGIN_CARD_WIDTH - 48.0;
-        let medium_label_font =
-            unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
+        let pad = theme::SPACE_6;
+        let content_w = LOGIN_CARD_WIDTH - 2.0 * pad;
+        let mut column = Column::new(pad, content_w, LOGIN_CARD_HEIGHT - pad);
 
         let heading = make_label(
             mtm,
             "Cofre de login da conta",
-            NSRect::new(NSPoint::new(24.0, 422.0), NSSize::new(content_w, 26.0)),
-            &NSFont::boldSystemFontOfSize(19.0),
-            &NSColor::labelColor(),
+            column.take(Type::Title.line_height(), theme::SPACE_1),
+            Type::Title,
+            theme::TEXT_PRIMARY,
         );
         card.addSubview(&heading);
 
         let subtitle_label = make_label(
             mtm,
             "",
-            NSRect::new(NSPoint::new(24.0, 398.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::secondaryLabelColor(),
+            column.take(Type::Label.line_height(), theme::SPACE_2),
+            Type::Label,
+            theme::TEXT_SECONDARY,
         );
         subtitle_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         card.addSubview(&subtitle_label);
@@ -5376,75 +5418,85 @@ impl AppDelegate {
         let explainer = make_wrapping_label(
             mtm,
             "Fica só nas Chaves deste Mac, sem iCloud. O Idle Hub não preenche o jogo: digite os dados no formulário do próprio jogo. Revelar ou copiar a senha pede autenticação.",
-            NSRect::new(NSPoint::new(24.0, 350.0), NSSize::new(content_w, 44.0)),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::secondaryLabelColor(),
+            column.take(3.0 * Type::Body.line_height(), theme::SPACE_4),
+            Type::Body,
+            theme::TEXT_SECONDARY,
         );
         card.addSubview(&explainer);
 
-        let username_label = make_label(
-            mtm,
-            "Usuário ou login",
-            NSRect::new(NSPoint::new(24.0, 322.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
-        );
-        card.addSubview(&username_label);
+        let field_label = |text: &str, column: &mut Column| {
+            let label = make_label(
+                mtm,
+                text,
+                column.take(Type::Label.line_height(), theme::SPACE_1),
+                Type::Label,
+                theme::TEXT_PRIMARY,
+            );
+            card.addSubview(&label);
+        };
+
+        field_label("Usuário ou login", &mut column);
         let username_field = make_input_field(
             mtm,
             "Ex.: e-mail ou nome de usuário no jogo",
-            NSRect::new(NSPoint::new(24.0, 290.0), NSSize::new(content_w, 28.0)),
+            column.take(theme::CONTROL_HEIGHT, theme::SPACE_3),
         );
         username_field.setAccessibilityLabel(Some(ns_string!("Usuário ou login")));
         card.addSubview(&username_field);
 
-        let password_label = make_label(
-            mtm,
-            "Senha",
-            NSRect::new(NSPoint::new(24.0, 260.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
-        );
-        card.addSubview(&password_label);
+        field_label("Senha", &mut column);
         let password_field = NSSecureTextField::initWithFrame(
             NSSecureTextField::alloc(mtm),
-            NSRect::new(NSPoint::new(24.0, 228.0), NSSize::new(content_w, 28.0)),
+            column.take(theme::CONTROL_HEIGHT, theme::SPACE_2),
         );
-        password_field.setEditable(true);
-        password_field.setSelectable(true);
-        password_field.setBezeled(true);
-        password_field.setDrawsBackground(true);
-        password_field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        theme::style_text_field(&password_field);
         password_field.setAccessibilityLabel(Some(ns_string!("Senha")));
         card.addSubview(&password_field);
 
+        let row = column.take(theme::CONTROL_HEIGHT, theme::SPACE_3);
         let reveal_button = self.make_button(
             mtm,
             "Revelar senha",
-            NSRect::new(NSPoint::new(24.0, 190.0), NSSize::new(124.0, 30.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(toggleRevealGameLogin:),
             -1,
         );
+        // A largura cabe o título alternativo ("Ocultar senha" tem o mesmo tamanho).
+        let reveal_w = reveal_button.fitting_width();
+        reveal_button.setFrame(NSRect::new(
+            row.origin,
+            NSSize::new(reveal_w, theme::CONTROL_HEIGHT),
+        ));
         card.addSubview(&reveal_button);
         let copy_button = self.make_button(
             mtm,
             "Copiar senha",
-            NSRect::new(NSPoint::new(152.0, 190.0), NSSize::new(118.0, 30.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(copyGameLoginPassword:),
             -1,
         );
+        let copy_x = row.origin.x + reveal_w + theme::SPACE_2;
+        let copy_w = copy_button.fitting_width();
+        copy_button.setFrame(NSRect::new(
+            NSPoint::new(copy_x, row.origin.y),
+            NSSize::new(copy_w, theme::CONTROL_HEIGHT),
+        ));
         card.addSubview(&copy_button);
-        let revealed_font =
-            unsafe { NSFont::monospacedSystemFontOfSize_weight(13.0, NSFontWeightMedium) };
+        let revealed_x = copy_x + copy_w + theme::SPACE_3;
         let revealed_label = make_label(
             mtm,
             "",
             NSRect::new(
-                NSPoint::new(280.0, 196.0),
-                NSSize::new(content_w - 256.0, 20.0),
+                NSPoint::new(
+                    revealed_x,
+                    row.origin.y + (theme::CONTROL_HEIGHT - Type::Mono.line_height()) / 2.0,
+                ),
+                NSSize::new(pad + content_w - revealed_x, Type::Mono.line_height()),
             ),
-            &revealed_font,
-            &NSColor::labelColor(),
+            Type::Mono,
+            theme::TEXT_PRIMARY,
         );
         revealed_label.setSelectable(true);
         revealed_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -5452,57 +5504,40 @@ impl AppDelegate {
         revealed_label.setHidden(true);
         card.addSubview(&revealed_label);
 
-        let note_label = make_label(
-            mtm,
-            "Nota (opcional)",
-            NSRect::new(NSPoint::new(24.0, 160.0), NSSize::new(content_w, 18.0)),
-            &medium_label_font,
-            &NSColor::labelColor(),
-        );
-        card.addSubview(&note_label);
+        field_label("Nota (opcional)", &mut column);
         let note_field = make_input_field(
             mtm,
             "Ex.: servidor, personagem ou dica de recuperação",
-            NSRect::new(NSPoint::new(24.0, 128.0), NSSize::new(content_w, 28.0)),
+            column.take(theme::CONTROL_HEIGHT, theme::SPACE_4),
         );
         note_field.setAccessibilityLabel(Some(ns_string!("Nota (opcional)")));
         card.addSubview(&note_field);
 
-        let feedback_box = make_custom_box(
-            mtm,
-            NSRect::new(NSPoint::new(24.0, 66.0), NSSize::new(content_w, 50.0)),
-            &NSColor::controlAccentColor().colorWithAlphaComponent(0.10),
-            8.0,
-        );
-        feedback_box.setBorderWidth(1.0);
+        let (feedback_box, feedback_label) =
+            make_notice(mtm, column.take(NOTICE_HEIGHT, theme::SPACE_4), Tone::Info);
         feedback_box.setHidden(true);
-        let feedback_label = make_wrapping_label(
-            mtm,
-            "",
-            NSRect::new(NSPoint::new(12.0, 6.0), NSSize::new(content_w - 24.0, 38.0)),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::labelColor(),
-        );
-        feedback_box.addSubview(&feedback_label);
         card.addSubview(&feedback_box);
+        debug_assert!(column.top >= pad + theme::CONTROL_HEIGHT);
 
         let delete_button = self.make_button(
             mtm,
             "Excluir login",
-            NSRect::new(NSPoint::new(24.0, 20.0), NSSize::new(118.0, 32.0)),
+            NSRect::ZERO,
+            ButtonStyle::Destructive,
             sel!(deleteGameLogin:),
             -1,
         );
-        delete_button.setContentTintColor(Some(&NSColor::systemRedColor()));
+        delete_button.setFrame(NSRect::new(
+            NSPoint::new(pad, pad),
+            NSSize::new(delete_button.fitting_width(), theme::CONTROL_HEIGHT),
+        ));
         card.addSubview(&delete_button);
 
         let close_button = self.make_button(
             mtm,
             "Fechar",
-            NSRect::new(
-                NSPoint::new(LOGIN_CARD_WIDTH - 240.0, 20.0),
-                NSSize::new(96.0, 32.0),
-            ),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(closeLoginPanel:),
             -1,
         );
@@ -5513,16 +5548,15 @@ impl AppDelegate {
         let save_button = self.make_button(
             mtm,
             "Salvar",
-            NSRect::new(
-                NSPoint::new(LOGIN_CARD_WIDTH - 134.0, 20.0),
-                NSSize::new(110.0, 32.0),
-            ),
+            NSRect::ZERO,
+            ButtonStyle::Primary,
             sel!(saveGameLogin:),
             -1,
         );
         save_button.setKeyEquivalent(ns_string!("\r"));
         save_button.setAccessibilityHelp(Some(ns_string!("Return")));
         card.addSubview(&save_button);
+        place_buttons_right(&[&save_button, &close_button], LOGIN_CARD_WIDTH - pad, pad);
 
         unsafe {
             username_field.setNextKeyView(Some(&password_field));
@@ -5547,11 +5581,11 @@ impl AppDelegate {
             note_field,
             feedback_box,
             feedback_label,
-            reveal_button,
-            copy_button,
-            delete_button,
-            close_button,
-            save_button,
+            reveal_button: Retained::into_super(reveal_button),
+            copy_button: Retained::into_super(copy_button),
+            delete_button: Retained::into_super(delete_button),
+            close_button: Retained::into_super(close_button),
+            save_button: Retained::into_super(save_button),
         }
     }
 
@@ -5656,17 +5690,12 @@ impl AppDelegate {
         if let Some(controls) = self.ivars().login_controls.get() {
             match &feedback {
                 Some(item) => {
-                    let color = if item.is_error {
-                        NSColor::systemRedColor()
+                    let tone = if item.is_error {
+                        Tone::Danger
                     } else {
-                        NSColor::controlAccentColor()
+                        Tone::Info
                     };
-                    controls
-                        .feedback_box
-                        .setFillColor(&color.colorWithAlphaComponent(0.10));
-                    controls
-                        .feedback_box
-                        .setBorderColor(&color.colorWithAlphaComponent(0.45));
+                    theme::style_notice(&controls.feedback_box, &controls.feedback_label, tone);
                     controls
                         .feedback_label
                         .setStringValue(&NSString::from_str(&item.message));
@@ -5980,55 +6009,34 @@ impl AppDelegate {
         );
         overlay.setWantsLayer(true);
 
-        let header_bar = NSView::initWithFrame(NSView::alloc(mtm), bounds);
-        let title_label = make_label(
-            mtm,
-            "Catálogo de jogos",
-            NSRect::new(NSPoint::new(22.0, 34.0), NSSize::new(320.0, 24.0)),
-            &NSFont::boldSystemFontOfSize(18.0),
-            &NSColor::labelColor(),
-        );
-        header_bar.addSubview(&title_label);
-
-        let summary_label = make_label(
-            mtm,
-            "",
-            NSRect::new(NSPoint::new(22.0, 12.0), NSSize::new(320.0, 18.0)),
-            &NSFont::systemFontOfSize(12.0),
-            &NSColor::secondaryLabelColor(),
-        );
-        summary_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        header_bar.addSubview(&summary_label);
-
         let refresh_button = self.make_button(
             mtm,
-            "Atualizar",
-            NSRect::new(NSPoint::new(0.0, 20.0), NSSize::new(96.0, 28.0)),
+            "Atualizando…",
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(refreshCatalog:),
             -1,
         );
         refresh_button.setToolTip(Some(ns_string!(
             "Consultar o serviço do Idle Hub por uma versão mais nova do catálogo"
         )));
-        header_bar.addSubview(&refresh_button);
-
         let close_button = self.make_button(
             mtm,
             "Voltar ao jogo",
-            NSRect::new(NSPoint::new(0.0, 20.0), NSSize::new(106.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(closeCatalogPanel:),
             -1,
         );
         close_button.setKeyEquivalent(ns_string!("\u{1b}"));
-        header_bar.addSubview(&close_button);
-
-        let sep = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(bounds.size.width, 1.0)),
+        // Largura do cabeçalho medida com o título mais longo ("Atualizando…").
+        let (header_bar, summary_label) = self.build_screen_header(
+            mtm,
+            bounds.size.width.max(480.0),
+            "Catálogo de jogos",
+            &[&refresh_button, &close_button],
         );
-        sep.setBoxType(NSBoxType::Separator);
-        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        header_bar.addSubview(&sep);
+        refresh_button.setTitle(ns_string!("Atualizar"));
         overlay.addSubview(&header_bar);
 
         let scroll_view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), bounds);
@@ -6044,10 +6052,10 @@ impl AppDelegate {
 
         let controls = CatalogControls {
             overlay,
-            header_bar,
+            header_bar: Retained::into_super(header_bar),
             summary_label,
-            refresh_button,
-            close_button,
+            refresh_button: Retained::into_super(refresh_button),
+            close_button: Retained::into_super(close_button),
             scroll_view,
         };
         layout_catalog_panel(&controls, bounds);
@@ -6329,30 +6337,35 @@ impl AppDelegate {
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, 200.0)),
         );
-        let pad_x = 18.0;
+        let pad_x = theme::SPACE_6;
         let inner_w = (doc_w - pad_x * 2.0).max(360.0);
-        let mut y = 14.0;
+        let mut y = theme::SPACE_4;
 
         if let Some(text) = &notice {
-            let notice_label = make_wrapping_label(
+            let (notice_box, notice_label) = make_notice(
                 mtm,
-                &format!("⚠︎ {text}"),
-                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 32.0)),
-                &NSFont::systemFontOfSize(11.5),
-                &NSColor::secondaryLabelColor(),
+                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, NOTICE_HEIGHT)),
+                Tone::Warning,
             );
-            doc_view.addSubview(&notice_label);
-            y += 42.0;
+            notice_label.setStringValue(&NSString::from_str(text));
+            doc_view.addSubview(&notice_box);
+            y += NOTICE_HEIGHT + theme::SPACE_4;
         }
 
         // Ranking mensal completo do TopIdle, sempre visível no catálogo.
         let ranking_button = self.make_button(
             mtm,
             "Ranking mensal do TopIdle",
-            NSRect::new(NSPoint::new(pad_x, y), NSSize::new(220.0, 28.0)),
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
             sel!(openTopIdleRanking:),
             -1,
         );
+        let ranking_w = ranking_button.fitting_width();
+        ranking_button.setFrame(NSRect::new(
+            NSPoint::new(pad_x, y),
+            NSSize::new(ranking_w, theme::CONTROL_HEIGHT),
+        ));
         ranking_button.setToolTip(Some(&NSString::from_str(&format!(
             "Abrir o ranking mensal completo no painel lateral; ⌘+clique abre no navegador padrão ({TOPIDLE_RANKING_URL})"
         ))));
@@ -6364,89 +6377,112 @@ impl AppDelegate {
             mtm,
             "Abre no painel ao lado do jogo; ⌘+clique abre no navegador. Votos são confirmados no TopIdle.",
             NSRect::new(
-                NSPoint::new(pad_x + 230.0, y + 6.0),
-                NSSize::new((inner_w - 230.0).max(120.0), 16.0),
+                NSPoint::new(
+                    pad_x + ranking_w + theme::SPACE_3,
+                    y + (theme::CONTROL_HEIGHT - Type::Caption.line_height()) / 2.0,
+                ),
+                NSSize::new(
+                    (inner_w - ranking_w - theme::SPACE_3).max(120.0),
+                    Type::Caption.line_height(),
+                ),
             ),
-            &NSFont::systemFontOfSize(11.0),
-            &NSColor::secondaryLabelColor(),
+            Type::Caption,
+            theme::TEXT_SECONDARY,
         );
         ranking_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         doc_view.addSubview(&ranking_hint);
-        y += 40.0;
+        y += theme::CONTROL_HEIGHT + theme::SPACE_4;
 
         let mut cards = Vec::new();
         if let Some(snap) = &snapshot {
-            let name_font = unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightSemibold) };
-            let status_font =
-                unsafe { NSFont::systemFontOfSize_weight(theme::TEXT_SM, NSFontWeightMedium) };
-            let text_w = (inner_w - 190.0).max(220.0);
+            // Ficha do jogo (`p-4 rounded-lg`): à esquerda nome, categoria, URL, estado e notas;
+            // à direita as ações e o uso de sessões.
+            let card_pad = theme::SPACE_4;
+            let actions_w = 40.0 * theme::SPACE_1;
+            let text_w = (inner_w - 2.0 * card_pad - actions_w - theme::SPACE_4).max(220.0);
+            let caption = Type::Caption.line_height();
             for (index, game) in snap.catalog.games.iter().enumerate() {
                 let notes_lines = estimate_wrapped_lines(&game.compatibility.notes, text_w, 4);
-                let card_h = 100.0 + notes_lines as f64 * 14.0;
-                let card = make_custom_box(
+                let text_h = Type::Heading.line_height()
+                    + theme::SPACE_1
+                    + 2.0 * caption
+                    + theme::SPACE_1
+                    + Type::Label.line_height()
+                    + if notes_lines > 0 {
+                        theme::SPACE_1 + notes_lines as f64 * caption
+                    } else {
+                        0.0
+                    };
+                let actions_h =
+                    2.0 * theme::CONTROL_HEIGHT + theme::SPACE_2 + caption + theme::SPACE_2;
+                let card_h = 2.0 * card_pad + text_h.max(actions_h);
+                let card = make_card(
                     mtm,
                     NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, card_h)),
-                    &NSColor::controlBackgroundColor(),
-                    8.0,
+                    theme::RADIUS_LG,
                 );
-                card.setBorderWidth(1.0);
-                card.setBorderColor(&NSColor::separatorColor());
                 doc_view.addSubview(&card);
 
                 // Conteúdo posicionado na doc view invertida (de cima para baixo).
-                let left = pad_x + 14.0;
-                let mut line_y = y + 10.0;
+                let left = pad_x + card_pad;
+                let mut line_y = y + card_pad;
                 let name_label = make_label(
                     mtm,
                     &game.name,
-                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 20.0)),
-                    &name_font,
-                    &NSColor::labelColor(),
+                    NSRect::new(
+                        NSPoint::new(left, line_y),
+                        NSSize::new(text_w, Type::Heading.line_height()),
+                    ),
+                    Type::Heading,
+                    theme::TEXT_PRIMARY,
                 );
                 name_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                 doc_view.addSubview(&name_label);
-                line_y += 22.0;
+                line_y += Type::Heading.line_height() + theme::SPACE_1;
 
                 let category_label = make_label(
                     mtm,
                     &game.category,
-                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 16.0)),
-                    &NSFont::systemFontOfSize(11.5),
-                    &NSColor::secondaryLabelColor(),
+                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, caption)),
+                    Type::Caption,
+                    theme::TEXT_SECONDARY,
                 );
                 doc_view.addSubview(&category_label);
-                line_y += 18.0;
+                line_y += caption;
 
                 let url_label = make_label(
                     mtm,
                     &game.url,
-                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 16.0)),
-                    &NSFont::systemFontOfSize(11.5),
-                    &NSColor::linkColor(),
+                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, caption)),
+                    Type::Caption,
+                    theme::ACCENT_TEXT,
                 );
                 url_label.setSelectable(true);
                 url_label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
                 url_label.setToolTip(Some(ns_string!("URL oficial do jogo")));
                 doc_view.addSubview(&url_label);
-                line_y += 20.0;
+                line_y += caption + theme::SPACE_1;
 
                 let status_color = match game.compatibility.status {
-                    CompatibilityStatus::Compativel => NSColor::systemGreenColor(),
-                    CompatibilityStatus::ComRestricoes => NSColor::systemOrangeColor(),
-                    CompatibilityStatus::Incompativel => NSColor::systemRedColor(),
+                    CompatibilityStatus::Compativel => Tone::Success.text(),
+                    CompatibilityStatus::ComRestricoes => Tone::Warning.text(),
+                    CompatibilityStatus::Incompativel => Tone::Danger.text(),
                     CompatibilityStatus::NaoTestado | CompatibilityStatus::Unknown => {
-                        NSColor::secondaryLabelColor()
+                        theme::TEXT_SECONDARY
                     }
                 };
                 let status_label = make_label(
                     mtm,
                     &format!("● {}", game.compatibility.summary()),
-                    NSRect::new(NSPoint::new(left, line_y), NSSize::new(text_w, 16.0)),
-                    &status_font,
-                    &status_color,
+                    NSRect::new(
+                        NSPoint::new(left, line_y),
+                        NSSize::new(text_w, Type::Label.line_height()),
+                    ),
+                    Type::Label,
+                    status_color,
                 );
                 doc_view.addSubview(&status_label);
-                line_y += 18.0;
+                line_y += Type::Label.line_height() + theme::SPACE_1;
 
                 if notes_lines > 0 {
                     let notes_label = make_wrapping_label(
@@ -6454,23 +6490,29 @@ impl AppDelegate {
                         &game.compatibility.notes,
                         NSRect::new(
                             NSPoint::new(left, line_y),
-                            NSSize::new(text_w, notes_lines as f64 * 14.0 + 2.0),
+                            NSSize::new(text_w, notes_lines as f64 * caption),
                         ),
-                        &NSFont::systemFontOfSize(11.0),
-                        &NSColor::secondaryLabelColor(),
+                        Type::Caption,
+                        theme::TEXT_SECONDARY,
                     );
                     notes_label.setToolTip(Some(&NSString::from_str(&game.compatibility.notes)));
                     doc_view.addSubview(&notes_label);
                 }
 
-                let right = pad_x + inner_w - 156.0;
+                let right = pad_x + inner_w - card_pad - actions_w;
+                let mut action_y = y + card_pad;
                 let add_button = self.make_button(
                     mtm,
                     "Adicionar conta",
-                    NSRect::new(NSPoint::new(right, y + 12.0), NSSize::new(142.0, 28.0)),
+                    NSRect::new(
+                        NSPoint::new(right, action_y),
+                        NSSize::new(actions_w, theme::CONTROL_HEIGHT),
+                    ),
+                    ButtonStyle::Primary,
                     sel!(addAccountFromCatalog:),
                     index as isize,
                 );
+                action_y += theme::CONTROL_HEIGHT + theme::SPACE_2;
                 add_button.setToolTip(Some(&NSString::from_str(&format!(
                     "Abrir uma nova aba de {} com a URL oficial",
                     game.name
@@ -6485,29 +6527,34 @@ impl AppDelegate {
                     format!("{active}/{MAX_CONCURRENT_SESSIONS_PER_GAME} sessões ativas")
                 };
                 let usage_color = if at_limit {
-                    NSColor::systemOrangeColor()
+                    Tone::Warning.text()
                 } else {
-                    NSColor::secondaryLabelColor()
+                    theme::TEXT_SECONDARY
                 };
                 let usage_label = make_label(
                     mtm,
                     &usage_text,
                     NSRect::new(
-                        NSPoint::new(right - 30.0, y + 46.0),
-                        NSSize::new(172.0, 16.0),
+                        NSPoint::new(right - theme::SPACE_8, action_y),
+                        NSSize::new(actions_w + theme::SPACE_8, caption),
                     ),
-                    &NSFont::systemFontOfSize(11.0),
-                    &usage_color,
+                    Type::Caption,
+                    usage_color,
                 );
                 usage_label.setAlignment(NSTextAlignment::Right);
                 doc_view.addSubview(&usage_label);
+                action_y += caption + theme::SPACE_2;
 
                 let actions = game.card_actions();
                 if actions.topidle_vote_url.is_some() {
                     let vote_button = self.make_button(
                         mtm,
                         "Votar no TopIdle",
-                        NSRect::new(NSPoint::new(right, y + 66.0), NSSize::new(142.0, 28.0)),
+                        NSRect::new(
+                            NSPoint::new(right, action_y),
+                            NSSize::new(actions_w, theme::CONTROL_HEIGHT),
+                        ),
+                        ButtonStyle::Bordered,
                         sel!(voteOnTopIdleFromCatalog:),
                         index as isize,
                     );
@@ -6527,7 +6574,7 @@ impl AppDelegate {
                 }
 
                 cards.push(actions);
-                y += card_h + 10.0;
+                y += card_h + theme::SPACE_3;
             }
         } else if read_error.is_none() && notice.is_none() {
             let empty_label = make_label(
@@ -6537,15 +6584,18 @@ impl AppDelegate {
                 } else {
                     "Nenhum catálogo disponível ainda. Use Atualizar."
                 },
-                NSRect::new(NSPoint::new(pad_x, y), NSSize::new(inner_w, 20.0)),
-                &NSFont::systemFontOfSize(12.0),
-                &NSColor::secondaryLabelColor(),
+                NSRect::new(
+                    NSPoint::new(pad_x, y),
+                    NSSize::new(inner_w, Type::Body.line_height()),
+                ),
+                Type::Body,
+                theme::TEXT_SECONDARY,
             );
             doc_view.addSubview(&empty_label);
-            y += 30.0;
+            y += Type::Body.line_height() + theme::SPACE_3;
         }
 
-        let final_h = (y + 12.0).max(scroll_bounds.size.height);
+        let final_h = (y + theme::SPACE_3).max(scroll_bounds.size.height);
         doc_view.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(doc_w, final_h),
@@ -7305,11 +7355,10 @@ impl AppDelegate {
         new_tab.overlay.setFrame(bounds);
         if let Some(act) = activation_controls {
             act.overlay.setFrame(bounds);
-            let act_x = ((bounds.size.width - ACTIVATION_CARD_WIDTH) * 0.5).max(20.0);
-            let act_y = ((bounds.size.height - ACTIVATION_CARD_HEIGHT) * 0.5).max(20.0);
-            act.card.setFrame(NSRect::new(
-                NSPoint::new(act_x, act_y),
-                NSSize::new(ACTIVATION_CARD_WIDTH, ACTIVATION_CARD_HEIGHT),
+            act.card.setFrame(centered_card_rect(
+                bounds,
+                ACTIVATION_CARD_WIDTH,
+                ACTIVATION_CARD_HEIGHT,
             ));
         }
         if let Some(hist) = history {
@@ -7356,11 +7405,10 @@ impl AppDelegate {
             ));
         }
 
-        let card_x = ((bounds.size.width - NEW_TAB_CARD_WIDTH) * 0.5).max(20.0);
-        let card_y = ((bounds.size.height - NEW_TAB_CARD_HEIGHT) * 0.5).max(20.0);
-        new_tab.card.setFrame(NSRect::new(
-            NSPoint::new(card_x, card_y),
-            NSSize::new(NEW_TAB_CARD_WIDTH, NEW_TAB_CARD_HEIGHT),
+        new_tab.card.setFrame(centered_card_rect(
+            bounds,
+            NEW_TAB_CARD_WIDTH,
+            NEW_TAB_CARD_HEIGHT,
         ));
 
         let (groups, active_accounts, selected_id, shortcut_ids) = {
@@ -7543,14 +7591,10 @@ impl AppDelegate {
         let Some((main_x, available, height)) = self.layout_chrome() else {
             return;
         };
-        let panel_width = if self.ivars().showing_live_panel.get() {
-            live_panel_width(available)
-        } else {
-            0.0
-        };
+        let panel_width = self.live_panel_current_width();
         let show_panel = panel_width > 0.0;
         let main_width = if show_panel {
-            available - panel_width - 1.0
+            available - panel_width - theme::BORDER_WIDTH
         } else {
             available
         };
@@ -7565,12 +7609,9 @@ impl AppDelegate {
         live.divider.setHidden(!show_panel);
         live.panel.setHidden(!show_panel);
         if show_panel {
-            live.divider.setFrame(NSRect::new(
-                NSPoint::new(main_x + main_width, 0.0),
-                NSSize::new(1.0, height),
-            ));
+            live.divider.place(main_x + main_width, height, panel_width);
             live.panel.setFrame(NSRect::new(
-                NSPoint::new(main_x + main_width + 1.0, 0.0),
+                NSPoint::new(main_x + main_width + theme::BORDER_WIDTH, 0.0),
                 NSSize::new(panel_width, height),
             ));
         }
@@ -7874,6 +7915,12 @@ impl AppDelegate {
             if matches_view(&panel.browser_button) {
                 return "panel_browser_button".to_string();
             }
+            if matches_view(&panel.close_button) {
+                return "panel_close_button".to_string();
+            }
+            if matches_view(&panel.divider) {
+                return "panel_divider".to_string();
+            }
         }
 
         if let Some(act) = self.ivars().activation_controls.get() {
@@ -8009,12 +8056,13 @@ impl AppDelegate {
         let Some(panel) = self.ivars().live_panel_controls.get() else {
             return Vec::new();
         };
-        let named: [(&NSView, &str); 5] = [
+        let named: [(&NSView, &str); 6] = [
             (&panel.url_field, "url_field"),
             (&panel.channel_button, "channel_button"),
             (&panel.play_button, "play_button"),
             (&panel.browser_button, "browser_button"),
             (&panel.close_button, "close_button"),
+            (&panel.divider, "divider"),
         ];
         describe_key_view_chain(&panel.url_field, |view| {
             named
@@ -8215,6 +8263,15 @@ impl AppDelegate {
                 let _ = envelope
                     .reply_tx
                     .send(ControlResponse::ok(self.build_status_json()));
+            }
+            ControlCommand::SetLivePanelWidth { width } => {
+                let response = if width.is_finite() {
+                    self.resize_live_panel(width, true);
+                    ControlResponse::ok(self.build_status_json())
+                } else {
+                    ControlResponse::err("width precisa ser um número finito")
+                };
+                let _ = envelope.reply_tx.send(response);
             }
             ControlCommand::RefreshCatalog => {
                 self.spawn_catalog_refresh();
@@ -8757,18 +8814,25 @@ impl AppDelegate {
                 }
             },
             ControlCommand::EvalJs { account_id, script } => {
-                let Ok(uuid) = Uuid::parse_str(&account_id) else {
-                    let _ = envelope
-                        .reply_tx
-                        .send(ControlResponse::err("account_id UUID inválido"));
-                    return;
+                let webview = if account_id == "panel" {
+                    self.ivars()
+                        .panel_session
+                        .borrow()
+                        .as_ref()
+                        .map(|session| session.webview.clone())
+                } else {
+                    let Ok(uuid) = Uuid::parse_str(&account_id) else {
+                        let _ = envelope
+                            .reply_tx
+                            .send(ControlResponse::err("account_id UUID inválido"));
+                        return;
+                    };
+                    self.ivars()
+                        .webviews
+                        .borrow()
+                        .get(&uuid)
+                        .map(|entry| entry.webview.clone())
                 };
-                let webview = self
-                    .ivars()
-                    .webviews
-                    .borrow()
-                    .get(&uuid)
-                    .map(|entry| entry.webview.clone());
                 let Some(webview) = webview else {
                     let _ = envelope.reply_tx.send(ControlResponse::err(format!(
                         "conta {account_id} não possui WebView ativa"
@@ -8944,6 +9008,7 @@ impl AppDelegate {
                 "data_store_uuid": self.web_panel_data_store_uuid().map(|uuid| uuid.to_string()),
                 "web_pid": web_pid,
                 "key_view_chain": self.describe_live_panel_key_view_chain(),
+                "size": self.live_panel_width_json(),
             })
         };
 
@@ -9189,13 +9254,14 @@ fn macos_keycode_for_key(key: &str) -> u16 {
         "]" => 30,
         "\u{1b}" => 53,
         "\r" => 36,
+        "\u{f702}" => 123,
+        "\u{f703}" => 124,
         "\t" => 48,
         " " => 49,
         _ => 0,
     }
 }
 
-/// Posiciona o painel do catálogo na área principal (criação e redimensionamento).
 /// Perfil WebKit consultado por `web_panel_cookie_for_testing`.
 struct CookieProbe {
     kind: &'static str,
@@ -9282,30 +9348,19 @@ fn opened_link_response(result: Result<OpenedTopIdleLink, String>) -> ControlRes
     }
 }
 
+/// Posiciona o painel do catálogo na área principal (criação e redimensionamento).
 fn layout_catalog_panel(controls: &CatalogControls, bounds: NSRect) {
     let w = bounds.size.width.max(480.0);
     let h = bounds.size.height.max(300.0);
-    let header_h = 68.0;
     controls.overlay.setFrame(bounds);
+    // Título, resumo e botões acompanham a largura pelo autoresizing do cabeçalho.
     controls.header_bar.setFrame(NSRect::new(
-        NSPoint::new(0.0, h - header_h),
-        NSSize::new(w, header_h),
-    ));
-    controls.summary_label.setFrame(NSRect::new(
-        NSPoint::new(22.0, 12.0),
-        NSSize::new((w - 290.0).max(200.0), 18.0),
-    ));
-    controls.refresh_button.setFrame(NSRect::new(
-        NSPoint::new(w - 254.0, 20.0),
-        NSSize::new(104.0, 28.0),
-    ));
-    controls.close_button.setFrame(NSRect::new(
-        NSPoint::new(w - 144.0, 20.0),
-        NSSize::new(126.0, 28.0),
+        NSPoint::new(0.0, h - SCREEN_HEADER_HEIGHT),
+        NSSize::new(w, SCREEN_HEADER_HEIGHT),
     ));
     controls.scroll_view.setFrame(NSRect::new(
         NSPoint::new(0.0, 0.0),
-        NSSize::new(w, (h - header_h).max(120.0)),
+        NSSize::new(w, (h - SCREEN_HEADER_HEIGHT).max(120.0)),
     ));
 }
 
@@ -9322,11 +9377,16 @@ fn estimate_wrapped_lines(text: &str, width: f64, max_lines: usize) -> usize {
         .clamp(1, max_lines)
 }
 
+/// Cartão centrado na área, com margem mínima `SPACE_5` quando a área é menor que ele.
 fn centered_card_rect(bounds: NSRect, width: f64, height: f64) -> NSRect {
     NSRect::new(
         NSPoint::new(
-            ((bounds.size.width - width) * 0.5).max(20.0),
-            ((bounds.size.height - height) * 0.5).max(20.0),
+            ((bounds.size.width - width) * 0.5)
+                .max(theme::SPACE_5)
+                .round(),
+            ((bounds.size.height - height) * 0.5)
+                .max(theme::SPACE_5)
+                .round(),
         ),
         NSSize::new(width, height),
     )
@@ -9382,6 +9442,37 @@ fn make_label(
     mtm: MainThreadMarker,
     text: &str,
     frame: NSRect,
+    kind: theme::Type,
+    color: theme::Color,
+) -> Retained<NSTextField> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    field.setFrame(frame);
+    field.setFont(Some(&kind.font()));
+    field.setTextColor(Some(&color.color()));
+    field
+}
+
+fn make_wrapping_label(
+    mtm: MainThreadMarker,
+    text: &str,
+    frame: NSRect,
+    kind: theme::Type,
+    color: theme::Color,
+) -> Retained<NSTextField> {
+    let field = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    field.setFrame(frame);
+    field.setFont(Some(&kind.font()));
+    field.setTextColor(Some(&color.color()));
+    field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    field
+}
+
+/// Rótulo com fonte e cor já resolvidas (barra lateral e Grade, que compõem as fontes de
+/// `theme` com algarismos tabulares e tamanhos próprios da lista).
+fn make_label_with(
+    mtm: MainThreadMarker,
+    text: &str,
+    frame: NSRect,
     font: &NSFont,
     color: &NSColor,
 ) -> Retained<NSTextField> {
@@ -9392,7 +9483,7 @@ fn make_label(
     field
 }
 
-fn make_wrapping_label(
+fn make_wrapping_label_with(
     mtm: MainThreadMarker,
     text: &str,
     frame: NSRect,
@@ -9413,11 +9504,7 @@ fn make_input_field(
     frame: NSRect,
 ) -> Retained<NSTextField> {
     let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
-    field.setEditable(true);
-    field.setSelectable(true);
-    field.setBezeled(true);
-    field.setDrawsBackground(true);
-    field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+    theme::style_text_field(&field);
     field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     field
 }
@@ -9742,4 +9829,84 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         slot.borrow_mut().take();
     });
     Ok(())
+}
+
+/// Cartão das telas (`theme::style_card`).
+fn make_card(mtm: MainThreadMarker, frame: NSRect, radius: f64) -> Retained<NSBox> {
+    let card = make_custom_box(mtm, frame, &theme::SURFACE.color(), radius);
+    theme::style_card(&card, radius);
+    card
+}
+
+/// Aviso com tom (`theme::style_notice`): caixa com o rótulo de texto corrido dentro, recuado
+/// `SPACE_3` nas laterais e `SPACE_2` em cima e embaixo.
+fn make_notice(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    tone: theme::Tone,
+) -> (Retained<NSBox>, Retained<NSTextField>) {
+    let notice = make_custom_box(mtm, frame, &tone.fill().color(), theme::RADIUS_LG);
+    let label = make_wrapping_label(
+        mtm,
+        "",
+        NSRect::new(
+            NSPoint::new(theme::SPACE_3, theme::SPACE_2),
+            NSSize::new(
+                frame.size.width - 2.0 * theme::SPACE_3,
+                frame.size.height - 2.0 * theme::SPACE_2,
+            ),
+        ),
+        theme::Type::Body,
+        tone.text(),
+    );
+    label.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    notice.addSubview(&label);
+    theme::style_notice(&notice, &label, tone);
+    (notice, label)
+}
+
+/// Linha divisória horizontal de 1 pt (`border-b`).
+fn make_hairline(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSBox> {
+    make_custom_box(mtm, frame, &theme::BORDER.border(), 0.0)
+}
+
+/// Enfileira botões da direita para a esquerda a partir de `right`, cada um na largura do
+/// título, com `SPACE_2` entre eles.
+fn place_buttons_right(buttons: &[&theme::Button], right: f64, y: f64) {
+    let mut x = right;
+    for button in buttons {
+        let width = button.fitting_width();
+        x -= width;
+        button.setFrame(NSRect::new(
+            NSPoint::new(x, y),
+            NSSize::new(width, theme::CONTROL_HEIGHT),
+        ));
+        x -= theme::SPACE_2;
+    }
+}
+
+/// Pilha vertical de cima para baixo (coordenadas não invertidas do AppKit): cada `take`
+/// reserva a altura pedida abaixo do item anterior e deixa o espaçamento depois.
+struct Column {
+    x: f64,
+    width: f64,
+    top: f64,
+}
+
+impl Column {
+    fn new(x: f64, width: f64, top: f64) -> Self {
+        Self { x, width, top }
+    }
+
+    fn take(&mut self, height: f64, gap: f64) -> NSRect {
+        self.top -= height;
+        let rect = NSRect::new(
+            NSPoint::new(self.x, self.top),
+            NSSize::new(self.width, height),
+        );
+        self.top -= gap;
+        rect
+    }
 }
