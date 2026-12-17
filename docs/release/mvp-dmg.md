@@ -4,14 +4,28 @@ Versão gratuita do **Idle Hub** para macOS (cumulativa pós-MVP): um hub nativo
 
 ---
 
-## Novidades desta versão (`0.2.0` — cumulativa pós-MVP)
+## Novidades desta versão (`0.3.0`)
+
+- **TopIdle ao lado do jogo:** **Votar no TopIdle** (nas fichas com vínculo verificado, como **Foliary**) e **Ranking mensal do TopIdle** agora abrem no painel lateral, sem sair do Idle Hub e sem recarregar as contas abertas. O link leva só o identificador do jogo, nunca dados da sua conta, do perfil ou do Mac.
+- **Página completa do canal das lives:** no painel lateral (`⌘⌥L`), cole o link de um canal da Twitch ou da Kick e clique em **Abrir canal** (ou tecle Return) para ver a página oficial do canal, com chat. **Assistir** continua carregando só o player. Nada toca antes de um desses cliques.
+- **Login do painel guardado:** o painel lateral passa a ter um perfil web próprio e persistente. Entre uma vez no TopIdle (Discord ou Google), na Twitch ou na Kick (inclusive com Google ou Apple) e o login continua lá nas próximas aberturas do app.
+- **Painel lateral redimensionável:** arraste a divisória entre o jogo e o painel (de 340 a 960 pt; o jogo nunca fica com menos de 360 pt). O padrão é 920 pt, largura em que a Twitch mostra vídeo e chat lado a lado, e o Idle Hub lembra a largura escolhida. Pelo teclado: leve o foco à divisória com Tab; ← alarga e → estreita o painel (16 pt por toque, 64 pt com Option). Redimensionar não recarrega o jogo nem a página do painel.
+- **Métricas na barra lateral:** cada conta ativa mostra, embaixo do nome, há quanto tempo a sessão está aberta e, à direita, a memória (RAM) que ela usa. O rodapé **Memória do Idle Hub** mostra o total do app. No trilho compacto, os mesmos números aparecem na dica e para o VoiceOver.
+- **Visual renovado:** barra lateral, barra superior, Grade, Catálogo, Nova aba, Cofre, Histórico, tela de vínculo, painel lateral e avisos seguem um só conjunto de cores, espaçamentos e tipos, nos temas claro e escuro, com contraste conferido. Corrigido o realce que aparecia em todos os botões ao mesmo tempo ao passar o mouse.
+
+### O painel lateral em detalhe
+
+- **Perfil isolado dos jogos:** o login do painel fica num perfil web só dele, criado na primeira abertura da `0.3.0`. Ele não se mistura com nenhuma conta de jogo (cookies e dados de site continuam separados) e não é apagado quando você remove uma conta. Para sair do TopIdle, da Twitch ou da Kick, use o "sair" do próprio site dentro do painel.
+- **O que abre no painel:** a votação e o ranking do TopIdle, a página do canal e o player da Twitch e da Kick, e as janelas de login desses sites: `discord.com` e `accounts.google.com` no TopIdle; `accounts.google.com` e `appleid.apple.com` na Kick (a Twitch faz o login no próprio `twitch.tv`). As janelas de login abrem por cima da página.
+- **O que vai para o navegador padrão:** qualquer outro link clicado dentro do painel; o botão **Abrir no navegador**; e o canal quando a página não carrega no painel ou tem restrição de idade.
+- **⌘+clique:** em **Votar no TopIdle**, **Ranking mensal do TopIdle**, **Abrir canal** ou **Assistir**, abre o mesmo link no navegador padrão em vez do painel. O login do navegador e o do painel são independentes.
+- **Teclado:** `⌘⌥L` abre ou fecha o painel; com o foco nos controles do painel, `Esc` fecha a janela de login aberta nele ou o próprio painel.
+
+### Recursos que já vinham da `0.2.0`
 
 - **Catálogo curado de jogos (`⌘K`):** consulta `GET /api/v1/catalog` no serviço do hub com revalidação por `ETag`/`304`, mantém cache local em SQLite para consulta offline (com aviso discreto), exibe status e observações de compatibilidade testada e permite **Adicionar conta** respeitando o limite de 4 sessões simultâneas por jogo.
-- **Votação oficial no TopIdle e ranking mensal:** fichas com vínculo verificado (como **Foliary**) exibem **Votar no TopIdle**, abrindo `https://topidle.com/jogo/<id>?votar=1` no painel lateral, ao lado do jogo, levando apenas o identificador do jogo (sem dados da conta, perfil ou dispositivo). O topo do catálogo também oferece **Ranking mensal do TopIdle** (`https://topidle.com/jogos-idle-lancados`), que abre no mesmo painel. **⌘+clique** em qualquer um dos dois abre o link no navegador padrão. O login no TopIdle (Discord ou Google) fica salvo entre aberturas, em um perfil WebKit próprio do painel, separado dos perfis de jogo.
 - **Cofre local de logins nas Chaves do macOS (`⌘⇧L`):** salva usuário, senha e nota por conta de jogo exclusivamente no Keychain de login local (`com.idlehub.macos.game-login`, fora do iCloud e fora do SQLite), exige Touch ID ou senha do Mac (`LAContext`) para revelar ou copiar a senha, marca a cópia como oculta e limpa a área de transferência após 60 s, sem autopreenchimento na WebView.
-- **Painel lateral de lives da Twitch e da Kick (`⌘⌥L`):** **Abrir canal** carrega a página oficial completa do canal, com chat, ao lado dos jogos, sem recarregar as sessões ativas; **Assistir** carrega só o player. Nada toca antes de um desses cliques. O painel usa o mesmo perfil persistente do TopIdle, então o login da Twitch e da Kick fica salvo (na Kick, inclusive com Google ou Apple). **⌘+clique** em **Abrir canal** ou **Assistir**, e o botão **Abrir no navegador**, abrem o canal no navegador padrão, que continua sendo o caminho quando a página não carrega no painel ou o canal tem restrição de idade. Links para outros sites vão para o navegador padrão.
-- **Redesign de Foco e Grade e consumo de memória por aba:** interface AppKit adaptada a aparência clara e escura, barra lateral em três estados (expandida, trilho compacto `⌥⌘S` e oculta `⌃⌘S`), quadros da Grade redesenhados com anel de seleção e foco rápido (`⤢`), e leitura de memória física (RAM) por aba e total medido do aplicativo.
-- **Estabilidade:** corrigido fechamento inesperado ao selecionar ou encerrar sessões diretamente pela barra lateral.
+- **Redesign de Foco e Grade e consumo de memória por aba:** interface AppKit adaptada a aparência clara e escura, barra lateral em três estados (expandida, trilho compacto `⌥⌘S` e oculta `⌃⌘S`), quadros da Grade com anel de seleção e foco rápido (`⤢`), e leitura de memória física (RAM) por aba e total medido do aplicativo.
 
 ---
 
@@ -47,16 +61,19 @@ Versão gratuita do **Idle Hub** para macOS (cumulativa pós-MVP): um hub nativo
 
 ---
 
-## Atualizando a partir da `v0.1.0`
+## Atualizando a partir da `v0.2.0`
 
-A versão `0.2.0` preserva o mesmo **`CFBundleIdentifier` (`com.idlehub.macos`)**, o mesmo diretório de estado (**`~/Library/Application Support/IdleHub/idle-hub.sqlite3`**), os mesmos identificadores de serviço nas Chaves do macOS (`com.idlehub.macos.device-link` e `com.idlehub.macos.game-login`) e os mesmos perfis isolados do WebKit (`WKWebsiteDataStore` por UUID).
+A versão `0.3.0` mantém o mesmo **`CFBundleIdentifier` (`com.idlehub.macos`)**, o mesmo diretório de estado (**`~/Library/Application Support/IdleHub/idle-hub.sqlite3`**), os mesmos serviços nas Chaves do macOS (`com.idlehub.macos.device-link` e `com.idlehub.macos.game-login`) e os mesmos perfis isolados do WebKit de cada conta (`WKWebsiteDataStore` por UUID). Não há migração de banco: o esquema continua em `user_version` 3.
 
-Para atualizar mantendo grupos, contas, histórico e saves locais:
+Para atualizar mantendo grupos, contas, saves, histórico, logins do cofre e o modo de visualização (Foco ou Grade):
 
 1. Encerre o Idle Hub em execução com **`⌘Q`** (ou pelo menu da barra de menus → **Sair do Idle Hub**).
-2. Abra o novo `Idle-Hub-0.2.0-macos-arm64.dmg` e arraste **`Idle Hub.app`** para **`Applications`**, escolhendo **Substituir**.
-3. Reabra o **Idle Hub**. O banco SQLite local é atualizado automaticamente de forma aditiva (`user_version` 2 → 3, criando a tabela `catalog_snapshot`) preservando todas as contas e sessões salvas.
-4. *(Observação em builds open-source ad-hoc)* Como a assinatura *ad-hoc* muda entre compilações, o macOS pode pedir novamente autorização do Gatekeeper na primeira abertura e confirmação de acesso ao item existente nas Chaves do macOS.
+2. Abra o novo `Idle-Hub-0.3.0-macos-arm64.dmg` e arraste **`Idle Hub.app`** para **`Applications`**, escolhendo **Substituir**.
+3. Reabra o **Idle Hub**. Suas contas reabrem com os mesmos perfis e saves. Na primeira abertura, o app cria o perfil web do painel lateral (guardado junto com o resto do estado local).
+4. O painel lateral começa sem login: na `0.2.0` o player das lives não guardava sessão e o TopIdle abria no navegador. Entre uma vez no TopIdle, na Twitch ou na Kick pelo painel; daí em diante o login fica guardado. O login que você já tem no navegador padrão não é copiado para o painel.
+5. *(Builds open-source com assinatura ad-hoc)* Como a assinatura *ad-hoc* muda a cada compilação, o macOS pode pedir de novo a autorização do Gatekeeper na primeira abertura (**Ajustes do Sistema → Privacidade e Segurança → Abrir Mesmo Assim**, ou `xattr -cr "/Applications/Idle Hub.app"`) e pedir confirmação para o app acessar os itens que ele já tinha nas Chaves do macOS. Escolha **Permitir sempre** para não ver o pedido de novo.
+
+**Vindo da `v0.1.0`?** Os mesmos passos valem: na primeira abertura, o banco é atualizado de forma aditiva (`user_version` 2 → 3, criando a tabela `catalog_snapshot`) sem perder contas nem sessões salvas.
 
 ---
 
@@ -92,6 +109,8 @@ Para atualizar mantendo grupos, contas, histórico e saves locais:
 | `⌘[` / `⌘]` | Navegar para a sessão anterior / próxima |
 | `⌘Y` | Abrir ou fechar o **Histórico de sessões** |
 | `Esc` | Fechar o painel aberto (Nova aba, Histórico, Catálogo ou Cofre); com o foco nos controles do painel lateral, fecha a janela de login aberta nele ou o próprio painel |
+| `←` / `→` (na divisória do painel lateral) | `←` alarga e `→` estreita o painel lateral em 16 pt (com `⌥`, 64 pt); a divisória recebe o foco com `Tab` |
+| `⌘`+clique | Em **Votar no TopIdle**, **Ranking mensal do TopIdle**, **Abrir canal** ou **Assistir**, abre o link no navegador padrão em vez do painel lateral |
 | `⌘W` | Fechar a janela mantendo o hub e as sessões ativos na **barra de menus** |
 | `⌘⇧W` | Encerrar a sessão da conta selecionada (mantendo o perfil salvo para reabrir depois) |
 | `⌘M` | Minimizar a janela mantendo as sessões ativas em segundo plano |
