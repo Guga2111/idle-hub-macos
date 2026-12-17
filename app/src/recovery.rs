@@ -325,6 +325,9 @@ struct SessionRuntime {
     last_error: Option<String>,
     last_http_status: Option<u16>,
     next_retry_delay_ms: Option<u64>,
+    /// Quando a sessão foi aberta nesta execução (segundos Unix); `None` com ela encerrada.
+    /// Reconexões automáticas e o despertar do Mac não mexem aqui: é a mesma sessão.
+    opened_at: Option<i64>,
 }
 
 impl SessionRuntime {
@@ -404,13 +407,16 @@ impl RecoveryManager {
         self.last_wake_at
     }
 
-    pub fn register_active_session(&mut self, account: &AccountProfile, game_name: &str) {
+    /// Abre a sessão (ou atualiza os nomes de uma já aberta). Só uma sessão nova ou reaberta
+    /// depois de encerrada marca `now` como abertura.
+    pub fn register_active_session(&mut self, account: &AccountProfile, game_name: &str, now: i64) {
         if let Some(existing) = self.sessions.get_mut(&account.id) {
             existing.game_name = game_name.to_string();
             existing.account_name = account.account_name.clone();
             existing.original_url = account.url.clone();
             existing.data_store_uuid = account.data_store_uuid;
             if existing.state == SessionHealthState::Closed {
+                existing.opened_at = Some(now);
                 existing.state = SessionHealthState::Connecting;
                 existing.attempt_count = 0;
                 existing.waiting_for_timer = false;
@@ -441,8 +447,17 @@ impl RecoveryManager {
                 last_error: None,
                 last_http_status: None,
                 next_retry_delay_ms: None,
+                opened_at: Some(now),
             },
         );
+    }
+
+    /// Abertura da sessão nesta execução (segundos Unix), se ela está aberta.
+    pub fn session_opened_at(&self, account_id: Uuid) -> Option<i64> {
+        self.sessions
+            .get(&account_id)
+            .filter(|rt| rt.state != SessionHealthState::Closed)
+            .and_then(|rt| rt.opened_at)
     }
 
     pub fn set_last_http_status(&mut self, account_id: Uuid, status: Option<u16>) {
@@ -879,6 +894,7 @@ impl RecoveryManager {
         let max_attempts = self.config.max_attempts();
 
         rt.state = SessionHealthState::Closed;
+        rt.opened_at = None;
         rt.waiting_for_timer = false;
         rt.in_flight_attempt = false;
         rt.attempt_count = 0;
@@ -919,6 +935,7 @@ impl RecoveryManager {
             let had_pending =
                 rt.waiting_for_timer || matches!(rt.state, SessionHealthState::Reconnecting { .. });
             rt.state = SessionHealthState::Closed;
+            rt.opened_at = None;
             rt.waiting_for_timer = false;
             rt.in_flight_attempt = false;
             rt.next_retry_delay_ms = None;
@@ -1079,6 +1096,49 @@ pub fn format_backoff_duration(ms: u64) -> String {
     }
 }
 
+/// Tempo de sessão curto, em minutos inteiros: `< 1 min`, `12 min`, `2 h 05`, `3 d 04`.
+/// Muda no máximo uma vez por minuto, então a interface só reescreve o texto quando ele muda.
+pub fn format_session_elapsed(secs: i64) -> String {
+    let minutes = secs.max(0) / 60;
+    match minutes {
+        0 => "< 1 min".to_string(),
+        1..=59 => format!("{minutes} min"),
+        60..=1_439 => format!("{} h {:02}", minutes / 60, minutes % 60),
+        _ => format!("{} d {:02}", minutes / 1_440, minutes / 60 % 24),
+    }
+}
+
+/// O mesmo tempo por extenso, para leitores de tela: `sessão aberta há 2 horas e 5 minutos`.
+pub fn spoken_session_elapsed(secs: i64) -> String {
+    fn unit(n: i64, one: &str, many: &str) -> String {
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+    fn pair(big: String, n: i64, one: &str, many: &str) -> String {
+        match n {
+            0 => big,
+            n => format!("{big} e {}", unit(n, one, many)),
+        }
+    }
+    let minutes = secs.max(0) / 60;
+    let text = match minutes {
+        0 => "menos de 1 minuto".to_string(),
+        1..=59 => unit(minutes, "minuto", "minutos"),
+        60..=1_439 => pair(
+            unit(minutes / 60, "hora", "horas"),
+            minutes % 60,
+            "minuto",
+            "minutos",
+        ),
+        _ => pair(
+            unit(minutes / 1_440, "dia", "dias"),
+            minutes / 60 % 24,
+            "hora",
+            "horas",
+        ),
+    };
+    format!("sessão aberta há {text}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,7 +1176,7 @@ mod tests {
     fn spaced_backoff_retries_and_recovers_reusing_same_profile() {
         let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
         let acc = make_test_account("https://game.example.com/play", "Conta 1");
-        mgr.register_active_session(&acc, "Jogo Teste");
+        mgr.register_active_session(&acc, "Jogo Teste", 0);
 
         // Carga inicial saudável
         let init = mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 100);
@@ -1221,7 +1281,7 @@ mod tests {
         let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
         let mut sink = RecordingNotificationSink::new();
         let acc = make_test_account("https://game.example.com/play", "Conta 1");
-        mgr.register_active_session(&acc, "Jogo Teste");
+        mgr.register_active_session(&acc, "Jogo Teste", 0);
 
         let mut actions = mgr.on_recoverable_failure(
             acc.id,
@@ -1290,7 +1350,7 @@ mod tests {
     fn closing_session_cancels_pending_retries_and_ignores_stale_timer() {
         let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
         let acc = make_test_account("https://game.example.com/play", "Conta 1");
-        mgr.register_active_session(&acc, "Jogo Teste");
+        mgr.register_active_session(&acc, "Jogo Teste", 0);
 
         let fail = mgr.on_recoverable_failure(
             acc.id,
@@ -1398,7 +1458,7 @@ mod tests {
         let mut mgr = RecoveryManager::new(RecoveryConfig::default());
         let mut sink = RecordingNotificationSink::new();
         let acc = make_test_account("https://game.example.com/play", "Conta Auth");
-        mgr.register_active_session(&acc, "MMO Idle");
+        mgr.register_active_session(&acc, "MMO Idle", 0);
 
         mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 400);
 
@@ -1457,9 +1517,9 @@ mod tests {
         storage.set_account_active(acc_closed.id, false).unwrap();
 
         let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![500, 1_000]));
-        mgr.register_active_session(&acc_healthy, &group.name);
-        mgr.register_active_session(&acc_down, &group.name);
-        mgr.register_active_session(&acc_closed, &group.name);
+        mgr.register_active_session(&acc_healthy, &group.name, 0);
+        mgr.register_active_session(&acc_down, &group.name, 0);
+        mgr.register_active_session(&acc_closed, &group.name, 0);
         mgr.on_navigation_finished(acc_healthy.id, &healthy_snapshot(&acc_healthy.url), 500);
         mgr.on_navigation_finished(acc_down.id, &healthy_snapshot(&acc_down.url), 500);
         mgr.on_session_closed(acc_closed.id, 501);
@@ -1529,5 +1589,68 @@ mod tests {
             classify_wk_navigation_error("NSURLErrorDomain", -1004, "Could not connect to the server."),
             NavigationErrorClass::Recoverable(msg) if msg.contains("-1004")
         ));
+    }
+
+    #[test]
+    fn session_time_starts_at_open_survives_reconnection_and_resets_on_reopen() {
+        let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000, 5_000, 15_000]));
+        let acc = make_test_account("https://game.example.com/play", "Conta 1");
+        mgr.register_active_session(&acc, "Jogo Teste", 1_000);
+        assert_eq!(mgr.session_opened_at(acc.id), Some(1_000));
+
+        // Registrar de novo a sessão aberta (renomear, reconstruir a WebView) não zera.
+        mgr.register_active_session(&acc, "Jogo Teste", 1_500);
+        assert_eq!(mgr.session_opened_at(acc.id), Some(1_000));
+
+        // Queda e reconexão automática: a mesma sessão continua contando desde a abertura.
+        mgr.on_recoverable_failure(
+            acc.id,
+            FailureKind::WebContentProcessTerminated,
+            "processo encerrado",
+            2_000,
+        );
+        mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 2_010);
+        mgr.on_system_wake(3_000);
+        assert_eq!(mgr.session_opened_at(acc.id), Some(1_000));
+
+        // Encerrada não tem tempo; reaberta conta do zero.
+        mgr.on_session_closed(acc.id, 4_000);
+        assert_eq!(mgr.session_opened_at(acc.id), None);
+        mgr.register_active_session(&acc, "Jogo Teste", 5_000);
+        assert_eq!(mgr.session_opened_at(acc.id), Some(5_000));
+        mgr.on_app_shutdown();
+        assert_eq!(mgr.session_opened_at(acc.id), None);
+        assert_eq!(mgr.session_opened_at(Uuid::new_v4()), None);
+    }
+
+    #[test]
+    fn session_time_labels_are_short_and_spoken_in_full() {
+        let cases: [(i64, &str, &str); 9] = [
+            (-5, "< 1 min", "sessão aberta há menos de 1 minuto"),
+            (59, "< 1 min", "sessão aberta há menos de 1 minuto"),
+            (60, "1 min", "sessão aberta há 1 minuto"),
+            (12 * 60 + 59, "12 min", "sessão aberta há 12 minutos"),
+            (3_600, "1 h 00", "sessão aberta há 1 hora"),
+            (
+                2 * 3_600 + 5 * 60,
+                "2 h 05",
+                "sessão aberta há 2 horas e 5 minutos",
+            ),
+            (
+                23 * 3_600 + 59 * 60,
+                "23 h 59",
+                "sessão aberta há 23 horas e 59 minutos",
+            ),
+            (86_400 + 60, "1 d 00", "sessão aberta há 1 dia"),
+            (
+                3 * 86_400 + 4 * 3_600,
+                "3 d 04",
+                "sessão aberta há 3 dias e 4 horas",
+            ),
+        ];
+        for (secs, short, spoken) in cases {
+            assert_eq!(format_session_elapsed(secs), short, "{secs} s");
+            assert_eq!(spoken_session_elapsed(secs), spoken, "{secs} s");
+        }
     }
 }

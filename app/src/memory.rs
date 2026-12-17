@@ -246,8 +246,9 @@ pub fn attribute(input: &SampleInput, footprint: impl Fn(i32) -> Option<u64>) ->
 
 /// Quando alguma leitura está à vista; fora disso, a amostragem periódica para.
 ///
-/// A barra lateral expandida mostra a RAM no rodapé, e a compacta na dica e no valor
-/// acessível das contas; a Grade mostra a RAM nos cabeçalhos. Em Foco com a barra oculta, ou
+/// A barra lateral expandida mostra a RAM e o tempo de sessão em cada conta e o total do app
+/// no rodapé; a compacta, na dica e no valor acessível das contas; a Grade, nos cabeçalhos.
+/// O tempo de sessão anda no ritmo destas amostras, então também para fora de vista. Em Foco com a barra oculta, ou
 /// com a janela fora da tela (oculta, minimizada ou coberta), não há leitura à vista.
 pub fn readings_in_view(
     window_on_screen: bool,
@@ -291,6 +292,11 @@ pub fn short_label(reading: Option<&TabMemory>) -> String {
         Some(TabMemory::Shared { bytes, .. }) => format!("RAM ⇄ {}", format_mib(*bytes)),
         _ => "RAM —".to_string(),
     }
+}
+
+/// Total medido do app no rodapé da barra lateral: `1.234 MiB`, ou `—` sem amostra.
+pub fn app_total_label(app: Option<&AppMemory>) -> String {
+    app.map_or_else(|| "—".to_string(), |app| format_mib(app.total_bytes))
 }
 
 /// Rótulo do cabeçalho do quadro, com espaço para escrever “compartilhada”.
@@ -631,6 +637,12 @@ mod tests {
         assert_eq!(format_mib(999 * MB), "999 MiB");
         assert_eq!(format_mib(1000 * MB), "1.000 MiB");
         assert_eq!(format_mib(1_234_567 * MB), "1.234.567 MiB");
+        let app = AppMemory {
+            total_bytes: 1234 * MB,
+            ..AppMemory::default()
+        };
+        assert_eq!(app_total_label(Some(&app)), "1.234 MiB");
+        assert_eq!(app_total_label(None), "—");
     }
 
     #[test]

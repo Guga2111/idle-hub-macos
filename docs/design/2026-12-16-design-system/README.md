@@ -1,7 +1,7 @@
 # Design system da janela principal — tokens no estilo Tailwind
 
 - **Data:** 16/12/2026
-- **Escopo (1ª de 4 tarefas):** tokens + janela principal (barra lateral, barra superior e molduras de Foco/Grade). Métricas novas na barra lateral, demais telas e painel lateral, e a versão 0.3.0 ficam para as tarefas seguintes.
+- **Escopo (1ª de 4 tarefas):** tokens + janela principal (barra lateral, barra superior e molduras de Foco/Grade). Métricas novas na barra lateral (feitas em [`2026-12-16-metricas-sidebar`](../2026-12-16-metricas-sidebar/README.md)), demais telas e painel lateral, e a versão 0.3.0 ficam para as tarefas seguintes.
 - **Código:** [`app/src/macos_app/theme.rs`](../../../app/src/macos_app/theme.rs) é a única fonte dos valores. Este documento é a referência legível. Se os dois divergirem, vale o código, e o documento deve ser corrigido.
 - **Base anterior:** a paleta e as métricas soltas da [especificação #273](../2026-12-15-foco-grade/especificacao.md). Para a janela principal, os valores abaixo substituem a seção de cores daquela especificação. A estrutura, os estados e a acessibilidade dela continuam valendo.
 
@@ -108,7 +108,7 @@ No claro, os indicadores de estado usam o passo 700 (e não o 500/600 de costume
 | Foco | `FOCUS_WIDTH` | 2 pt | `ring-2` | Anel de foco e anel do quadro selecionado |
 | Sombra | `SHADOW_SM` | y −1 pt, desfoque 2 pt; zinc-950/8 (claro), black/40 (escuro) | `shadow-sm` | Placa da conta selecionada, segmento ativo, botão “+” |
 
-Medidas de componentes também saem das escalas: controle `CONTROL_HEIGHT` = 7 × 4 = 28 pt, barra superior 44 pt, rodapé 56 pt, cabeçalho de grupo 32 pt, linha de conta 28 pt + 4 pt. As larguras da barra lateral (244/220/56 pt) já eram múltiplas de 4 e continuam iguais.
+Medidas de componentes também saem das escalas: controle `CONTROL_HEIGHT` = 7 × 4 = 28 pt, barra superior 44 pt, rodapé 56 pt, cabeçalho de grupo 32 pt, linha de conta 28 pt + 4 pt (40 pt com sessão ativa, para a 2ª linha de métricas). As larguras da barra lateral (244/220/56 pt) já eram múltiplas de 4 e continuam iguais.
 
 ## 4. Estados uniformes
 

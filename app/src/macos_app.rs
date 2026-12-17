@@ -4467,7 +4467,7 @@ impl AppDelegate {
         self.ivars()
             .recovery
             .borrow_mut()
-            .register_active_session(account, game_name);
+            .register_active_session(account, game_name, unix_now());
 
         if self.ivars().webviews.borrow().contains_key(&account.id) {
             return;
@@ -7625,6 +7625,15 @@ impl AppDelegate {
         self.sync_top_bar();
     }
 
+    /// `--no-activate-for-testing`: a suíte não pode tirar o foco de quem usa o Mac.
+    pub(super) fn no_activate_for_testing(&self) -> bool {
+        self.ivars()
+            .context
+            .borrow()
+            .as_ref()
+            .is_some_and(|ctx| ctx.config.no_activate_for_testing)
+    }
+
     fn apply_window_state(&self, state: WindowState) {
         let mtm = MainThreadMarker::from(self);
         let Some(window) = self.ivars().window.get() else {
@@ -7638,10 +7647,16 @@ impl AppDelegate {
                 }
                 self.ivars().window_state.set(state);
                 self.relayout_views();
-                window.makeKeyAndOrderFront(None);
-                let app = NSApplication::sharedApplication(mtm);
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
+                if self.no_activate_for_testing() {
+                    // Só suítes locais: mostra a janela sem ativar o app; o teclado e a janela da
+                    // frente continuam com quem está usando o Mac.
+                    window.orderFront(None);
+                } else {
+                    window.makeKeyAndOrderFront(None);
+                    let app = NSApplication::sharedApplication(mtm);
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                }
                 self.rebuild_status_menu();
                 self.focus_active_surface();
             }
@@ -8981,6 +8996,7 @@ impl AppDelegate {
         status["window_on_screen"] = json!(self.ivars().window.get().map(|w| w
             .occlusionState()
             .contains(objc2_app_kit::NSWindowOcclusionState::Visible)));
+        status["window_occlusion_ignored_for_testing"] = json!(self.no_activate_for_testing());
         // Área dos jogos (coordenadas dos quadros da Grade e das WebViews).
         status["grid_area"] = json!(self
             .ivars()
@@ -9007,6 +9023,8 @@ fn serialize_group_view(
         .map(|acc| {
             let wv = webviews.get(&acc.id);
             let health = recovery.health_snapshot(acc.id);
+            let opened_at = recovery.session_opened_at(acc.id);
+            let elapsed = opened_at.map(|at| (unix_now() - at).max(0));
             let (
                 has_webview,
                 webview_instance_id,
@@ -9063,6 +9081,10 @@ fn serialize_group_view(
                 "next_retry_delay_ms": health.next_retry_delay_ms,
                 "last_error": health.last_error,
                 "last_http_status": health.last_http_status,
+                "session_opened_at": opened_at,
+                "session_elapsed_secs": elapsed,
+                "session_label": elapsed.map(crate::recovery::format_session_elapsed),
+                "session_spoken": elapsed.map(crate::recovery::spoken_session_elapsed),
             })
         })
         .collect();
