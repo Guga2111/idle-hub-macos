@@ -11,6 +11,7 @@
 | --- | --- | --- |
 | **CI** (`.github/workflows/ci.yml`) | `push` na `main`, `pull_request`, `workflow_dispatch` | Verifica `server/` em `ubuntu-latest` com PostgreSQL 17 (`fmt`, `clippy`, `CI_REQUIRE_POSTGRES=1 cargo test`, `build`) e `app/` em `macos-15` Apple Silicon (`fmt`, `clippy`, `test`, `build --release`), empacota `Idle-Hub-<versão>-macos-arm64.dmg` em modo `--unsigned-local` (ad-hoc), monta/verifica o `.dmg` e publica o artefato + `.sha256` por 14 dias. |
 | **Release macOS DMG** (`.github/workflows/release-dmg.yml`) | Tag `v*` ou `workflow_dispatch` | Verifica `server/` (PostgreSQL 17) e `app/` (`macos-15` arm64), compila embutindo `IDLE_HUB_DEFAULT_URL` e `IDLE_HUB_GIT_SHA`, assina `Idle Hub.app` e o `.dmg` com **Developer ID Application** + **Hardened Runtime** + notarização Apple (`xcrun notarytool` + `xcrun stapler` + `spctl`) quando os secrets Apple estão configurados — ou em modo open-source *ad-hoc* + Hardened Runtime quando ausentes —, valida integridade/versão no `.dmg` montado e publica no **GitHub Releases** com notas de release (`docs/release/mvp-dmg.md`) e checksum `.sha256`. |
+| **Repetir por falta de runner macOS** (`.github/workflows/retry-macos-capacity.yml`) | `workflow_run` (`completed`) de **CI** e **Release macOS DMG** com `failure` ou `cancelled` | Quando o job `macos-15` foi cancelado só porque o GitHub não conseguiu runner hospedado, repete os jobs cancelados (`gh run rerun <id> --failed`) até 5 tentativas do run. Ver [seção 8](#8-nova-tentativa-automática-por-falta-de-runner-macos). |
 
 ---
 
@@ -259,4 +260,65 @@ Em um Mac Apple Silicon limpo (ou conta de usuário macOS nova sem credenciais/b
 - **`resource fork, Finder information, or similar detritus not allowed` no `codesign`:** `scripts/package-dmg.sh` já executa `xattr -cr` antes de assinar; se ocorrer localmente, confira se não há arquivos sincronizados pelo iCloud Drive dentro do worktree.
 - **Notarização rejeitada (`Invalid`):** o script imprime automaticamente `xcrun notarytool log <submission_id>`. As causas mais comuns são: ausência de `--timestamp`, ausência de `--options runtime`, ou uso de certificado *Apple Development* em vez de **Developer ID Application**.
 - **`spctl` falha no runner após notarizar:** confira se `xcrun stapler validate` passou tanto para `Idle Hub.app` quanto para o `.dmg` e se o certificado intermediário *Developer ID Certification Authority* está incluído no `.p12` ou instalado no sistema.
+- **Job macOS cancelado sem começar ("not acquired by Runner"):** falta de capacidade do GitHub, não erro de código; o workflow de nova tentativa cuida disso. Ver [seção 8](#8-nova-tentativa-automática-por-falta-de-runner-macos).
 - **Erro `errSecMissingEntitlement (-34018)` no Keychain:** nunca adicione `keychain-access-groups` a `app/entitlements.plist` sem um provisioning profile embutido; mantenha `app/entitlements.plist` conforme versionado.
+
+---
+
+## 8. Nova tentativa automática por falta de runner macOS
+
+### 8.1 Por que existe
+
+Os jobs em `macos-15` (GitHub-hosted, Apple Silicon) às vezes são cancelados **sem nunca começar**: o GitHub espera cerca de 15 minutos na fila e desiste. Não é falha de código, e rodar de novo só o job cancelado resolve quando a fila esvazia. Aconteceu duas vezes seguidas na release `v0.3.0` (run `50124460817`), na `v0.2.0` (run `49915354900`) e em vários runs do CI na `main` (por exemplo `50119845061`). Para não depender de alguém repetir à mão e sem runner próprio, o workflow `.github/workflows/retry-macos-capacity.yml` repete esses runs sozinho.
+
+### 8.2 Como identificar
+
+Na página do run, o job macOS aparece como **cancelado**, sem passos executados, com duas anotações:
+
+- `The job was not acquired by Runner of type hosted even after multiple attempts`
+- `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.`
+
+Só a primeira prova a falta de runner: o aviso `Due to capacity constraints` aparece em qualquer job macOS que ficou na fila, inclusive nos cancelados por `concurrency` (que trazem `Canceling since a higher priority waiting request ...`). O run como um todo costuma terminar com `failure`. Pela API, o job tem `conclusion: "cancelled"` e `runner_name: ""`. Para diagnosticar um run sem repetir nada:
+
+```sh
+scripts/macos-capacity-retry.sh decide <run_id> <run_attempt>
+```
+
+A última linha diz `decision=retry` (só falta de runner) ou `decision=skip` (qualquer outro motivo).
+
+### 8.3 Como funciona
+
+1. O workflow dispara em `workflow_run` (`completed`) de **CI** e **Release macOS DMG** e só roda quando a conclusão é `failure` ou `cancelled`.
+2. `scripts/macos-capacity-retry.sh run` lê os jobs da tentativa pela API e repete **somente** se:
+   - algum job está `cancelled`, com `runner_name` vazio e a anotação de falha `not acquired by Runner`; e
+   - todos os outros jobs terminaram em `success`, `skipped` ou `neutral`.
+
+   Falha de teste, build ou publicação, cancelamento manual, cancelamento por `concurrency` (job que já tinha começado ou que saiu da fila sem a anotação) e `timed_out` **não** são repetidos.
+3. Se for falta de runner e o run ainda estiver na mesma tentativa, espera 5 minutos, chama `gh run rerun <run_id> --failed` (repete o job cancelado e os que dependem dele, como a publicação da release), acompanha a nova tentativa até terminar e decide de novo.
+4. **Limite:** 5 tentativas do run (a original e até 4 repetições). Ao atingir o limite, o job do workflow termina com erro, deixa uma anotação `Sem runner macOS após 5 tentativas` (para a release: "a release vX.Y.Z NÃO foi publicada") e escreve no resumo do job o comando para rodar à mão. O GitHub avisa o dono por e-mail como em qualquer workflow com falha.
+5. Se alguém repetir o run à mão durante a espera, o workflow percebe que a tentativa mudou e não repete de novo. Execuções para o mesmo run ficam no grupo de `concurrency` `retry-macos-capacity-<run_id>` e não se sobrepõem.
+
+O laço fica dentro de um único job porque um rerun feito com o `GITHUB_TOKEN` pode não disparar um novo `workflow_run`. Se disparar, a nova execução espera a anterior (mesmo grupo de `concurrency`) e sai sem repetir quando vê que a tentativa já mudou. O job tem `timeout-minutes: 355`, o bastante para 4 ciclos de espera, fila e build da release.
+
+### 8.4 Segurança e permissões
+
+- Permissões do `GITHUB_TOKEN`: só `actions: write` (para o rerun) e `contents: read`. Nenhum segredo é usado.
+- `workflow_run` roda no contexto da `main`: o checkout é o da `main` (com `persist-credentials: false`), nunca o head do run original, então nenhum código do run repetido é executado neste workflow.
+- **PRs de fork:** o CI de um PR de fork também é repetido. É seguro porque o rerun só reexecuta o mesmo run, com o mesmo commit e as mesmas permissões que o GitHub já deu a ele (incluindo a aprovação exigida para contribuidores novos); o workflow de nova tentativa não lê nem executa nada do fork.
+
+### 8.5 Limitações
+
+- `workflow_run` só usa a versão do workflow que está na branch padrão: ele só passa a agir **depois do merge na `main`**. Runs anteriores ao merge não são repetidos automaticamente.
+- Se a fila do GitHub continuar sem capacidade por mais de 5 tentativas, a release ou o CI ficam sem `.dmg` até alguém repetir à mão.
+
+### 8.6 Como rodar à mão
+
+Quando a fila esvaziar (ou depois do limite automático):
+
+```sh
+gh run list --workflow "Release macOS DMG" --limit 5   # ou --workflow CI
+gh run rerun <run_id> --failed
+gh run watch <run_id>
+```
+
+Pela interface: **Actions → run → Re-run jobs → Re-run failed jobs**.

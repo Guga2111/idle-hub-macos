@@ -1,0 +1,51 @@
+name: Repetir por falta de runner macOS
+
+# Repete só os jobs cancelados quando o GitHub não conseguiu runner macOS arm64
+# hospedado (anotação "not acquired by Runner"). A decisão e o
+# laço de tentativas ficam em scripts/macos-capacity-retry.sh; ver a seção 8 de
+# docs/runbooks/release-dmg.md.
+#
+# `workflow_run` só vale para a versão deste arquivo na branch padrão (main):
+# o workflow passa a agir depois do merge.
+on:
+  workflow_run:
+    workflows: ["CI", "Release macOS DMG"]
+    types: [completed]
+
+# Uma execução por run original; outra que chegar para o mesmo run espera e,
+# ao começar, vê que a tentativa já mudou e sai sem repetir.
+concurrency:
+  group: retry-macos-capacity-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  retry:
+    name: Repetir jobs sem runner macOS
+    if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}
+    runs-on: ubuntu-latest
+    # Até 4 repetições; cada uma espera 5 min e acompanha o run até terminar.
+    timeout-minutes: 355
+    steps:
+      # Em `workflow_run` o checkout padrão é o da main (github.sha), nunca o
+      # head do run original, que pode vir de um fork: nenhum código do run
+      # repetido é executado aqui.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Decidir e repetir
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: scripts/macos-capacity-retry.sh run "$RUN_ID" "$RUN_ATTEMPT"

@@ -86,6 +86,7 @@ jobs:
         run: |
           bash -n scripts/deploy.sh
           bash -n scripts/package-dmg.sh
+          bash -n scripts/macos-capacity-retry.sh
           docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config -q
 
       - name: Salvar cache do Cargo (server/)
