@@ -62,6 +62,8 @@ class Hub(IdleHub):
             "--scheduling-policy", "none",
             "--window-state", "visible",
             "--capture-browser-url-for-testing",
+            # Nome fixo no vínculo: a captura não mostra o nome real deste Mac.
+            "--device-name", "Mac de teste",
         ]
         if not self.activation:
             args.append("--skip-activation-for-testing")

@@ -220,9 +220,22 @@ O painel de lives e TopIdle (`⌘⌥L`) tem uma **divisória arrastável** à es
 
 Geradas com [`../2026-12-17-telas-painel/ferramentas/capturar.py`](../2026-12-17-telas-painel/ferramentas/capturar.py): `antes/` com o release do `main` `5988529`, `depois/` com este branch. Estado isolado como na seção 6. O catálogo vem de um serviço local (`server/assets/catalog.json`), sem rede. O vínculo roda sem `--skip-activation-for-testing`, com hub inalcançável. A página do canal é a Twitch pública, sem login. O app roda com `--no-activate-for-testing`, e a captura (`screencapture -l`) não ativa a janela.
 
-**Pendentes:** a tela do Mac estava bloqueada quando esta seção foi escrita, e `screencapture -l` não captura janelas com a sessão bloqueada. As capturas entram num commit seguinte deste PR, em `docs/design/2026-12-17-telas-painel/antes/` e `depois/`, nos temas claro e escuro. Os estados são: vínculo, Nova aba (vazia e com erro), Histórico (vazio e com sessões), Catálogo (com a lista e indisponível), cofre, painel vazio na janela padrão e página do canal na largura padrão.
+O vínculo usa `--device-name "Mac de teste"`, para não mostrar o nome real do Mac. Antes, o painel lateral ocupava 40% da área (398 pt na janela padrão, 553 pt na de 1440 pt), sem ajuste: a Twitch mostrava só o chat ou só o vídeo. Depois, na janela padrão ele cede para 635 pt e, na janela de 1440 pt, abre com os 920 pt padrão, com o vídeo ao lado do chat.
 
-Para gerar (o sistema em Dark Aqua; o claro é forçado só no app):
+| Estado | Antes (claro) | Depois (claro) | Antes (escuro) | Depois (escuro) |
+| --- | --- | --- | --- | --- |
+| Vínculo do Mac (primeiro uso, hub inalcançável) | [png](../2026-12-17-telas-painel/antes/claro-vinculo.png) | [png](../2026-12-17-telas-painel/depois/claro-vinculo.png) | [png](../2026-12-17-telas-painel/antes/escuro-vinculo.png) | [png](../2026-12-17-telas-painel/depois/escuro-vinculo.png) |
+| Nova aba | [png](../2026-12-17-telas-painel/antes/claro-nova-aba.png) | [png](../2026-12-17-telas-painel/depois/claro-nova-aba.png) | [png](../2026-12-17-telas-painel/antes/escuro-nova-aba.png) | [png](../2026-12-17-telas-painel/depois/escuro-nova-aba.png) |
+| Nova aba com aviso de erro (URL HTTP) | [png](../2026-12-17-telas-painel/antes/claro-nova-aba-erro.png) | [png](../2026-12-17-telas-painel/depois/claro-nova-aba-erro.png) | [png](../2026-12-17-telas-painel/antes/escuro-nova-aba-erro.png) | [png](../2026-12-17-telas-painel/depois/escuro-nova-aba-erro.png) |
+| Histórico sem contas | [png](../2026-12-17-telas-painel/antes/claro-historico-vazio.png) | [png](../2026-12-17-telas-painel/depois/claro-historico-vazio.png) | [png](../2026-12-17-telas-painel/antes/escuro-historico-vazio.png) | [png](../2026-12-17-telas-painel/depois/escuro-historico-vazio.png) |
+| Histórico com duas sessões | [png](../2026-12-17-telas-painel/antes/claro-historico.png) | [png](../2026-12-17-telas-painel/depois/claro-historico.png) | [png](../2026-12-17-telas-painel/antes/escuro-historico.png) | [png](../2026-12-17-telas-painel/depois/escuro-historico.png) |
+| Catálogo | [png](../2026-12-17-telas-painel/antes/claro-catalogo.png) | [png](../2026-12-17-telas-painel/depois/claro-catalogo.png) | [png](../2026-12-17-telas-painel/antes/escuro-catalogo.png) | [png](../2026-12-17-telas-painel/depois/escuro-catalogo.png) |
+| Catálogo indisponível (503, lista salva) | [png](../2026-12-17-telas-painel/antes/claro-catalogo-indisponivel.png) | [png](../2026-12-17-telas-painel/depois/claro-catalogo-indisponivel.png) | [png](../2026-12-17-telas-painel/antes/escuro-catalogo-indisponivel.png) | [png](../2026-12-17-telas-painel/depois/escuro-catalogo-indisponivel.png) |
+| Cofre de login | [png](../2026-12-17-telas-painel/antes/claro-cofre.png) | [png](../2026-12-17-telas-painel/depois/claro-cofre.png) | [png](../2026-12-17-telas-painel/antes/escuro-cofre.png) | [png](../2026-12-17-telas-painel/depois/escuro-cofre.png) |
+| Painel lateral na janela padrão (1240 pt) | [png](../2026-12-17-telas-painel/antes/claro-painel-vazio.png) | [png](../2026-12-17-telas-painel/depois/claro-painel-vazio.png) | [png](../2026-12-17-telas-painel/antes/escuro-painel-vazio.png) | [png](../2026-12-17-telas-painel/depois/escuro-painel-vazio.png) |
+| Página do canal da Twitch (janela 1440 pt, barra compacta) | [png](../2026-12-17-telas-painel/antes/claro-painel-canal.png) | [png](../2026-12-17-telas-painel/depois/claro-painel-canal.png) | [png](../2026-12-17-telas-painel/antes/escuro-painel-canal.png) | [png](../2026-12-17-telas-painel/depois/escuro-painel-canal.png) |
+
+Para regerar (o sistema em Dark Aqua; o claro é forçado só no app):
 
 ```sh
 cd app && cargo build --release --locked && cd ..

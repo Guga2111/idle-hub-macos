@@ -84,4 +84,4 @@ Por regra desta task, nada roubou o foco da tela do dono: todos os lançamentos 
 
 ## 6. Capturas
 
-**Pendentes.** A tela do Mac ficou bloqueada (`CGSSessionScreenIsLocked = true`), e `screencapture -l` falha com “could not create image from window”. As capturas antes/depois entram num commit seguinte deste PR. A ferramenta e o comando estão na seção 10 do [README do design system](../design/2026-12-16-design-system/README.md#10-capturas-das-telas-antes-e-depois). Ela roda com `--no-activate-for-testing` e não ativa a janela.
+Geradas com a tela desbloqueada, sem ativar o app (`--no-activate-for-testing`, `screencapture -l`), em claro e escuro: 10 estados × 2 temas em `docs/design/2026-12-17-telas-painel/antes/` (release do `main` `5988529`) e `depois/` (este branch). A tabela está na seção 10 do [README do design system](../design/2026-12-16-design-system/README.md#10-capturas-das-telas-antes-e-depois). O domínio `com.idlehub.macos` foi apagado ao fim, e os perfis WebKit das capturas também.
