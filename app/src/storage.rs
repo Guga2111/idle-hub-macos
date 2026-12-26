@@ -44,6 +44,7 @@ const AUTO_OPTIMIZE_RAM_HOURS_KEY: &str = "auto_optimize_ram_hours";
 const VOTE_REMINDER_ENABLED_KEY: &str = "vote_reminder_enabled";
 const POKEAFK_ALERT_PREFS_KEY: &str = "pokeafk_alert_prefs";
 const LIVE_QUEUE_KEY: &str = "live_queue";
+const MONITOR_PINNED_KEY: &str = "hunt_monitor_pinned";
 const LAST_UPDATE_CHECK_AT_KEY: &str = "last_update_check_at";
 const DISMISSED_UPDATE_VERSION_KEY: &str = "dismissed_update_version";
 const POKEAFK_DIAGNOSTIC_ENABLED_KEY: &str = "pokeafk_diagnostic_enabled";
@@ -1057,6 +1058,15 @@ impl HubStorage {
 
     pub fn save_live_queue_json(&mut self, json: &str) -> Result<(), HubError> {
         self.save_state_text(LIVE_QUEUE_KEY, json)
+    }
+
+    /// Monitor de caçadas acima das outras janelas.
+    pub fn monitor_pinned(&self) -> Result<bool, HubError> {
+        Ok(self.load_state_text(MONITOR_PINNED_KEY)?.as_deref() == Some("1"))
+    }
+
+    pub fn set_monitor_pinned(&mut self, pinned: bool) -> Result<(), HubError> {
+        self.save_state_text(MONITOR_PINNED_KEY, if pinned { "1" } else { "0" })
     }
 
     fn load_state_text(&self, key: &str) -> Result<Option<String>, HubError> {

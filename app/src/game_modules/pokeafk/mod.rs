@@ -9,6 +9,7 @@ pub mod analyzer;
 pub mod bridge;
 pub mod engine;
 pub mod models;
+pub mod monitor;
 pub mod radar;
 pub mod species_catalog;
 pub mod types_chart;

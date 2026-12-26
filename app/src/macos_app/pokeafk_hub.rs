@@ -51,6 +51,7 @@ use crate::game_modules::pokeafk::models::{
     NewDiagnosticSample, NewEncounterRecord, NewRadarHit, NewXpSnapshot, PokeAfkDockMode,
     RadarRule,
 };
+use crate::game_modules::pokeafk::monitor::parse_monitor_reading;
 use crate::game_modules::pokeafk::radar::{evaluate_listings, format_listing_price};
 use crate::game_modules::pokeafk::species_catalog::{
     all_known_move_names, all_species, lookup_move_spec, MoveCategory, MoveSpec,
@@ -157,7 +158,7 @@ define_class!(
 );
 
 impl PokeAfkUiMessageHandler {
-    fn new(mtm: MainThreadMarker, owner: &AppDelegate) -> Retained<Self> {
+    pub(super) fn new(mtm: MainThreadMarker, owner: &AppDelegate) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(PokeAfkUiMessageHandlerIvars {
             owner: Weak::new(owner),
         });
@@ -334,8 +335,10 @@ impl AppDelegate {
             if self.is_pokeafk_hub_open() {
                 self.close_pokeafk_hub();
             }
+            self.close_hunt_monitor();
             self.teardown_pokeafk_engine();
         } else {
+            self.push_hunt_monitor();
             self.ensure_pokeafk_engine_loaded(false);
             if self.is_pokeafk_hub_open() {
                 self.push_pokeafk_ui_state();
@@ -365,21 +368,26 @@ impl AppDelegate {
         }
     }
 
+    /// Tema atual para as páginas embarcadas da Central e do Monitor.
+    pub(super) fn web_theme_json(&self) -> Value {
+        json!({
+            "dark": self.is_dark_appearance(),
+            "highContrast": theme::increased_contrast(),
+            "designTheme": self.current_app_settings().design_theme.as_str(),
+        })
+    }
+
     pub(super) fn sync_pokeafk_theme(&self) {
+        self.sync_hunt_monitor_theme();
         let Some(ctrl) = self.ivars().pokeafk_hub.get() else {
             return;
         };
         if !ctrl.web_ready.get() {
             return;
         }
-        let dark = self.is_dark_appearance();
-        let high_contrast = theme::increased_contrast();
-        let design_theme = self.current_app_settings().design_theme.as_str();
         let js = format!(
-            "window.pokeAfkHub && window.pokeAfkHub.setTheme({{dark:{},highContrast:{},designTheme:\"{}\"}});",
-            if dark { "true" } else { "false" },
-            if high_contrast { "true" } else { "false" },
-            design_theme
+            "window.pokeAfkHub && window.pokeAfkHub.setTheme({});",
+            self.web_theme_json()
         );
         evaluate_in_page_world(&ctrl.webview, &js);
     }
@@ -729,6 +737,11 @@ impl AppDelegate {
             .and_then(|k| module_for_group_key(&k))
             == Some(GameModuleId::PokeAfk);
         if !is_pokeafk {
+            return;
+        }
+
+        if let Some(reading) = parse_monitor_reading(raw_body) {
+            self.record_monitor_reading(account_id, reading);
             return;
         }
 
@@ -1172,6 +1185,9 @@ impl AppDelegate {
                 }
                 self.sync_pokeafk_theme();
                 self.push_pokeafk_ui_state();
+            }
+            monitor if monitor.starts_with("monitor_") => {
+                self.handle_hunt_monitor_action(monitor, &payload);
             }
             live if live.starts_with("live_") => {
                 if let Err(message) = self.handle_live_queue_action(live, &payload) {

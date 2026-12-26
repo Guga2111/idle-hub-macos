@@ -147,6 +147,7 @@ pub(super) struct TopBarControls {
     subtitle_label: Retained<NSTextField>,
     pub(super) account_picker: Retained<theme::Button>,
     pub(super) pokeafk_button: Retained<theme::Button>,
+    pub(super) monitor_button: Retained<theme::Button>,
     pub(super) update_button: Retained<theme::Button>,
     /// Voto da conta em foco no TopIdle: espera restante ou "Votar".
     pub(super) vote_button: Retained<theme::Button>,
@@ -486,6 +487,28 @@ impl AppDelegate {
         pokeafk_button.setHidden(true);
         bar.addSubview(&pokeafk_button);
 
+        let monitor_button = self.make_button(
+            mtm,
+            "Monitor",
+            NSRect::ZERO,
+            ButtonStyle::Toggle,
+            sel!(toggleHuntMonitor:),
+            -1,
+        );
+        monitor_button.set_themed_font(TEXT_XS, Weight::Semibold);
+        monitor_button.setToolTip(Some(ns_string!(
+            "Abrir o monitor de caçadas em janela separada: o que fazer em cada conta (⌥⌘M)"
+        )));
+        monitor_button.set_symbol(
+            "list.bullet.rectangle",
+            "Monitor de caçadas",
+            TEXT_XS,
+            unsafe { NSFontWeightRegular },
+        );
+        monitor_button.setAccessibilityHelp(Some(ns_string!("Comando Opção M")));
+        monitor_button.setHidden(true);
+        bar.addSubview(&monitor_button);
+
         let update_button = self.make_button(
             mtm,
             "Nova versão",
@@ -639,6 +662,7 @@ impl AppDelegate {
             subtitle_label,
             account_picker,
             pokeafk_button,
+            monitor_button,
             update_button,
             vote_button,
             mode_control,
@@ -1054,14 +1078,30 @@ impl AppDelegate {
                 .setFrame(rect(right, control_y, mode_w, size));
             right -= TOP_BAR_GAP;
             let title_x = TOP_BAR_PADDING_X + size + TOP_BAR_GAP;
-            if !tb.pokeafk_button.isHidden() {
-                let pk_w =
-                    (tb.pokeafk_button.fittingSize().width.ceil() + SPACE_4).clamp(72.0, 108.0);
-                right -= pk_w;
-                tb.pokeafk_button.setFrame(rect(
+            for button in [&tb.monitor_button, &tb.pokeafk_button] {
+                if button.isHidden() {
+                    continue;
+                }
+                let full_width =
+                    |b: &theme::Button| (b.fittingSize().width.ceil() + SPACE_4).clamp(72.0, 108.0);
+                let mut width = full_width(button);
+                if std::ptr::eq(button, &tb.monitor_button) {
+                    // Como a pill de voto: sem espaço para o título da conta, fica só o ícone.
+                    button.setTitle(ns_string!("Monitor"));
+                    button.setImagePosition(NSCellImagePosition::ImageLeft);
+                    width = full_width(button);
+                    let others = full_width(&tb.pokeafk_button) + size + 3.0 * TOP_BAR_GAP;
+                    if right - width - others - title_x < VOTE_PILL_MIN_TITLE {
+                        button.setTitle(ns_string!(""));
+                        button.setImagePosition(NSCellImagePosition::ImageOnly);
+                        width = size;
+                    }
+                }
+                right -= width;
+                button.setFrame(rect(
                     right,
                     centered(0.0, TOP_BAR_HEIGHT, 24.0),
-                    pk_w,
+                    width,
                     24.0,
                 ));
                 right -= TOP_BAR_GAP;
@@ -2955,6 +2995,9 @@ impl AppDelegate {
         tb.pokeafk_button.setHidden(!has_pokeafk);
         tb.pokeafk_button
             .set_panel_state(self.is_pokeafk_hub_open(), 0);
+        tb.monitor_button.setHidden(!has_pokeafk);
+        tb.monitor_button
+            .set_panel_state(self.is_hunt_monitor_open(), 0);
 
         let available_update = self.visible_update_info();
         let was_hidden = tb.update_button.isHidden();
@@ -3065,6 +3108,7 @@ impl AppDelegate {
         }
         if !tb.pokeafk_button.isHidden() {
             chain.push(as_view(&tb.pokeafk_button));
+            chain.push(as_view(&tb.monitor_button));
         }
         if !tb.vote_button.isHidden() {
             chain.push(as_view(&tb.vote_button));
@@ -3114,6 +3158,7 @@ impl AppDelegate {
                 ("top_bar_sidebar_button", &*tb.sidebar_button as &NSView),
                 ("top_bar_account_picker", &tb.account_picker),
                 ("top_bar_pokeafk_button", &tb.pokeafk_button),
+                ("top_bar_monitor_button", &tb.monitor_button),
                 ("top_bar_mode_control", &tb.mode_control),
                 ("top_bar_update_button", &tb.update_button),
                 ("top_bar_vote_button", &tb.vote_button),

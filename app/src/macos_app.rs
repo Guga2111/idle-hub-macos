@@ -101,6 +101,8 @@ use crate::url_policy::{
 
 #[path = "macos_app/grid.rs"]
 mod grid;
+#[path = "macos_app/hunt_monitor.rs"]
+mod hunt_monitor;
 #[path = "macos_app/live_queue.rs"]
 mod live_queue;
 #[path = "macos_app/panel_divider.rs"]
@@ -654,6 +656,7 @@ struct MenuControls {
     catalog_item: Retained<NSMenuItem>,
     live_item: Retained<NSMenuItem>,
     pokeafk_item: Retained<NSMenuItem>,
+    hunt_monitor_item: Retained<NSMenuItem>,
     settings_item: Retained<NSMenuItem>,
     sync_controls_item: Retained<NSMenuItem>,
     sidebar_toggle_item: Retained<NSMenuItem>,
@@ -1144,6 +1147,8 @@ struct AppDelegateIvars {
     /// Última checagem dos votos: o fim da espera avisa quando cai entre duas checagens.
     last_vote_check_at: Cell<i64>,
     live_queue_runtime: RefCell<live_queue::LiveQueueRuntime>,
+    hunt_monitor: RefCell<Option<hunt_monitor::HuntMonitorWindow>>,
+    monitor_readings: RefCell<HashMap<Uuid, hunt_monitor::AccountReading>>,
     /// Conta exibida no cofre de login.
     login_account_id: Cell<Option<Uuid>>,
     login_feedback: RefCell<Option<LoginFeedback>>,
@@ -2098,6 +2103,10 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleHuntMonitor:))]
+        fn action_toggle_hunt_monitor(&self, _sender: Option<&AnyObject>) {
+            self.toggle_hunt_monitor();
+        }
 
         #[unsafe(method(togglePokeAfkHub:))]
         fn action_toggle_pokeafk_hub(&self, _sender: Option<&AnyObject>) {
@@ -2582,6 +2591,8 @@ impl AppDelegate {
             last_heartbeat_ok_at: RefCell::new(HashMap::new()),
             last_vote_check_at: Cell::new(unix_now()),
             live_queue_runtime: RefCell::default(),
+            hunt_monitor: RefCell::default(),
+            monitor_readings: RefCell::default(),
             login_account_id: Cell::new(None),
             login_feedback: RefCell::new(None),
             login_password_revealed: Cell::new(false),
@@ -2991,6 +3002,15 @@ impl AppDelegate {
         );
         view_menu.addItem(&pokeafk_item);
 
+        let hunt_monitor_item = self.make_menu_item(
+            mtm,
+            "Monitor de caçadas",
+            sel!(toggleHuntMonitor:),
+            "m",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            Some(self),
+        );
+        view_menu.addItem(&hunt_monitor_item);
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let sidebar_toggle_item = self.make_menu_item(
@@ -3116,6 +3136,7 @@ impl AppDelegate {
             catalog_item,
             live_item,
             pokeafk_item,
+            hunt_monitor_item,
             settings_item,
             sync_controls_item,
             sidebar_toggle_item,
@@ -5989,6 +6010,7 @@ impl AppDelegate {
             .deactivate("Encerrando o Idle Hub.");
         self.close_update_sheet();
         self.reattach_all_popout_windows();
+        self.close_hunt_monitor();
         self.release_panel_webview();
         self.teardown_pokeafk_engine();
         self.teardown_pokeafk_hub();
@@ -8760,6 +8782,14 @@ impl AppDelegate {
         if let Some(menus) = self.ivars().menu_controls.get() {
             let has_pokeafk = self.has_pokeafk_accounts();
             menus.pokeafk_item.setHidden(!has_pokeafk);
+            menus.hunt_monitor_item.setHidden(!has_pokeafk);
+            menus
+                .hunt_monitor_item
+                .setState(if self.is_hunt_monitor_open() {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
             menus.pokeafk_item.setState(if self.is_pokeafk_hub_open() {
                 NSControlStateValueOn
             } else {
@@ -11074,6 +11104,7 @@ impl AppDelegate {
         self.maybe_auto_optimize_heavy_tabs(now);
         self.check_vote_reminders(now);
         self.refresh_live_status(false);
+        self.push_hunt_monitor();
 
         let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
         let script = ns_string!("\"ok\"");

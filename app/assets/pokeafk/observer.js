@@ -497,9 +497,101 @@
     return { party: party, pc: pc, pcComplete: total !== null && total === pc.length };
   }
 
-  
+  // O resumo "Enquanto você estava fora" (.aw-pane) usa a mesma classe do Analisador.
+  var ANALYZER_PANE = ".ha-pane:not(.aw-pane)";
+
+  function titleOf(root, selector) {
+    var el = root.querySelector(selector);
+    return el ? el.getAttribute("title") || "" : "";
+  }
+
+  function signedNumber(text) {
+    var value = parsePtNumber(text);
+    return value !== null && /[-\u2212]/.test(text) ? -value : value;
+  }
+
+  function readAnalyzerSession() {
+    var pane = document.querySelector(ANALYZER_PANE);
+    if (!pane || pane.hidden || !pane.querySelector(".ha-overview")) return null;
+    var shiny = titleOf(pane, ".ha-shiny").match(/([\d.]+)\s+vistos?\s*·\s*([\d.]+)?/);
+    return {
+      elapsed: textOf(pane, "[data-ha-clock]") || null,
+      net: signedNumber(titleOf(pane, ".ha-profit-main strong")),
+      netPerHour: signedNumber(titleOf(pane, ".ha-profit-rate")),
+      trainerXp: parsePtNumber(titleOf(pane, "[data-ha-xp='trainer'] .ha-xp-main strong")),
+      trainerXpPerHour: parsePtNumber(textOf(pane, "[data-ha-xp='trainer'] .ha-xp-rate b")),
+      monXp: parsePtNumber(titleOf(pane, "[data-ha-xp='mon'] .ha-xp-main strong")),
+      monXpPerHour: parsePtNumber(textOf(pane, "[data-ha-xp='mon'] .ha-xp-rate b")),
+      kills: parsePtNumber(titleOf(pane, ".ha-kills")),
+      catches: parsePtNumber(titleOf(pane, ".ha-catches")),
+      shiniesSeen: shiny ? parsePtNumber(shiny[1]) : null,
+      shiniesCaught: shiny && shiny[2] ? parsePtNumber(shiny[2]) : null
+    };
+  }
+
+  // Leitura do Monitor de caçadas: só o que está na tela, sem tocar no jogo.
+  function readMonitor() {
+    var hud = document.querySelector(".hud.world-hud");
+    var lost = document.querySelector(".sess-win[data-kind]");
+    var hunt = document.querySelector(".hud-quick .hud-act.hunt");
+    if (hunt && hunt.hidden) hunt = null;
+    var canReturn = Boolean(hunt && hunt.classList.contains("back"));
+    var session = readAnalyzerSession();
+    var place = session ? textOf(document.querySelector(ANALYZER_PANE), ".ha-where") : "";
+    if (canReturn) place = (hunt.title || "").replace(/^Voltar para\s+/i, "") || place;
+
+    var lead = null;
+    var active = document.querySelector(".hud-active-button");
+    if (active && active.getAttribute("data-act") !== "guildWar") {
+      var spans = active.querySelectorAll(".hud-mon-name > span");
+      var name = spans.length ? (spans[0].textContent || "").replace(/[★☆]/g, "").trim() : "";
+      var level = spans.length > 1 ? (spans[1].textContent || "").match(/\d{1,4}/) : null;
+      var xp = active.querySelector(".hud-xp-line");
+      var max = xp ? Number(xp.getAttribute("aria-valuemax")) : 0;
+      if (name) {
+        lead = {
+          name: name,
+          level: level ? parseInt(level[0], 10) : null,
+          shiny: Boolean(active.querySelector(".hud-mon-name > span:first-child > span.red")),
+          xpPercent: max > 0 ? (Number(xp.getAttribute("aria-valuenow")) / max) * 100 : null
+        };
+      }
+    }
+    return {
+      inGame: Boolean(hud),
+      disconnected: lost ? lost.getAttribute("data-kind") : null,
+      hunting: hunt ? hunt.classList.contains("on") : null,
+      canReturn: canReturn,
+      place: place || null,
+      fainted: document.querySelectorAll(".hud-party-slot.fainted[data-uid]").length,
+      lead: lead,
+      session: session
+    };
+  }
+
+  var lastMonitorDigest = "";
+  var lastMonitorAt = 0;
+  // Roda também com a aba oculta: o monitor existe para as contas que não estão à vista. Repete a
+  // leitura igual a cada 30 s para o app saber que a conta continua respondendo.
+  function reportMonitor() {
+    try {
+      var digest = JSON.stringify(readMonitor());
+      var now = Date.now();
+      if (digest === lastMonitorDigest && now - lastMonitorAt < 30000) return;
+      lastMonitorDigest = digest;
+      lastMonitorAt = now;
+      postToNative({
+        transport: "dom",
+        url: window.location.href,
+        event: "monitor",
+        payload: digest,
+        capturedAt: Math.floor(now / 1000)
+      });
+    } catch (_err) {}
+  }
+
   function readAnalyzerPane() {
-    var pane = document.querySelector(".ha-pane");
+    var pane = document.querySelector(ANALYZER_PANE);
     // Fechado, o painel continua no DOM com os números da última abertura.
     if (!pane || pane.hidden) return null;
     if (!pane.querySelector(".ha-state.on")) return null;
@@ -673,7 +765,8 @@
     inspectDomPassively(false);
   }, 4000);
 
-  
+  setInterval(reportMonitor, 5000);
+
   if (document.readyState === "complete") {
     startDomObserver();
     setTimeout(function () { inspectDomPassively(true); }, 1200);

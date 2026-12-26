@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+<title>Monitor de caçadas</title>
+<style>/*__POKEAFK_HUB_CSS__*/</style>
+<style>
+  html, body { height: auto; min-height: 100%; overflow: auto; }
+  body { padding: 12px; font-variant-numeric: tabular-nums; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .top h1 { margin: 0; font-size: 13px; }
+  .totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 10px; margin: 12px 0 6px; }
+  .totals dt { font-size: 11px; color: var(--text-tertiary); }
+  .totals dd { margin: 2px 0 0; font-size: 15px; font-weight: 700; }
+  .totals small { display: block; font-size: 11px; font-weight: 400; color: var(--text-secondary); }
+  .note { margin: 0 0 12px; font-size: 11px; color: var(--text-tertiary); }
+  .account { margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+  .account header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .account h2 { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+  .account .clock { margin-left: auto; font-size: 11px; color: var(--text-tertiary); }
+  .account p { margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+  .account p strong { color: var(--text-primary); }
+  .gain { color: var(--success); font-weight: 600; }
+  .loss { color: var(--danger); font-weight: 600; }
+  .xp { height: 3px; margin-top: 6px; border-radius: 2px; background: var(--surface-inset); overflow: hidden; }
+  .xp i { display: block; height: 100%; background: var(--accent); }
+  .tasks { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
+  .tasks button { width: 100%; padding: 6px 8px; text-align: left; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; color: var(--text-primary); background: var(--surface-raised); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .tasks button:hover { background: var(--hover); }
+  .tasks button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tasks .urgent { color: var(--warning); background: var(--warning-soft); border-color: var(--warning-border); }
+  .done { color: var(--success) !important; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1 id="summary" aria-live="polite">Monitor de caçadas</h1>
+    <button id="pin" class="btn btn-ghost btn-sm" type="button" aria-pressed="false">Fixar no topo</button>
+  </div>
+  <dl id="totals" class="totals"></dl>
+  <p id="note" class="note"></p>
+  <main id="accounts"></main>
+<script>
+(function () {
+  "use strict";
+  var last = "";
+  function send(action, payload) {
+    window.webkit.messageHandlers.idleHubPokeAfkUi.postMessage(JSON.stringify({ action: action, payload: payload || {} }));
+  }
+  function esc(v) {
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; });
+  }
+  function num(v) {
+    var a = Math.abs(v), units = [[1e9, " bi"], [1e6, " mi"], [1e3, " mil"]];
+    for (var i = 0; i < units.length; i++) {
+      if (a >= units[i][0]) return (v / units[i][0]).toLocaleString("pt-BR", { maximumFractionDigits: 1 }) + units[i][1];
+    }
+    return Math.round(v).toLocaleString("pt-BR");
+  }
+  function signed(v) { return (v > 0 ? "+" : v < 0 ? "−" : "") + num(Math.abs(v)); }
+  function money(v) { return (v > 0 ? "+" : v < 0 ? "−" : "") + "₽" + num(Math.abs(v)); }
+  function has(v) { return typeof v === "number"; }
+  function age(secs) { return secs < 3600 ? Math.max(1, Math.round(secs / 60)) + " min" : Math.round(secs / 3600) + " h"; }
+
+  function total(label, value, detail) {
+    return "<div><dt>" + label + "</dt><dd>" + value + "<small>" + detail + "</small></dd></div>";
+  }
+
+  function card(a) {
+    var r = a.reading || {}, s = r.session, live = a.state === "hunting" || a.state === "paused" || a.state === "in_game";
+    var tone = a.state === "hunting" ? "badge-capture" : a.state === "in_game" ? "badge-accent" : "badge-neutral";
+    var html = '<section class="account"><header><h2>' + esc(a.name) + '</h2><span class="badge ' + tone + '">' + esc(a.state_label) + "</span>" +
+      (live && s && s.elapsed ? '<span class="clock" title="Tempo da sessão">' + esc(s.elapsed) + "</span>" : "") + "</header>";
+    if (live && r.lead) {
+      html += "<p><strong>" + esc(r.lead.name) + (r.lead.shiny ? " ★" : "") + "</strong>" + (r.lead.level ? " Nv. " + r.lead.level : "") +
+        (has(r.lead.xp_percent) ? " · " + Math.floor(r.lead.xp_percent) + "%" : "") + (r.place ? " · " + esc(r.place) : "") + "</p>";
+      if (has(r.lead.xp_percent)) html += '<div class="xp"><i style="width:' + Math.min(100, Math.max(0, r.lead.xp_percent)) + '%"></i></div>';
+    }
+    if (s) {
+      var parts = [];
+      if (has(s.net)) parts.push('<span class="' + (s.net < 0 ? "loss" : "gain") + '">' + money(s.net) + "</span>" + (has(s.net_per_hour) ? " (" + money(s.net_per_hour) + "/h)" : ""));
+      if (has(s.trainer_xp)) parts.push(signed(s.trainer_xp) + " XP" + (has(s.trainer_xp_per_hour) ? " (" + num(s.trainer_xp_per_hour) + "/h)" : ""));
+      if (has(s.shinies_seen)) parts.push("★ " + num(s.shinies_seen) + "/" + num(s.shinies_caught || 0));
+      if (has(s.kills)) parts.push(num(s.kills) + " abates");
+      html += "<p>" + parts.join(" · ") + (has(a.session_age_secs) ? " · lido há " + age(a.session_age_secs) : "") + "</p>";
+    } else if (live) {
+      html += "<p>Abra o Analisador do jogo (H) para ver os ganhos.</p>";
+    }
+    if (a.vote_label && a.vote_label !== "Votar") html += "<p>" + esc(a.vote_label) + "</p>";
+    html += a.tasks.length
+      ? '<ul class="tasks">' + a.tasks.map(function (t) {
+          return '<li><button type="button" class="' + (t.urgent ? "urgent" : "") + '" data-action="monitor_' + esc(t.action) + '" data-id="' + esc(a.id) + '">' + esc(t.text) + "</button></li>";
+        }).join("") + "</ul>"
+      : '<p class="done">Nada a fazer agora.</p>';
+    return html + "</section>";
+  }
+
+  window.huntMonitor = {
+    setTheme: function (t) {
+      var root = document.documentElement;
+      root.setAttribute("data-theme", t.dark ? "dark" : "light");
+      root.setAttribute("data-contrast", t.highContrast ? "high" : "normal");
+      root.setAttribute("data-design", String(t.designTheme));
+    },
+    setState: function (state) {
+      // Só redesenha quando algo muda: preserva o foco do teclado e a rolagem.
+      var serialized = JSON.stringify(state);
+      if (serialized === last) return;
+      last = serialized;
+      var t = state.totals, n = state.accounts.reduce(function (sum, a) { return sum + a.tasks.length; }, 0);
+      document.getElementById("summary").textContent = t.hunting + "/" + t.accounts + " caçando · " + (n === 0 ? "nada a fazer" : n === 1 ? "1 tarefa" : n + " tarefas");
+      document.getElementById("totals").innerHTML = t.with_session
+        ? total("Saldo", money(t.net), money(t.net_per_hour) + "/h") + total("XP treinador", signed(t.trainer_xp), num(t.trainer_xp_per_hour) + "/h") +
+          total("Shinies", num(t.shinies_seen), num(t.shinies_caught) + " capt.") + total("Abates", num(t.kills), num(t.catches) + " capturas")
+        : "";
+      document.getElementById("note").textContent = t.with_session === t.accounts ? "" : "Ganhos de " + t.with_session + " de " + t.accounts + " contas. O jogo só os atualiza com o Analisador (H) aberto.";
+      var pin = document.getElementById("pin");
+      pin.setAttribute("aria-pressed", String(state.pinned));
+      pin.textContent = state.pinned ? "Soltar do topo" : "Fixar no topo";
+      var focused = document.activeElement && document.activeElement.dataset, key = focused && focused.action ? [focused.action, focused.id] : null;
+      document.getElementById("accounts").innerHTML = state.accounts.map(card).join("");
+      if (key) {
+        var again = document.querySelector('[data-action="' + key[0] + '"][data-id="' + key[1] + '"]');
+        if (again) again.focus({ preventScroll: true });
+      }
+    }
+  };
+  document.getElementById("pin").addEventListener("click", function () { send("monitor_pin"); });
+  document.getElementById("accounts").addEventListener("click", function (ev) {
+    var b = ev.target.closest("[data-action]");
+    if (b) send(b.dataset.action, { account_id: b.dataset.id });
+  });
+  send("monitor_ready");
+})();
+</script>
+</body>
+</html>
