@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Central pokeAFK</title>
+  <style>/*__POKEAFK_HUB_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="hub-root">
+    <header class="hub-header">
+      <div class="header-left">
+        <div class="brand-row">
+          <span class="brand-icon" aria-hidden="true">
+            <svg class="icon icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M3 12h6"/>
+              <path d="M15 12h6"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </span>
+          <h1 class="brand-title">Central pokeAFK</h1>
+        </div>
+        <div class="status-pills">
+          <span id="monitor-pill" class="pill pill-success">
+            <span class="pill-dot"></span>
+            <span id="monitor-pill-text">Monitorando 0 contas pokeafk.io</span>
+          </span>
+          <span id="engine-status-pill" class="pill pill-neutral" title="Motor de cálculo local (calibrado)">
+            <span class="pill-dot"></span>
+            <span id="engine-status-text">Motor: carregando…</span>
+          </span>
+          <button id="btn-engine-revalidate" class="btn btn-ghost btn-sm" type="button" title="Revalidar o motor de cálculo contra pokeafk.io (modo headless sem login)">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <polyline points="21 3 21 9 15 9"/>
+            </svg>
+            <span>Revalidar</span>
+          </button>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-toggle-dock" class="btn btn-secondary" type="button" title="Alternar entre Tela Cheia e Painel Lateral sem recarregar os jogos">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2"/>
+            <line x1="15" y1="4" x2="15" y2="20"/>
+          </svg>
+          <span id="btn-toggle-dock-label">Painel lateral</span>
+        </button>
+        <button id="btn-close-hub" class="btn btn-ghost" type="button" title="Fechar Central pokeAFK">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+          <span>Fechar</span>
+        </button>
+      </div>
+    </header>
+
+    <nav class="tab-bar" role="tablist" aria-label="Abas da Central pokeAFK">
+      <button id="tab-btn-hunts" class="tab-btn is-active" role="tab" data-tab="hunts" aria-controls="tab-hunts" aria-selected="true" tabindex="0">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <circle cx="12" cy="12" r="5"/>
+          <circle cx="12" cy="12" r="1.5"/>
+        </svg>
+        <span>Hunts</span>
+      </button>
+      <button id="tab-btn-calculator" class="tab-btn" role="tab" data-tab="calculator" aria-controls="tab-calculator" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="18" rx="2"/>
+          <line x1="8" y1="7" x2="16" y2="7"/>
+          <line x1="8" y1="12" x2="10" y2="12"/>
+          <line x1="14" y1="12" x2="16" y2="12"/>
+          <line x1="8" y1="16" x2="10" y2="16"/>
+          <line x1="14" y1="16" x2="16" y2="16"/>
+        </svg>
+        <span>Calculadora</span>
+      </button>
+      <button id="tab-btn-farm_xp" class="tab-btn" role="tab" data-tab="farm_xp" aria-controls="tab-farm_xp" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/>
+          <polyline points="16 7 22 7 22 13"/>
+        </svg>
+        <span>Farm XP</span>
+      </button>
+      <button id="tab-btn-radar" class="tab-btn" role="tab" data-tab="radar" aria-controls="tab-radar" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/>
+          <path d="M12 12l5 -5"/>
+          <path d="M12 7a5 5 0 0 0 -5 5"/>
+        </svg>
+        <span>Radar</span>
+        <span id="tab-badge-radar" class="tab-badge is-hidden">0</span>
+      </button>
+      <button id="tab-btn-bag" class="tab-btn" role="tab" data-tab="bag" aria-controls="tab-bag" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 8h12l1 12H5L6 8z"/>
+          <path d="M9 8V6a3 3 0 0 1 6 0v2"/>
+        </svg>
+        <span>Bolsa</span>
+      </button>
+      <button id="tab-btn-history" class="tab-btn" role="tab" data-tab="history" aria-controls="tab-history" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <polyline points="12 7 12 12 15.5 14"/>
+        </svg>
+        <span>Histórico</span>
+      </button>
+      <button id="tab-btn-guide" class="tab-btn" role="tab" data-tab="guide" aria-controls="tab-guide" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22V5.5z"/>
+          <path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/>
+        </svg>
+        <span>Guia</span>
+      </button>
+      <button id="tab-btn-diagnostic" class="tab-btn" role="tab" data-tab="diagnostic" aria-controls="tab-diagnostic" aria-selected="false" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+        </svg>
+        <span>Diagnóstico</span>
+        <span id="tab-badge-diag" class="tab-badge is-hidden">ON</span>
+      </button>
+    </nav>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <main class="hub-content">
+      <section id="tab-hunts" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-btn-hunts" data-tab-panel="hunts"></section>
+      <section id="tab-calculator" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-calculator" data-tab-panel="calculator"></section>
+      <section id="tab-farm_xp" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-farm_xp" data-tab-panel="farm_xp"></section>
+
+      <!-- Radar do Mercado -->
+      <section id="tab-radar" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-radar" data-tab-panel="radar">
+        <div class="notice notice-info">
+          <svg class="icon icon-accent" style="margin-top:2px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <div><strong>Somente leitura:</strong> o Radar observa passivamente apenas os anúncios que o jogo carrega na sua aba — nunca compra nem atualiza o Mercado sozinho.</div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2 id="radar-form-title">Nova regra do Radar</h2>
+              <button id="radar-form-cancel" class="btn btn-ghost btn-sm is-hidden" type="button">Cancelar edição</button>
+            </div>
+            <form id="radar-rule-form" class="form-grid">
+              <input type="hidden" id="radar-rule-id" value="" />
+              <label class="field field-full">
+                <span>Nome da regra</span>
+                <input id="radar-name" type="text" placeholder="Ex.: Shiny barato até 500k" required />
+              </label>
+              <label class="field field-full">
+                <span>Espécie(s) (vazio = qualquer, separe por vírgula)</span>
+                <input id="radar-species" type="text" list="pokeafk-species-datalist" placeholder="Ex.: Gengar, Magikarp, Blastoise" />
+              </label>
+              <label class="field">
+                <span>Preço máx. (₽)</span>
+                <input id="radar-max-pd" type="number" min="0" step="1" placeholder="Ex.: 500000" />
+              </label>
+              <label class="field">
+                <span>Preço máx. (Gemas)</span>
+                <input id="radar-max-gems" type="number" min="0" step="1" placeholder="Ex.: 100" />
+              </label>
+              <label class="field">
+                <span>IV mínimo (%)</span>
+                <input id="radar-min-iv" type="number" min="0" max="100" step="0.1" placeholder="Ex.: 80" />
+              </label>
+              <label class="field">
+                <span>Nível mínimo</span>
+                <input id="radar-min-level" type="number" min="1" max="999" step="1" placeholder="Ex.: 50" />
+              </label>
+              <label class="checkbox-field field-full">
+                <input id="radar-shiny-only" type="checkbox" />
+                <span>Somente Pokémon Shiny</span>
+              </label>
+              <div class="form-actions field-full">
+                <button id="radar-submit-btn" class="btn btn-primary" type="submit">Salvar regra</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Regras ativas</h2>
+              <span id="radar-rules-count" class="muted-label">0 regras</span>
+            </div>
+            <div id="radar-rules-list" class="stack-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Alertas recentes do Radar</h2>
+              <p class="card-subtitle">Mostra comparação automática com a mediana de preços recentes vistos no Mercado.</p>
+            </div>
+            <button id="radar-clear-hits" class="btn btn-secondary btn-sm" type="button">Limpar alertas</button>
+          </div>
+          <div id="radar-hits-list" class="stack-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Alertas inteligentes de recursos e sobrevivência</h2>
+              <p class="card-subtitle">Notifica com som (respeitando Mute jogo / Mute tudo) quando estoque da Bolsa cai abaixo do mínimo.</p>
+            </div>
+          </div>
+          <form id="alert-prefs-form" class="form-grid">
+            <label class="field checkbox-field field-span-2">
+              <input id="alert-prefs-enabled" type="checkbox" checked />
+              <span>Ativar alertas automáticos de Bolsa e sobrevivência</span>
+            </label>
+            <label class="field">
+              <span>Poções mínimas na Bolsa (0 = desliga)</span>
+              <input id="alert-min-potions" type="number" min="0" max="99999" value="50" />
+            </label>
+            <label class="field">
+              <span>Pokébolas mínimas na Bolsa (0 = desliga)</span>
+              <input id="alert-min-balls" type="number" min="0" max="99999" value="30" />
+            </label>
+            <label class="field">
+              <span>Desmaios seguidos para alertar</span>
+              <input id="alert-faint-streak" type="number" min="0" max="50" value="3" />
+            </label>
+            <label class="field">
+              <span>Avisar boost/voto acabando (min)</span>
+              <input id="alert-boost-mins" type="number" min="0" max="120" value="15" />
+            </label>
+            <div class="form-actions field-span-2">
+              <button class="btn btn-primary btn-sm" type="submit">Salvar alertas</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Bolsa das contas -->
+      <section id="tab-bag" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-bag" data-tab-panel="bag"></section>
+
+      <!-- Histórico -->
+      <section id="tab-history" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-history" data-tab-panel="history">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <select id="hist-account-filter" aria-label="Filtrar por conta">
+              <option value="">Todas as contas</option>
+            </select>
+            <select id="hist-kind-filter" aria-label="Filtrar por tipo">
+              <option value="">Todos os tipos</option>
+              <option value="capture">Capturas</option>
+              <option value="flee">Fugas</option>
+              <option value="shiny">Shinies</option>
+            </select>
+            <input id="hist-species-search" type="search" placeholder="Buscar espécie…" aria-label="Buscar espécie" />
+          </div>
+          <div class="toolbar-group">
+            <button id="btn-export-csv" class="btn btn-secondary btn-sm" type="button">Exportar CSV</button>
+            <button id="btn-backup-json" class="btn btn-secondary btn-sm" type="button">Backup JSON</button>
+            <button id="btn-restore-json" class="btn btn-secondary btn-sm" type="button">Restaurar JSON</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Total de eventos</span>
+            <strong id="kpi-total" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Capturas</span>
+            <strong id="kpi-captures" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Fugas</span>
+            <strong id="kpi-flees" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Shinies</span>
+            <strong id="kpi-shinies" class="kpi-value">0</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Evolução de XP do Treinador</h2>
+              <p id="xp-chart-subtitle" class="card-subtitle">Snapshots passivos coletados conforme o jogo atualiza nível e XP.</p>
+            </div>
+            <span id="xp-chart-latest" class="muted-label">—</span>
+          </div>
+          <div id="xp-chart-container" class="chart-container"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Registro de Encontros</h2>
+            <span id="hist-table-count" class="muted-label">0 registros</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Data/Hora</th>
+                  <th>Conta</th>
+                  <th>Tipo</th>
+                  <th>Espécie</th>
+                  <th class="num">Nv.</th>
+                  <th class="num">IV %</th>
+                  <th>Natureza</th>
+                  <th>Pokébola</th>
+                  <th>Local</th>
+                </tr>
+              </thead>
+              <tbody id="hist-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Guia -->
+      <section id="tab-guide" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-guide" data-tab-panel="guide"></section>
+
+      <!-- Diagnóstico Local Sanitizado -->
+      <section id="tab-diagnostic" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-diagnostic" data-tab-panel="diagnostic">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Modo Diagnóstico Sanitizado</h2>
+              <p class="card-subtitle">
+                Captura localmente a estrutura dos pacotes recebidos pelo cliente <code>pokeafk.io</code> com redação automática de tokens, senhas, cookies, e-mails e JWTs.
+              </p>
+            </div>
+            <label class="switch-row">
+              <input id="diag-toggle" type="checkbox" />
+              <span id="diag-toggle-label">Desativado</span>
+            </label>
+          </div>
+          <div class="toolbar-group">
+            <button id="diag-inspect-now" class="btn btn-secondary btn-sm" type="button">Inspecionar contas abertas</button>
+            <button id="diag-export-json" class="btn btn-secondary btn-sm" type="button">Exportar Diagnóstico JSON</button>
+            <button id="diag-clear" class="btn btn-ghost btn-sm" type="button">Limpar amostras</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Estado Lido por Conta (Treinador, Time, PC e Hunt)</h2>
+              <p class="card-subtitle">Leitura 100% passiva pelo DOM visível (sem alterar protótipos do jogo): lê automaticamente o card do treinador e o Pokémon principal; abra a janela de PC/Equipe ou o Mercado no jogo para preencher o time completo, PC e ofertas do Radar.</p>
+            </div>
+          </div>
+          <div id="diag-trainers-container" class="stack-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Pacotes Sanitizados Recebidos</h2>
+              <p class="card-subtitle">Ring buffer local das últimas 500 amostras (campos sensíveis redigidos automaticamente).</p>
+            </div>
+            <div class="toolbar-group">
+              <select id="diag-transport-filter" aria-label="Filtrar transporte">
+                <option value="">Todos transportes</option>
+                <option value="ws">WebSocket</option>
+                <option value="fetch">Fetch / HTTP</option>
+                <option value="dom">DOM passivo</option>
+              </select>
+              <span id="diag-samples-count" class="muted-label">0 amostras</span>
+            </div>
+          </div>
+          <div id="diag-samples-list" class="stack-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Modal de Restauração de Backup JSON -->
+    <div id="restore-modal" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
+      <div class="modal-card">
+        <div class="card-header">
+          <h2 id="restore-modal-title">Restaurar Backup JSON da Central pokeAFK</h2>
+          <button id="restore-modal-close" class="btn btn-ghost btn-sm" type="button">Fechar</button>
+        </div>
+        <p class="card-subtitle">
+          Selecione um arquivo <code>.json</code> exportado anteriormente ou cole o conteúdo abaixo. Regras, histórico e estados de treinador são mesclados sem duplicar registros.
+        </p>
+        <div class="toolbar-group" style="margin: 10px 0;">
+          <button id="restore-pick-file" class="btn btn-secondary btn-sm" type="button">Escolher arquivo .json…</button>
+        </div>
+        <textarea id="restore-json-input" class="json-textarea" rows="8" placeholder='{"schema_version": 1, "radar_rules": [...], ...}'></textarea>
+        <div id="restore-error" class="form-error is-hidden" role="alert"></div>
+        <div class="form-actions" style="margin-top: 10px;">
+          <button id="restore-cancel-btn" class="btn btn-ghost" type="button">Cancelar</button>
+          <button id="restore-confirm-btn" class="btn btn-primary" type="button">Importar backup</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>/*__POKEAFK_HUB_JS__*/</script>
+  <script>/*__POKEAFK_ANALYTICS_JS__*/</script>
+</body>
+</html>

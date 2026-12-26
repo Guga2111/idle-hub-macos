@@ -293,8 +293,8 @@ pub(crate) mod tests {
     #[test]
     fn parses_server_catalog_format() {
         let catalog = Catalog::parse(SERVER_CATALOG_JSON).unwrap();
-        assert_eq!(catalog.version, "2026-12-15.2");
-        assert_eq!(catalog.games.len(), 3);
+        assert_eq!(catalog.version, "2026-12-25.1");
+        assert_eq!(catalog.games.len(), 4);
         let evolve = &catalog.games[0];
         assert_eq!(evolve.id, "evolve-idle");
         assert_eq!(evolve.name, "Evolve Idle");
@@ -428,7 +428,7 @@ pub(crate) mod tests {
     fn classifies_ok_not_modified_and_failures() {
         match classify_catalog_response(200, SERVER_CATALOG_JSON, Some(" \"abc123\" ")).unwrap() {
             CatalogFetch::Updated { catalog, etag } => {
-                assert_eq!(catalog.games.len(), 3);
+                assert_eq!(catalog.games.len(), 4);
                 assert_eq!(etag.as_deref(), Some("\"abc123\""));
             }
             other => panic!("esperava Updated, obtido {other:?}"),

@@ -32,14 +32,16 @@ use super::theme::{
 use super::{make_custom_box, make_label_with, ns_rect_to_json, to_ns_rect, AppDelegate};
 use crate::layout::{
     compute_tile_header_layout, grid_selection_ring_frame, monogram_palette_index, monogram_text,
-    GridTileGeometry, TileHeaderContent, TileHeaderLayout, TILE_LABEL_HEIGHT,
-    TILE_RAM_MIN_TILE_WIDTH,
+    GridTileGeometry, TileHeaderContent, TileHeaderLayout, TILE_FOCUS_TARGET, TILE_HEADER_GAP,
+    TILE_LABEL_HEIGHT, TILE_RAM_MIN_TILE_WIDTH,
 };
 use crate::memory::{self, TabMemory};
 use crate::model::AccountProfile;
 use crate::recovery::SessionHealthSnapshot;
+use crate::sync::SyncRole;
 
 const RING_RADIUS: f64 = theme::GRID_TILE_RADIUS + theme::FOCUS_WIDTH;
+const TILE_ACTION_TARGET: f64 = 24.0;
 
 pub(super) struct GridTileControls {
     /// Anel de 2 pt em `accent` por fora do quadro selecionado.
@@ -58,11 +60,20 @@ pub(super) struct GridTileControls {
     game: Retained<NSTextField>,
     tag: Retained<NSBox>,
     tag_label: Retained<NSTextField>,
-    /// Leitura de RAM, alinhada à direita junto ao ⤢.
+    /// Selo "LÍDER" ou "SINCRONIZADO" quando a sincronização de controles está ativa.
+    sync_badge: Retained<NSBox>,
+    sync_badge_label: Retained<NSTextField>,
+    /// Leitura de RAM, alinhada à direita junto aos botões de ação.
     ram: Retained<NSTextField>,
     memory_text: RefCell<Option<TileMemoryText>>,
-    /// Alvo de seleção: o cabeçalho à esquerda do ⤢. Duplo clique foca.
+    /// Alvo de seleção: o cabeçalho à esquerda dos botões de ação. Duplo clique foca.
     select_button: Retained<theme::Button>,
+    /// ⇆: alterna sincronização de controles usando este quadro como Líder.
+    sync_button: Retained<theme::Button>,
+    /// Mute individual da conta.
+    mute_button: Retained<theme::Button>,
+    /// ⧉: destaca a conta em janela separada sem recarregar.
+    popout_button: Retained<theme::Button>,
     /// ⤢: foca o quadro pelo ponteiro e pelo teclado (está na ordem de Tab).
     pub(super) focus_button: Retained<theme::Button>,
 }
@@ -87,6 +98,9 @@ pub(super) struct TileInfo<'a> {
     /// `⌘N` quando a conta é do grupo atual; `None` nas contas de outro jogo.
     pub(super) shortcut: Option<String>,
     pub(super) health: &'a SessionHealthSnapshot,
+    pub(super) global_muted: bool,
+    pub(super) is_popped_out: bool,
+    pub(super) sync_role: SyncRole,
 }
 
 /// Nome de uma linha que trunca com reticências (#273 § 8.6).
@@ -206,6 +220,21 @@ impl AppDelegate {
         header.addSubview(&tag);
         header.addSubview(&tag_label);
 
+        let sync_badge = make_custom_box(
+            mtm,
+            NSRect::ZERO,
+            &theme::SYNC_LEADER_SOFT.color(),
+            theme::radius_full(TILE_LABEL_HEIGHT),
+        );
+        sync_badge.setAccessibilityElement(false);
+        sync_badge.setHidden(true);
+        let sync_badge_label =
+            decorative_label(mtm, &font(TEXT_2XS, Weight::Bold), theme::SYNC_LEADER_TEXT);
+        sync_badge_label.setAlignment(NSTextAlignment::Center);
+        sync_badge_label.setHidden(true);
+        header.addSubview(&sync_badge);
+        header.addSubview(&sync_badge_label);
+
         let ram = decorative_label(
             mtm,
             &font_tabular(TEXT_XS, Weight::Regular),
@@ -228,6 +257,57 @@ impl AppDelegate {
         select_button.setRefusesFirstResponder(true);
         header.addSubview(&select_button);
 
+        let sync_button = self.make_chrome_button(
+            mtm,
+            "",
+            NSRect::ZERO,
+            ButtonStyle::Borderless,
+            sel!(toggleSyncGridTile:),
+            slot_index as isize,
+        );
+        sync_button.set_symbol(
+            "arrow.left.arrow.right",
+            "Sincronizar controles (⇆)",
+            12.0,
+            unsafe { NSFontWeightRegular },
+        );
+        sync_button.set_icon_color(theme::TEXT_SECONDARY);
+        sync_button.setRefusesFirstResponder(true);
+        header.addSubview(&sync_button);
+
+        let mute_button = self.make_chrome_button(
+            mtm,
+            "",
+            NSRect::ZERO,
+            ButtonStyle::Borderless,
+            sel!(toggleMuteGridTile:),
+            slot_index as isize,
+        );
+        mute_button.set_symbol("speaker.wave.2", "Silenciar conta", 12.0, unsafe {
+            NSFontWeightRegular
+        });
+        mute_button.set_icon_color(theme::TEXT_SECONDARY);
+        mute_button.setRefusesFirstResponder(true);
+        header.addSubview(&mute_button);
+
+        let popout_button = self.make_chrome_button(
+            mtm,
+            "",
+            NSRect::ZERO,
+            ButtonStyle::Borderless,
+            sel!(popoutGridTile:),
+            slot_index as isize,
+        );
+        popout_button.set_symbol(
+            "macwindow.on.rectangle",
+            "Destacar em janela (⧉)",
+            12.0,
+            unsafe { NSFontWeightRegular },
+        );
+        popout_button.set_icon_color(theme::TEXT_SECONDARY);
+        popout_button.setRefusesFirstResponder(true);
+        header.addSubview(&popout_button);
+
         let focus_button = self.make_chrome_button(
             mtm,
             "",
@@ -242,7 +322,7 @@ impl AppDelegate {
             ICON_MD,
             unsafe { NSFontWeightRegular },
         );
-        focus_button.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+        focus_button.set_icon_color(theme::TEXT_SECONDARY);
         focus_button
             .setAccessibilityHelp(Some(ns_string!("Duplo clique no cabeçalho faz o mesmo")));
         header.addSubview(&focus_button);
@@ -262,9 +342,14 @@ impl AppDelegate {
             game,
             tag,
             tag_label,
+            sync_badge,
+            sync_badge_label,
             ram,
             memory_text: RefCell::new(None),
             select_button,
+            sync_button,
+            mute_button,
+            popout_button,
             focus_button,
         }
     }
@@ -282,20 +367,54 @@ impl AppDelegate {
         let inset = theme::GRID_TILE_BORDER_INSET;
 
         tile.container.setFrame(to_ns_rect(tile_frame));
-        tile.container.setBorderColor(&theme::BORDER.border());
-        tile.container.setFillColor(
-            &if info.selected {
-                theme::SURFACE_SELECTED
-            } else {
-                theme::SURFACE
+        let tile_radius = theme::radius(theme::GRID_TILE_RADIUS);
+        tile.container.setCornerRadius(tile_radius);
+        match info.sync_role {
+            SyncRole::Leader => {
+                tile.container.setBorderWidth(theme::FOCUS_WIDTH);
+                tile.container
+                    .setBorderColor(&theme::SYNC_LEADER_BORDER.color());
+                tile.container
+                    .setFillColor(&theme::SYNC_LEADER_SURFACE.color());
             }
-            .color(),
-        );
+            SyncRole::Follower => {
+                tile.container.setBorderWidth(theme::FOCUS_WIDTH);
+                tile.container
+                    .setBorderColor(&theme::SYNC_FOLLOWER_BORDER.color());
+                tile.container
+                    .setFillColor(&theme::SYNC_FOLLOWER_SURFACE.color());
+            }
+            SyncRole::Off => {
+                tile.container.setBorderWidth(theme::border_width());
+                let border_color = if theme::active_design_theme().is_arcade() {
+                    theme::BORDER_STRONG.border()
+                } else {
+                    theme::BORDER.border()
+                };
+                tile.container.setBorderColor(&border_color);
+                tile.container.setFillColor(
+                    &if info.selected {
+                        theme::SURFACE_SELECTED
+                    } else {
+                        theme::SURFACE
+                    }
+                    .color(),
+                );
+            }
+        }
+        tile.ring.setCornerRadius(tile_radius + theme::FOCUS_WIDTH);
         tile.ring.setFrame(to_ns_rect(grid_selection_ring_frame(
             tile_frame,
             theme::FOCUS_WIDTH,
         )));
-        tile.ring.setBorderColor(&theme::ACCENT.color());
+        tile.ring.setBorderColor(
+            &match info.sync_role {
+                SyncRole::Leader => theme::SYNC_LEADER_BORDER,
+                SyncRole::Follower => theme::SYNC_FOLLOWER_BORDER,
+                SyncRole::Off => theme::ACCENT,
+            }
+            .color(),
+        );
 
         // Faixa entre o contorno superior e o topo da WebView: nada fica por baixo do jogo.
         let header_frame = NSRect::new(
@@ -352,8 +471,61 @@ impl AppDelegate {
         tile.ram
             .setStringValue(&NSString::from_str(&memory::tile_label(reading.as_ref())));
 
+        let focus_x = (width - TILE_FOCUS_TARGET).max(0.0);
+        let popout_x = (focus_x - TILE_ACTION_TARGET).max(0.0);
+        let mute_x = (popout_x - TILE_ACTION_TARGET).max(0.0);
+        let sync_x = (mute_x - TILE_ACTION_TARGET).max(0.0);
+
+        let sync_badge_rect = match info.sync_role {
+            SyncRole::Leader | SyncRole::Follower => {
+                let badge_text = if info.sync_role == SyncRole::Leader {
+                    "LÍDER"
+                } else if width < 360.0 {
+                    "SYNC"
+                } else {
+                    "SINCRONIZADO"
+                };
+                tile.sync_badge_label
+                    .setStringValue(&NSString::from_str(badge_text));
+                let (fill, border, text_color) = if info.sync_role == SyncRole::Leader {
+                    (
+                        theme::SYNC_LEADER_SOFT,
+                        theme::SYNC_LEADER_BORDER,
+                        theme::SYNC_LEADER_TEXT,
+                    )
+                } else {
+                    (
+                        theme::SYNC_FOLLOWER_SOFT,
+                        theme::SYNC_FOLLOWER_BORDER,
+                        theme::SYNC_FOLLOWER_TEXT,
+                    )
+                };
+                tile.sync_badge.setFillColor(&fill.color());
+                tile.sync_badge.setBorderWidth(theme::BORDER_WIDTH);
+                tile.sync_badge
+                    .setBorderColor(&border.with_alpha(0.55, 0.55).color());
+                tile.sync_badge_label
+                    .setTextColor(Some(&text_color.color()));
+
+                let badge_w = tile.sync_badge_label.fittingSize().width.ceil() + theme::SPACE_3;
+                let badge_x = sync_x - badge_w - TILE_HEADER_GAP;
+                (badge_x >= 90.0).then(|| {
+                    crate::layout::RectF::new(
+                        badge_x,
+                        ((height - TILE_LABEL_HEIGHT) / 2.0).floor(),
+                        badge_w,
+                        TILE_LABEL_HEIGHT,
+                    )
+                })
+            }
+            SyncRole::Off => None,
+        };
+
+        let extra_actions_w =
+            3.0 * TILE_ACTION_TARGET + sync_badge_rect.map_or(0.0, |r| r.width + TILE_HEADER_GAP);
+        let layout_width = (width - extra_actions_w).max(TILE_FOCUS_TARGET + 40.0);
         let layout: TileHeaderLayout = compute_tile_header_layout(
-            width,
+            layout_width,
             height,
             TileHeaderContent {
                 has_shortcut: info.shortcut.is_some(),
@@ -408,9 +580,125 @@ impl AppDelegate {
         place(&tile.game, layout.game);
         place(&tile.tag, layout.tag);
         place(&tile.tag_label, layout.tag.map(label_rect));
+        place(&tile.sync_badge, sync_badge_rect);
+        place(&tile.sync_badge_label, sync_badge_rect.map(label_rect));
         place(&tile.ram, layout.ram.map(label_rect));
-        place(&tile.select_button, Some(layout.select_target));
-        place(&tile.focus_button, Some(layout.focus_target));
+
+        place(
+            &tile.select_button,
+            Some(crate::layout::RectF::new(0.0, 0.0, sync_x, height)),
+        );
+        place(
+            &tile.sync_button,
+            Some(crate::layout::RectF::new(
+                sync_x,
+                0.0,
+                TILE_ACTION_TARGET,
+                height,
+            )),
+        );
+        place(
+            &tile.mute_button,
+            Some(crate::layout::RectF::new(
+                mute_x,
+                0.0,
+                TILE_ACTION_TARGET,
+                height,
+            )),
+        );
+        place(
+            &tile.popout_button,
+            Some(crate::layout::RectF::new(
+                popout_x,
+                0.0,
+                TILE_ACTION_TARGET,
+                height,
+            )),
+        );
+        place(
+            &tile.focus_button,
+            Some(crate::layout::RectF::new(
+                focus_x,
+                0.0,
+                TILE_FOCUS_TARGET.min(width),
+                height,
+            )),
+        );
+
+        let (sync_label, sync_tint, sync_weight) = match info.sync_role {
+            SyncRole::Leader => (
+                format!("Desativar sincronização (⇆) — {account_name} é Líder (⌘⇧S)"),
+                theme::SYNC_LEADER_TEXT,
+                unsafe { NSFontWeightSemibold },
+            ),
+            SyncRole::Follower => (
+                format!("Definir {account_name} como Líder da sincronização (⇆)"),
+                theme::SYNC_FOLLOWER_TEXT,
+                unsafe { NSFontWeightSemibold },
+            ),
+            SyncRole::Off => (
+                format!("Sincronizar controles (⇆) usando {account_name} como Líder (⌘⇧S)"),
+                theme::TEXT_SECONDARY,
+                unsafe { NSFontWeightRegular },
+            ),
+        };
+        tile.sync_button
+            .set_symbol("arrow.left.arrow.right", &sync_label, 12.0, sync_weight);
+        tile.sync_button.set_icon_color(sync_tint);
+        tile.sync_button
+            .setToolTip(Some(&NSString::from_str(&sync_label)));
+
+        let effectively_muted = info.account.is_muted || info.global_muted;
+        let mute_symbol = if effectively_muted {
+            "speaker.slash.fill"
+        } else {
+            "speaker.wave.2"
+        };
+        let mute_label = if info.account.is_muted {
+            format!("Ativar som de {account_name}")
+        } else if info.global_muted {
+            format!("{account_name} silenciada pelo modo global")
+        } else {
+            format!("Silenciar {account_name}")
+        };
+        tile.mute_button
+            .set_symbol(mute_symbol, &mute_label, 12.0, unsafe {
+                if effectively_muted {
+                    NSFontWeightSemibold
+                } else {
+                    NSFontWeightRegular
+                }
+            });
+        tile.mute_button.set_icon_color(if effectively_muted {
+            theme::WARNING_TEXT
+        } else {
+            theme::TEXT_SECONDARY
+        });
+        tile.mute_button
+            .setToolTip(Some(&NSString::from_str(&mute_label)));
+
+        let popout_label = if info.is_popped_out {
+            format!("Devolver {account_name} à grade")
+        } else {
+            format!("Destacar {account_name} em janela (⧉)")
+        };
+        tile.popout_button.set_symbol(
+            if info.is_popped_out {
+                "arrow.down.right.and.arrow.up.left"
+            } else {
+                "macwindow.on.rectangle"
+            },
+            &popout_label,
+            12.0,
+            unsafe { NSFontWeightRegular },
+        );
+        tile.popout_button.set_icon_color(if info.is_popped_out {
+            theme::ACCENT_TEXT
+        } else {
+            theme::TEXT_SECONDARY
+        });
+        tile.popout_button
+            .setToolTip(Some(&NSString::from_str(&popout_label)));
 
         // Nome completo na dica e nos rótulos acessíveis (#273 § 8.6 e § 10).
         let state_text = info.health.display_label.to_lowercase();
@@ -565,6 +853,9 @@ impl GridTileControls {
     pub(super) fn named_part(&self, part: &str) -> Option<Retained<NSView>> {
         let view: &NSView = match part {
             "focus" => &self.focus_button,
+            "sync" => &self.sync_button,
+            "mute" => &self.mute_button,
+            "popout" => &self.popout_button,
             "select" => &self.select_button,
             _ => return None,
         };
@@ -594,7 +885,11 @@ impl GridTileControls {
                 "name": part(&self.name),
                 "game": part(&self.game),
                 "tag": part(&self.tag),
+                "sync_badge": part(&self.sync_badge),
                 "ram": part(&self.ram),
+                "sync": part(&self.sync_button),
+                "mute": part(&self.mute_button),
+                "popout": part(&self.popout_button),
                 "focus": part(&self.focus_button),
                 "select": part(&self.select_button),
             },
@@ -603,6 +898,7 @@ impl GridTileControls {
             "game_text": text(&self.game),
             "monogram_text": text(&self.monogram_label),
             "tag_text": text(&self.tag_label),
+            "sync_badge_text": text(&self.sync_badge_label),
             "ram_text": text(&self.ram),
             "select_accessibility_value": self.select_button.accessibilityValueDescription().map(|s| s.to_string()),
             "select_tooltip": self.select_button.toolTip().map(|s| s.to_string()),

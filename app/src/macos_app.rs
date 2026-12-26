@@ -15,8 +15,8 @@ use objc2_app_kit::{
     NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSFont, NSLineBreakMode,
-    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
-    NSSecureTextField, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSSecureTextField,
+    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
     NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
@@ -32,8 +32,9 @@ use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 use objc2_web_kit::{
     WKContentWorld, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore, WKWindowFeatures,
+    WKNavigationResponsePolicy, WKNavigationType, WKScriptMessage, WKScriptMessageHandler,
+    WKUIDelegate, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -47,6 +48,10 @@ use crate::device_link::{
     execute_callback_exchange, ActivationManager, ActivationState, CallbackHttpReply,
     LoopbackCallbackListener, PendingLinkAttempt, PreparedLinkStart,
 };
+use crate::game_modules::pokeafk::bridge::{
+    build_set_diagnostic_js, POKEAFK_MESSAGE_HANDLER_NAME, POKEAFK_OBSERVER_JS,
+};
+use crate::game_modules::{module_for_group_key, GameModuleId};
 use crate::hub::{HubManager, SelectOutcome};
 use crate::hub_client::{
     DeviceStatusOutcome, HubApiClient, HubApiError, NsUrlSessionHubClient, StartDeviceLinkRequest,
@@ -67,21 +72,45 @@ use crate::model::{
     AccountProfile, AttentionKind, GameGroupView, NewTabPrefill, SessionEventKind,
     SessionHealthState, SidebarMode, SidebarState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
-use crate::notifications::{MacOsNotificationCenter, NotificationSink};
+use crate::notifications::{
+    MacOsNotificationCenter, NotificationKind, NotificationRequest, NotificationSink,
+};
 use crate::recovery::{
     classify_wk_navigation_error, detect_login_required, format_backoff_duration,
     is_recoverable_http_status, FailureKind, LoginRequiredReason, NavigationErrorClass,
     PageAuthSnapshot, RecoveryAction, RecoveryConfig, RecoveryManager, WakeProbeResult,
 };
-use crate::topidle::{
-    is_allowed_topidle_panel_navigation, validate_topidle_link, TOPIDLE_RANKING_URL,
+use crate::settings::{
+    step_zoom_percent, zoom_factor, AppSettings, AudioMuteMode, DEFAULT_ZOOM_PERCENT,
+    ZOOM_STEP_PERCENT,
 };
-use crate::url_policy::secure_web_host;
+use crate::sync::{
+    build_replay_event_js, build_set_role_js, parse_bridge_message, validate_and_normalize_event,
+    InputSyncState, SyncBridgeMessage, SyncRole, SYNC_BRIDGE_JS, SYNC_MESSAGE_HANDLER_NAME,
+};
+use crate::topidle::{
+    is_allowed_topidle_panel_navigation, validate_topidle_link, VoteStatus, TOPIDLE_RANKING_URL,
+};
+use crate::updater::{
+    check_for_updates, download_and_verify_update, install_verified_dmg_and_relaunch,
+    open_verified_dmg, UpdateCheckOutcome, UpdateInfo, CURRENT_APP_VERSION,
+};
+use crate::url_policy::{
+    evaluate_game_navigation, is_download_response, secure_web_host, GameNavigationDecision,
+};
 
 #[path = "macos_app/grid.rs"]
 mod grid;
 #[path = "macos_app/panel_divider.rs"]
 mod panel_divider;
+#[path = "macos_app/pokeafk_engine.rs"]
+mod pokeafk_engine;
+#[path = "macos_app/pokeafk_hub.rs"]
+mod pokeafk_hub;
+#[path = "macos_app/popout.rs"]
+mod popout;
+#[path = "macos_app/settings_panel.rs"]
+mod settings_panel;
 #[path = "macos_app/sidebar.rs"]
 mod sidebar;
 #[path = "macos_app/tab_memory.rs"]
@@ -90,6 +119,12 @@ mod tab_memory;
 mod theme;
 use grid::{GridTileControls, TileInfo};
 use panel_divider::PanelDivider;
+use pokeafk_engine::PokeAfkEngineControls;
+use pokeafk_hub::{PokeAfkHubControls, PokeAfkRuntimeState};
+use popout::PopoutWindowEntry;
+use settings_panel::{
+    GameModuleSettingsEntry, SettingsControls, UpdateSheetControls, UpdateUiState,
+};
 use sidebar::{SidebarControls, SidebarRowRecord, TopBarControls};
 use tab_memory::{webkit_process, MemoryUiState, WebKitProcess};
 
@@ -193,13 +228,28 @@ enum MainOverlay {
     Catalog,
     /// Cofre de login de uma conta de jogo.
     Login,
+    /// Tela dedicada de Ajustes (`⌘,`).
+    Settings,
+    /// Central pokeAFK em modo tela cheia.
+    PokeAfk,
 }
 
 impl MainOverlay {
     /// Painéis de consulta que podem ficar abertos sem nenhuma sessão ativa.
     fn is_info_panel(self) -> bool {
-        matches!(self, Self::History | Self::Catalog | Self::Login)
+        matches!(
+            self,
+            Self::History | Self::Catalog | Self::Login | Self::Settings | Self::PokeAfk
+        )
     }
+}
+
+/// Modo do painel lateral redimensionável à direita da área de jogos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidePanelMode {
+    Closed,
+    Live,
+    PokeAfk,
 }
 
 struct ActiveWebView {
@@ -208,6 +258,9 @@ struct ActiveWebView {
     data_store_uuid: Uuid,
     url: String,
     data_store: Retained<WKWebsiteDataStore>,
+    user_content_controller: Retained<WKUserContentController>,
+    _script_message_handler: Retained<GameScriptMessageHandler>,
+    registered_script_handlers: Vec<&'static str>,
     webview: Retained<WKWebView>,
 }
 
@@ -243,7 +296,12 @@ enum PanelPage {
     LivePlayer(LiveChannel),
     /// Página pública do TopIdle (votação de um jogo ou ranking mensal). `url` já
     /// passou por [`validate_topidle_link`]: HTTPS, host oficial, sem dado de conta.
-    TopIdle { url: String, title: String },
+    /// Quando `account_id` é `Some`, usa um `WKWebsiteDataStore` isolado dessa conta.
+    TopIdle {
+        url: String,
+        title: String,
+        account_id: Option<Uuid>,
+    },
 }
 
 impl PanelPage {
@@ -299,7 +357,11 @@ impl PanelSite {
     fn allows(self, url: &str) -> bool {
         match self {
             Self::Live(service) => is_allowed_panel_navigation(service, url),
-            Self::TopIdle => is_allowed_topidle_panel_navigation(url),
+            // O login do Google abre a janela vazia e só depois a leva ao endereço dele; essa
+            // segunda navegação passa por aqui de novo.
+            Self::TopIdle => {
+                matches!(url, "" | "about:blank") || is_allowed_topidle_panel_navigation(url)
+            }
         }
     }
 
@@ -551,6 +613,20 @@ enum LinkUiEvent {
     ClearCopiedPassword {
         change_count: NSInteger,
     },
+    FocusAccountFromNotification {
+        account_id: Uuid,
+    },
+    UpdateChecked {
+        result: Result<UpdateCheckOutcome, String>,
+        manual: bool,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloadFinished {
+        result: Result<std::path::PathBuf, String>,
+    },
 }
 
 struct ActivationControls {
@@ -572,6 +648,9 @@ struct MenuControls {
     history_item: Retained<NSMenuItem>,
     catalog_item: Retained<NSMenuItem>,
     live_item: Retained<NSMenuItem>,
+    pokeafk_item: Retained<NSMenuItem>,
+    settings_item: Retained<NSMenuItem>,
+    sync_controls_item: Retained<NSMenuItem>,
     sidebar_toggle_item: Retained<NSMenuItem>,
     sidebar_compact_item: Retained<NSMenuItem>,
     account_slot_items: Vec<Retained<NSMenuItem>>,
@@ -585,6 +664,60 @@ struct RuntimeContext {
     link_event_tx: mpsc::Sender<LinkUiEvent>,
     link_event_rx: mpsc::Receiver<LinkUiEvent>,
     _control_server: Option<ControlServer>,
+}
+
+struct GameScriptMessageHandlerIvars {
+    owner: Weak<AppDelegate>,
+    account_id: Uuid,
+}
+
+fn script_message_body_to_string(body: &AnyObject) -> String {
+    if let Some(s) = body.downcast_ref::<NSString>() {
+        return s.to_string();
+    }
+    let desc: Retained<NSString> = unsafe { msg_send![body, description] };
+    desc.to_string()
+}
+
+define_class!(
+    /// Ponte reutilizável `WKScriptMessageHandler` anexada ao `WKUserContentController` de cada
+    /// `WKWebView` de jogo (Fase 2: `idleHubSync`; Fase 3: `idleHubPokeAfk`).
+    ///
+    /// Mantém apenas `Weak<AppDelegate>` para evitar ciclos de retenção. Os nomes registrados em
+    /// `ActiveWebView::registered_script_handlers` são removidos via
+    /// `removeScriptMessageHandlerForName:` durante o teardown da `WKWebView`.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = GameScriptMessageHandlerIvars]
+    struct GameScriptMessageHandler;
+
+    unsafe impl NSObjectProtocol for GameScriptMessageHandler {}
+
+    unsafe impl WKScriptMessageHandler for GameScriptMessageHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn user_content_controller_did_receive_script_message(
+            &self,
+            _user_content_controller: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
+            let name = unsafe { message.name() }.to_string();
+            let body = unsafe { message.body() };
+            let raw_body = script_message_body_to_string(&body);
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.handle_game_script_message(self.ivars().account_id, &name, &raw_body);
+            }
+        }
+    }
+);
+
+impl GameScriptMessageHandler {
+    fn new(mtm: MainThreadMarker, owner: &AppDelegate, account_id: Uuid) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(GameScriptMessageHandlerIvars {
+            owner: Weak::new(owner),
+            account_id,
+        });
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
 struct PanelNavigationDelegateIvars {
@@ -769,6 +902,131 @@ impl PanelNavigationDelegate {
 }
 
 define_class!(
+    /// Janela principal e de pop-out do Idle Hub: absorve `keyDown:` / `noResponderFor:`
+    /// não tratados (ex.: WASD e setas seguradas em jogos WebKit) sem disparar `NSBeep()`.
+    /// Atalhos com `⌘` continuam passando normalmente por `performKeyEquivalent:` e pelo menu.
+    #[unsafe(super = NSWindow)]
+    #[thread_kind = MainThreadOnly]
+    pub(super) struct HubWindow;
+
+    impl HubWindow {
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, _event: &NSEvent) {
+            // Não encaminhar para super (NSWindow::keyDown chama NSBeep()).
+        }
+
+        #[unsafe(method(noResponderFor:))]
+        fn no_responder_for(&self, event_selector: objc2::runtime::Sel) {
+            if event_selector == sel!(keyDown:) || event_selector == sel!(noop:) {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), noResponderFor: event_selector];
+            }
+        }
+    }
+);
+
+impl HubWindow {
+    pub(super) fn create(
+        mtm: MainThreadMarker,
+        content_rect: NSRect,
+        style_mask: NSWindowStyleMask,
+        backing: NSBackingStoreType,
+        defer: bool,
+    ) -> Retained<NSWindow> {
+        let this = Self::alloc(mtm).set_ivars(());
+        let window: Retained<Self> = unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: content_rect,
+                styleMask: style_mask,
+                backing: backing,
+                defer: defer
+            ]
+        };
+        Retained::into_super(window)
+    }
+}
+
+define_class!(
+    /// Contêiner das `WKWebView`s de jogo: impede que `keyDown:` não consumidos pela página
+    /// (como WASD e setas em jogos canvas) subam até a janela disparando `NSBeep()`.
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    pub(super) struct GameKeyAbsorbingView;
+
+    impl GameKeyAbsorbingView {
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, _event: &NSEvent) {
+            // Absorve silenciosamente teclas de jogo que a página não marcou com preventDefault().
+        }
+
+        #[unsafe(method(noResponderFor:))]
+        fn no_responder_for(&self, event_selector: objc2::runtime::Sel) {
+            if event_selector == sel!(keyDown:) || event_selector == sel!(noop:) {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), noResponderFor: event_selector];
+            }
+        }
+    }
+);
+
+impl GameKeyAbsorbingView {
+    pub(super) fn new_with_frame(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
+        let this = Self::alloc(mtm).set_ivars(());
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        Retained::into_super(view)
+    }
+}
+
+define_class!(
+    /// `WKWebView` de jogo: mantém edição nativa em inputs/chat intacta, mas suprime
+    /// `doCommandBySelector:(noop:)` e `noResponderFor:(keyDown:)` que causam o beep do macOS
+    /// ao andar com WASD ou setas em jogos sem campo de texto focado.
+    #[unsafe(super = WKWebView)]
+    #[thread_kind = MainThreadOnly]
+    struct GameWebView;
+
+    impl GameWebView {
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, selector: objc2::runtime::Sel) {
+            if selector == sel!(noop:) {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), doCommandBySelector: selector];
+            }
+        }
+
+        #[unsafe(method(noResponderFor:))]
+        fn no_responder_for(&self, event_selector: objc2::runtime::Sel) {
+            if event_selector == sel!(keyDown:) || event_selector == sel!(noop:) {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), noResponderFor: event_selector];
+            }
+        }
+    }
+);
+
+impl GameWebView {
+    fn create(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        configuration: &WKWebViewConfiguration,
+    ) -> Retained<WKWebView> {
+        let this = Self::alloc(mtm).set_ivars(());
+        let view: Retained<Self> =
+            unsafe { msg_send![super(this), initWithFrame: frame, configuration: configuration] };
+        Retained::into_super(view)
+    }
+}
+
+define_class!(
     /// Contêiner do painel lateral: **Esc** com o foco nos controles nativos do
     /// painel (campo, botões) fecha a janela de login sobreposta ou o painel, como o
     /// botão **Fechar**. Com o foco na página, o Esc é da página
@@ -868,6 +1126,18 @@ struct AppDelegateIvars {
     history_controls: OnceCell<HistoryControls>,
     catalog_controls: OnceCell<CatalogControls>,
     login_controls: OnceCell<LoginControls>,
+    settings_controls: OnceCell<SettingsControls>,
+    settings_logout_account_ids: RefCell<Vec<Uuid>>,
+    extra_game_module_entries: RefCell<Vec<GameModuleSettingsEntry>>,
+    input_sync: RefCell<InputSyncState>,
+    update_state: RefCell<UpdateUiState>,
+    update_sheet: OnceCell<UpdateSheetControls>,
+    popout_windows: RefCell<HashMap<Uuid, PopoutWindowEntry>>,
+    popout_action_account_ids: RefCell<Vec<Uuid>>,
+    heartbeat_timer: RefCell<Option<Retained<NSTimer>>>,
+    last_heartbeat_ok_at: RefCell<HashMap<Uuid, i64>>,
+    /// Última checagem dos votos: o fim da espera avisa quando cai entre duas checagens.
+    last_vote_check_at: Cell<i64>,
     /// Conta exibida no cofre de login.
     login_account_id: Cell<Option<Uuid>>,
     login_feedback: RefCell<Option<LoginFeedback>>,
@@ -879,6 +1149,10 @@ struct AppDelegateIvars {
     catalog_cards: RefCell<Vec<CatalogCardActions>>,
     activation_controls: OnceCell<ActivationControls>,
     live_panel_controls: OnceCell<LivePanelControls>,
+    pokeafk_hub: OnceCell<PokeAfkHubControls>,
+    pokeafk_engine: RefCell<Option<PokeAfkEngineControls>>,
+    pokeafk_state: RefCell<PokeAfkRuntimeState>,
+    side_panel_mode: Cell<SidePanelMode>,
     panel_session: RefCell<Option<PanelSession>>,
     /// Perfil persistente do painel, criado no primeiro uso e mantido até o fim do
     /// processo para o WebKit gravar os cookies (login) em disco ao sair.
@@ -955,6 +1229,7 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             self.invalidate_chrome();
+            self.sync_pokeafk_theme();
         }
 
         #[unsafe(method(windowDidResignKey:))]
@@ -971,6 +1246,7 @@ define_class!(
         #[unsafe(method(windowWillMiniaturize:))]
         fn window_will_miniaturize(&self, _notification: &NSNotification) {
             self.ivars().window_state.set(WindowState::Minimized);
+            self.sync_popout_windows_visibility(WindowState::Minimized);
             self.relayout_views();
             self.rebuild_status_menu();
         }
@@ -978,6 +1254,7 @@ define_class!(
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _notification: &NSNotification) {
             self.ivars().window_state.set(WindowState::Minimized);
+            self.sync_popout_windows_visibility(WindowState::Minimized);
             self.relayout_views();
             self.rebuild_status_menu();
         }
@@ -985,6 +1262,7 @@ define_class!(
         #[unsafe(method(windowDidDeminiaturize:))]
         fn window_did_deminiaturize(&self, _notification: &NSNotification) {
             self.ivars().window_state.set(WindowState::Visible);
+            self.sync_popout_windows_visibility(WindowState::Visible);
             self.relayout_views();
             self.rebuild_status_menu();
             self.focus_active_surface();
@@ -1019,6 +1297,44 @@ define_class!(
             }
         }
 
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn web_view_decide_policy_for_navigation_action(
+            &self,
+            web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let target_frame = unsafe { navigation_action.targetFrame() };
+            let is_main_frame = target_frame
+                .as_ref()
+                .map(|f| unsafe { f.isMainFrame() })
+                .unwrap_or(true);
+            let url = navigation_action_url(navigation_action);
+            let group_key = self
+                .account_id_for_webview(web_view)
+                .and_then(|id| self.group_key_for_account(id))
+                .unwrap_or_default();
+
+            let decision = evaluate_game_navigation(&group_key, &url, is_main_frame);
+            match decision {
+                GameNavigationDecision::AllowInTab | GameNavigationDecision::AllowOAuthInTab => {
+                    decision_handler.call((WKNavigationActionPolicy::Allow,));
+                }
+                GameNavigationDecision::OpenExternalBrowser => {
+                    decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                    let user_link = target_frame.is_none()
+                        || unsafe { navigation_action.navigationType() }
+                            == WKNavigationType::LinkActivated;
+                    if user_link {
+                        let _ = self.open_url_in_default_browser(&url);
+                    }
+                }
+                GameNavigationDecision::Block => {
+                    decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                }
+            }
+        }
+
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
         fn web_view_decide_policy_for_navigation_response(
             &self,
@@ -1027,12 +1343,19 @@ define_class!(
             decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
         ) {
             let is_main = unsafe { navigation_response.isForMainFrame() };
-            if is_main {
-                if let Some(account_id) = self.account_id_for_webview(web_view) {
-                    let response = unsafe { navigation_response.response() };
-                    let is_http: bool =
-                        unsafe { msg_send![&*response, isKindOfClass: NSHTTPURLResponse::class()] };
-                    if is_http {
+            let can_show = unsafe { navigation_response.canShowMIMEType() };
+            let response = unsafe { navigation_response.response() };
+            let is_http: bool =
+                unsafe { msg_send![&*response, isKindOfClass: NSHTTPURLResponse::class()] };
+            let mut content_disposition: Option<String> = None;
+
+            if is_http {
+                let cd: Option<Retained<NSString>> = unsafe {
+                    msg_send![&*response, valueForHTTPHeaderField: ns_string!("Content-Disposition")]
+                };
+                content_disposition = cd.map(|s| s.to_string());
+                if is_main {
+                    if let Some(account_id) = self.account_id_for_webview(web_view) {
                         let status_code: NSInteger = unsafe { msg_send![&*response, statusCode] };
                         if let Ok(code_u16) = u16::try_from(status_code) {
                             self.ivars()
@@ -1043,6 +1366,13 @@ define_class!(
                     }
                 }
             }
+
+            if is_download_response(can_show, content_disposition.as_deref()) {
+                eprintln!("[idle-hub] download bloqueado em aba de jogo");
+                decision_handler.call((WKNavigationResponsePolicy::Cancel,));
+                return;
+            }
+
             decision_handler.call((WKNavigationResponsePolicy::Allow,));
         }
 
@@ -1154,6 +1484,34 @@ define_class!(
                 NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
                 std::ptr::null_mut(),
             ));
+        }
+    }
+
+    unsafe impl WKUIDelegate for AppDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn game_web_view_create_web_view(
+            &self,
+            web_view: &WKWebView,
+            _configuration: &WKWebViewConfiguration,
+            navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            let url = navigation_action_url(navigation_action);
+            let group_key = self
+                .account_id_for_webview(web_view)
+                .and_then(|id| self.group_key_for_account(id))
+                .unwrap_or_default();
+            match evaluate_game_navigation(&group_key, &url, true) {
+                GameNavigationDecision::AllowInTab | GameNavigationDecision::AllowOAuthInTab => {
+                    let request = unsafe { navigation_action.request() };
+                    let _ = unsafe { web_view.loadRequest(&request) };
+                }
+                GameNavigationDecision::OpenExternalBrowser => {
+                    let _ = self.open_url_in_default_browser(&url);
+                }
+                GameNavigationDecision::Block => {}
+            }
+            None
         }
     }
 
@@ -1320,9 +1678,224 @@ define_class!(
             let _ = self.update_sidebar_state(SidebarState::toggle_compact);
         }
 
+        #[unsafe(method(openAccountPickerMenu:))]
+        fn action_open_account_picker_menu(&self, sender: &NSButton) {
+            self.show_account_picker_menu(sender);
+        }
+
         #[unsafe(method(selectAccountFromPicker:))]
-        fn action_select_account_from_picker(&self, sender: &NSPopUpButton) {
-            self.select_account_from_picker(sender.indexOfSelectedItem());
+        fn action_select_account_from_picker(&self, sender: &NSMenuItem) {
+            self.select_account_from_picker(sender.tag());
+        }
+
+        #[unsafe(method(optimizeMemoryNow:))]
+        fn action_optimize_memory_now(&self, _sender: Option<&AnyObject>) {
+            self.optimize_memory_tabs(None, None);
+        }
+
+        #[unsafe(method(optimizeAccountRamFromSidebar:))]
+        fn action_optimize_account_ram_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                self.optimize_memory_tabs(None, Some(account_id));
+            }
+        }
+
+        #[unsafe(method(openGroupCardMenu:))]
+        fn action_open_group_card_menu(&self, sender: &NSButton) {
+            self.show_group_card_menu(sender);
+        }
+
+        #[unsafe(method(refreshGroupFromCardMenu:))]
+        fn action_refresh_group_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                self.select_group_and_refresh(group_id);
+            }
+        }
+
+        #[unsafe(method(optimizeGroupRamFromCardMenu:))]
+        fn action_optimize_group_ram_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                self.optimize_memory_tabs(Some(group_id), None);
+            }
+        }
+
+        #[unsafe(method(openGroupInGridFromCardMenu:))]
+        fn action_open_group_in_grid_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                let _ = self.select_group(group_id);
+                let _ = self.set_view_mode(ViewMode::Grid, true);
+            }
+        }
+
+        #[unsafe(method(toggleMuteGroupFromCardMenu:))]
+        fn action_toggle_mute_group_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                self.toggle_mute_entire_group(group_id);
+            }
+        }
+
+        #[unsafe(method(openGroupTopIdleVoteFromCardMenu:))]
+        fn action_open_group_topidle_vote_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                self.vote_for_group_or_account(group_id, None);
+            }
+        }
+
+        #[unsafe(method(moveGroupUpFromCardMenu:))]
+        fn action_move_group_up_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                self.move_group_in_sidebar(group_id, -1);
+            }
+        }
+
+        #[unsafe(method(moveGroupDownFromCardMenu:))]
+        fn action_move_group_down_from_card_menu(&self, sender: Option<&AnyObject>) {
+            if let Some(group_id) = id_for_sender_tag(&self.ivars().sidebar_group_ids, sender) {
+                self.move_group_in_sidebar(group_id, 1);
+            }
+        }
+
+        #[unsafe(method(voteFromSidebarAccount:))]
+        fn action_vote_from_sidebar_account(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                let group_id = {
+                    let guard = self.ivars().context.borrow();
+                    guard
+                        .as_ref()
+                        .and_then(|ctx| ctx.hub.find_account(account_id).ok().flatten())
+                        .map(|a| a.group_id)
+                };
+                if let Some(group_id) = group_id {
+                    self.vote_for_group_or_account(group_id, Some(account_id));
+                }
+            }
+        }
+
+        #[unsafe(method(voteFromTopBar:))]
+        fn action_vote_from_top_bar(&self, _sender: Option<&AnyObject>) {
+            let account = self.ivars().context.borrow().as_ref().and_then(|ctx| {
+                ctx.hub.find_account(ctx.hub.selected_account_id()?).ok()?
+            });
+            if let Some(account) = account {
+                self.vote_for_group_or_account(account.group_id, Some(account.id));
+            }
+        }
+
+        #[unsafe(method(setAccountTagPresetFromSidebar:))]
+        fn action_set_account_tag_preset_from_sidebar(&self, sender: &NSMenuItem) {
+            let raw = sender.tag();
+            if raw < 0 {
+                return;
+            }
+            let acc_idx = raw / 16;
+            let code = raw % 16;
+            let account_id = self
+                .ivars()
+                .sidebar_account_ids
+                .borrow()
+                .get(acc_idx as usize)
+                .copied();
+            if let Some(account_id) = account_id {
+                let new_tag = match code {
+                    0 => Some("Principal"),
+                    1 => Some("Alt Farm"),
+                    2 => Some("Mercado"),
+                    3 => Some("Shiny"),
+                    _ => None,
+                };
+                let current_color = {
+                    let guard = self.ivars().context.borrow();
+                    guard
+                        .as_ref()
+                        .and_then(|ctx| ctx.hub.find_account(account_id).ok().flatten())
+                        .and_then(|a| a.accent_color_idx)
+                };
+                if let Some(ctx) = self.ivars().context.borrow_mut().as_mut() {
+                    let _ = ctx
+                        .hub
+                        .set_account_customization(account_id, new_tag, current_color);
+                }
+                self.rebuild_sidebar();
+            }
+        }
+
+        #[unsafe(method(setAccountColorPresetFromSidebar:))]
+        fn action_set_account_color_preset_from_sidebar(&self, sender: &NSMenuItem) {
+            let raw = sender.tag();
+            if raw < 0 {
+                return;
+            }
+            let acc_idx = raw / 16;
+            let code = raw % 16;
+            let account_id = self
+                .ivars()
+                .sidebar_account_ids
+                .borrow()
+                .get(acc_idx as usize)
+                .copied();
+            if let Some(account_id) = account_id {
+                let new_color = if code >= 15 {
+                    None
+                } else {
+                    Some((code as u8) % 8)
+                };
+                let current_tag = {
+                    let guard = self.ivars().context.borrow();
+                    guard
+                        .as_ref()
+                        .and_then(|ctx| ctx.hub.find_account(account_id).ok().flatten())
+                        .and_then(|a| a.custom_tag)
+                };
+                if let Some(ctx) = self.ivars().context.borrow_mut().as_mut() {
+                    let _ = ctx.hub.set_account_customization(
+                        account_id,
+                        current_tag.as_deref(),
+                        new_color,
+                    );
+                }
+                self.rebuild_sidebar();
+            }
+        }
+
+        #[unsafe(method(moveAccountUpFromSidebar:))]
+        fn action_move_account_up_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                self.move_account_in_sidebar(account_id, -1);
+            }
+        }
+
+        #[unsafe(method(moveAccountDownFromSidebar:))]
+        fn action_move_account_down_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                self.move_account_in_sidebar(account_id, 1);
+            }
+        }
+
+        #[unsafe(method(selectRamThresholdFromSettings:))]
+        fn action_select_ram_threshold_from_settings(&self, sender: &NSButton) {
+            let mb = sender.tag().max(256) as u32;
+            self.mutate_settings(|s| s.ram_alert_threshold_mb = mb);
+            self.refresh_sidebar_memory();
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+        }
+
+        #[unsafe(method(selectAutoOptimizeHoursFromSettings:))]
+        fn action_select_auto_optimize_hours_from_settings(&self, sender: &NSButton) {
+            let hours = sender.tag().clamp(0, 24) as u8;
+            self.mutate_settings(|s| s.auto_optimize_ram_hours = hours);
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+        }
+
+        #[unsafe(method(toggleVoteReminderSetting:))]
+        fn action_toggle_vote_reminder_setting(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            self.mutate_settings(|s| s.vote_reminder_enabled = enabled);
+            self.rebuild_sidebar();
+            self.sync_vote_pill();
         }
 
         #[unsafe(method(selectAccountFromStatusMenu:))]
@@ -1509,7 +2082,7 @@ define_class!(
 
         #[unsafe(method(toggleLivePanel:))]
         fn action_toggle_live_panel(&self, _sender: Option<&AnyObject>) {
-            if self.ivars().showing_live_panel.get() {
+            if self.ivars().side_panel_mode.get() == SidePanelMode::Live {
                 self.close_live_panel();
             } else {
                 if self.ivars().window_state.get() != WindowState::Visible {
@@ -1517,6 +2090,15 @@ define_class!(
                 }
                 self.open_live_panel();
             }
+        }
+
+
+        #[unsafe(method(togglePokeAfkHub:))]
+        fn action_toggle_pokeafk_hub(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
+            self.toggle_pokeafk_hub();
         }
 
         #[unsafe(method(closeWebPanel:))]
@@ -1594,6 +2176,7 @@ define_class!(
             self.rebuild_info_panel();
             self.relayout_views();
             self.invalidate_chrome();
+            self.sync_pokeafk_theme();
         }
 
         #[unsafe(method(workspaceDidWake:))]
@@ -1626,6 +2209,299 @@ define_class!(
             let defer = self.ivars().defer_quit_terminate.get();
             self.quit_app_cleanly(defer);
         }
+
+        // --- Ações da Fase 1: Ajustes, Zoom, Mute, Pop-out, Atualizar todas, Sair da conta, Atualizações ---
+
+        #[unsafe(method(toggleSettingsPanel:))]
+        fn action_toggle_settings_panel(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().window_state.get() != WindowState::Visible {
+                self.apply_window_state(WindowState::Visible);
+            }
+            self.toggle_settings_panel();
+        }
+
+        #[unsafe(method(closeSettingsPanel:))]
+        fn action_close_settings_panel(&self, _sender: Option<&AnyObject>) {
+            self.close_settings_panel();
+        }
+
+        #[unsafe(method(selectDesignThemeFromSettings:))]
+        fn action_select_design_theme_from_settings(&self, sender: &NSButton) {
+            let chosen = crate::settings::DesignTheme::from_index(sender.tag().max(0) as usize);
+            self.mutate_settings(|s| s.design_theme = chosen);
+            if let Some(ctrl) = self.ivars().settings_controls.get() {
+                *ctrl.feedback_text.borrow_mut() = Some((
+                    format!("Tema alterado para {}.", chosen.title()),
+                    false,
+                ));
+            }
+            self.apply_design_theme_to_ui();
+        }
+
+        #[unsafe(method(toggleAutoReopenSetting:))]
+        fn action_toggle_auto_reopen_setting(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            self.mutate_settings(|s| s.auto_reopen_enabled = enabled);
+        }
+
+        #[unsafe(method(saveRecoveryTimeoutsSetting:))]
+        fn action_save_recovery_timeouts_setting(&self, _sender: Option<&AnyObject>) {
+            self.save_recovery_timeouts_from_settings();
+        }
+
+        #[unsafe(method(toggleOpenAccountsOnStartupSetting:))]
+        fn action_toggle_open_accounts_on_startup_setting(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            self.mutate_settings(|s| s.open_accounts_on_startup = enabled);
+        }
+
+        #[unsafe(method(selectAudioMuteModeFromSettings:))]
+        fn action_select_audio_mute_mode_from_settings(&self, sender: &NSButton) {
+            let mode = match sender.tag() {
+                1 => AudioMuteMode::MuteGame,
+                2 => AudioMuteMode::MuteAll,
+                _ => AudioMuteMode::Normal,
+            };
+            self.mutate_settings(|s| s.audio_mute_mode = mode);
+            self.apply_audio_settings_to_all_webviews();
+            self.sync_top_bar();
+            self.sync_all_popout_headers();
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+            self.relayout_views();
+        }
+
+        #[unsafe(method(toggleAlertsEnabledSetting:))]
+        fn action_toggle_alerts_enabled_setting(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            self.mutate_settings(|s| s.alerts_enabled = enabled);
+        }
+
+        #[unsafe(method(toggleAlertSoundEnabledSetting:))]
+        fn action_toggle_alert_sound_enabled_setting(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            self.mutate_settings(|s| s.alert_sound_enabled = enabled);
+        }
+
+        #[unsafe(method(clearAccountLoginFromSettings:))]
+        fn action_clear_account_login_from_settings(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) =
+                id_for_sender_tag(&self.ivars().settings_logout_account_ids, sender)
+            {
+                let acc_label = self
+                    .account_display_name(account_id)
+                    .unwrap_or_else(|| "esta conta".to_string());
+                if self.confirm_destructive(
+                    &format!("Sair da conta “{acc_label}” e limpar dados de login?"),
+                    "Cookies, armazenamento local e cache desta conta serão apagados e o jogo será recarregado. O perfil e o histórico continuam salvos.",
+                    "Sair da conta",
+                ) {
+                    let _ = self.clear_account_login_data(account_id);
+                }
+            }
+        }
+
+        #[unsafe(method(clearAccountLoginFromSidebar:))]
+        fn action_clear_account_login_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                let acc_label = self
+                    .account_display_name(account_id)
+                    .unwrap_or_else(|| "esta conta".to_string());
+                if self.confirm_destructive(
+                    &format!("Sair da conta “{acc_label}” e limpar dados de login?"),
+                    "Cookies, armazenamento local e cache desta conta serão apagados e o jogo será recarregado. O perfil e o histórico continuam salvos.",
+                    "Sair da conta",
+                ) {
+                    let _ = self.clear_account_login_data(account_id);
+                }
+            }
+        }
+
+        #[unsafe(method(cycleGlobalAudioMuteMode:))]
+        fn action_cycle_global_audio_mute_mode(&self, _sender: Option<&AnyObject>) {
+            let next = self.current_app_settings().audio_mute_mode.next();
+            self.mutate_settings(|s| s.audio_mute_mode = next);
+            self.apply_audio_settings_to_all_webviews();
+            self.sync_top_bar();
+            self.sync_all_popout_headers();
+            self.relayout_views();
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+        }
+
+        #[unsafe(method(toggleMuteFocusedAccount:))]
+        fn action_toggle_mute_focused_account(&self, _sender: Option<&AnyObject>) {
+            if let Some(account_id) = self.active_target_account_id() {
+                let _ = self.toggle_account_mute(account_id);
+            }
+        }
+
+        #[unsafe(method(toggleMuteGridTile:))]
+        fn action_toggle_mute_grid_tile(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().grid_slot_account_ids, sender)
+            {
+                let _ = self.toggle_account_mute(account_id);
+            }
+        }
+
+        #[unsafe(method(toggleSyncGridTile:))]
+        fn action_toggle_sync_grid_tile(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().grid_slot_account_ids, sender)
+            {
+                let _ = self.toggle_input_sync_for_account(account_id);
+            }
+        }
+
+        #[unsafe(method(toggleInputSyncShortcut:))]
+        fn action_toggle_input_sync_shortcut(&self, _sender: Option<&AnyObject>) {
+            let _ = self.toggle_input_sync_shortcut();
+        }
+
+        #[unsafe(method(toggleMuteAccountFromSidebar:))]
+        fn action_toggle_mute_account_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                let _ = self.toggle_account_mute(account_id);
+            }
+        }
+
+        #[unsafe(method(zoomInFocusedAccount:))]
+        fn action_zoom_in_focused_account(&self, _sender: Option<&AnyObject>) {
+            if let Some(account_id) = self.active_target_account_id() {
+                let _ = self.adjust_account_zoom(account_id, ZOOM_STEP_PERCENT as i16);
+            }
+        }
+
+        #[unsafe(method(zoomOutFocusedAccount:))]
+        fn action_zoom_out_focused_account(&self, _sender: Option<&AnyObject>) {
+            if let Some(account_id) = self.active_target_account_id() {
+                let _ = self.adjust_account_zoom(account_id, -(ZOOM_STEP_PERCENT as i16));
+            }
+        }
+
+        #[unsafe(method(zoomResetFocusedAccount:))]
+        fn action_zoom_reset_focused_account(&self, _sender: Option<&AnyObject>) {
+            if let Some(account_id) = self.active_target_account_id() {
+                let _ = self.set_account_zoom_exact(account_id, DEFAULT_ZOOM_PERCENT);
+            }
+        }
+
+        #[unsafe(method(resetZoomAccountFromSidebar:))]
+        fn action_reset_zoom_account_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                let _ = self.set_account_zoom_exact(account_id, DEFAULT_ZOOM_PERCENT);
+            }
+        }
+
+        #[unsafe(method(togglePopoutFocusedAccount:))]
+        fn action_toggle_popout_focused_account(&self, _sender: Option<&AnyObject>) {
+            if let Some(account_id) = self.current_selected_account_id() {
+                if self.is_account_popped_out(account_id) {
+                    self.reattach_popout_account(account_id);
+                } else {
+                    let _ = self.pop_out_account(account_id);
+                }
+            }
+        }
+
+        #[unsafe(method(popoutGridTile:))]
+        fn action_popout_grid_tile(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().grid_slot_account_ids, sender)
+            {
+                if self.is_account_popped_out(account_id) {
+                    self.reattach_popout_account(account_id);
+                } else {
+                    let _ = self.pop_out_account(account_id);
+                }
+            }
+        }
+
+        #[unsafe(method(togglePopoutAccountFromSidebar:))]
+        fn action_toggle_popout_account_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                if self.is_account_popped_out(account_id) {
+                    self.reattach_popout_account(account_id);
+                } else {
+                    let _ = self.pop_out_account(account_id);
+                }
+            }
+        }
+
+        #[unsafe(method(popoutZoomOut:))]
+        fn action_popout_zoom_out(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) =
+                id_for_sender_tag(&self.ivars().popout_action_account_ids, sender)
+            {
+                let _ = self.adjust_account_zoom(account_id, -(ZOOM_STEP_PERCENT as i16));
+            }
+        }
+
+        #[unsafe(method(popoutZoomIn:))]
+        fn action_popout_zoom_in(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) =
+                id_for_sender_tag(&self.ivars().popout_action_account_ids, sender)
+            {
+                let _ = self.adjust_account_zoom(account_id, ZOOM_STEP_PERCENT as i16);
+            }
+        }
+
+        #[unsafe(method(popoutToggleMute:))]
+        fn action_popout_toggle_mute(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) =
+                id_for_sender_tag(&self.ivars().popout_action_account_ids, sender)
+            {
+                let _ = self.toggle_account_mute(account_id);
+            }
+        }
+
+        #[unsafe(method(popoutReloadAccount:))]
+        fn action_popout_reload_account(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) =
+                id_for_sender_tag(&self.ivars().popout_action_account_ids, sender)
+            {
+                self.reload_webview_in_place(account_id);
+            }
+        }
+
+        #[unsafe(method(popoutReturnToGrid:))]
+        fn action_popout_return_to_grid(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) =
+                id_for_sender_tag(&self.ivars().popout_action_account_ids, sender)
+            {
+                self.reattach_popout_account(account_id);
+            }
+        }
+
+        #[unsafe(method(refreshCurrentGroup:))]
+        fn action_refresh_current_group(&self, _sender: Option<&AnyObject>) {
+            let _ = self.refresh_current_group();
+        }
+
+        #[unsafe(method(checkUpdatesNow:))]
+        fn action_check_updates_now(&self, _sender: Option<&AnyObject>) {
+            self.spawn_update_check(true);
+        }
+
+        #[unsafe(method(openUpdateDialog:))]
+        fn action_open_update_dialog(&self, _sender: Option<&AnyObject>) {
+            self.open_update_sheet();
+        }
+
+        #[unsafe(method(closeUpdateDialog:))]
+        fn action_close_update_dialog(&self, _sender: Option<&AnyObject>) {
+            self.close_update_sheet();
+        }
+
+        #[unsafe(method(startUpdateDownload:))]
+        fn action_start_update_download(&self, _sender: Option<&AnyObject>) {
+            self.start_update_download();
+        }
+
+        #[unsafe(method(dismissAvailableUpdate:))]
+        fn action_dismiss_available_update(&self, _sender: Option<&AnyObject>) {
+            self.dismiss_available_update();
+        }
     }
 );
 
@@ -1643,7 +2519,26 @@ impl AppDelegate {
         } else {
             MainOverlay::None
         };
-        let recovery_config = RecoveryConfig::new(context.config.reconnect_backoff_ms.clone());
+        let initial_settings = context.hub.settings().clone();
+        let initial_pokeafk_diag = context
+            .hub
+            .storage()
+            .get_pokeafk_diagnostic_enabled()
+            .unwrap_or(false);
+        let initial_pokeafk_dock = context
+            .hub
+            .storage()
+            .get_pokeafk_dock_mode()
+            .unwrap_or_default();
+        let initial_radar_fps = context
+            .hub
+            .storage()
+            .list_recent_radar_fingerprints(2_000)
+            .unwrap_or_default();
+        let mut recovery_config = RecoveryConfig::new(context.config.reconnect_backoff_ms.clone());
+        recovery_config.auto_reopen_enabled = initial_settings.auto_reopen_enabled;
+        recovery_config.freeze_timeout_secs = initial_settings.freeze_timeout_secs;
+        recovery_config.disconnect_reopen_secs = initial_settings.disconnect_reopen_secs;
 
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
             context: RefCell::new(Some(context)),
@@ -1669,6 +2564,17 @@ impl AppDelegate {
             history_controls: OnceCell::new(),
             catalog_controls: OnceCell::new(),
             login_controls: OnceCell::new(),
+            settings_controls: OnceCell::new(),
+            settings_logout_account_ids: RefCell::new(Vec::new()),
+            extra_game_module_entries: RefCell::new(Vec::new()),
+            input_sync: RefCell::new(InputSyncState::new()),
+            update_state: RefCell::new(UpdateUiState::default()),
+            update_sheet: OnceCell::new(),
+            popout_windows: RefCell::new(HashMap::new()),
+            popout_action_account_ids: RefCell::new(Vec::new()),
+            heartbeat_timer: RefCell::new(None),
+            last_heartbeat_ok_at: RefCell::new(HashMap::new()),
+            last_vote_check_at: Cell::new(unix_now()),
             login_account_id: Cell::new(None),
             login_feedback: RefCell::new(None),
             login_password_revealed: Cell::new(false),
@@ -1678,6 +2584,14 @@ impl AppDelegate {
             catalog_cards: RefCell::new(Vec::new()),
             activation_controls: OnceCell::new(),
             live_panel_controls: OnceCell::new(),
+            pokeafk_hub: OnceCell::new(),
+            pokeafk_engine: RefCell::new(None),
+            pokeafk_state: RefCell::new(PokeAfkRuntimeState::new(
+                initial_pokeafk_diag,
+                initial_pokeafk_dock,
+                initial_radar_fps,
+            )),
+            side_panel_mode: Cell::new(SidePanelMode::Closed),
             panel_session: RefCell::new(None),
             web_panel_data_store: OnceCell::new(),
             captured_browser_urls: RefCell::new(Vec::new()),
@@ -1711,7 +2625,14 @@ impl AppDelegate {
 
     fn setup_runtime(&self) {
         let mtm = MainThreadMarker::from(self);
-        let (config, restored_active_accounts, restored_view_mode, group_names) = {
+        let (
+            config,
+            restored_active_accounts,
+            restored_view_mode,
+            group_names,
+            initial_settings,
+            link_tx,
+        ) = {
             let guard = self.ivars().context.borrow();
             let ctx = guard.as_ref().expect("RuntimeContext indisponível");
             let groups = ctx.hub.sidebar_groups().unwrap_or_default();
@@ -1720,11 +2641,28 @@ impl AppDelegate {
                 .map(|g| (g.group.id, g.group.name.clone()))
                 .collect();
             let active = ctx.hub.active_accounts().unwrap_or_default();
-            (ctx.config.clone(), active, ctx.hub.view_mode(), group_names)
+            (
+                ctx.config.clone(),
+                active,
+                ctx.hub.view_mode(),
+                group_names,
+                ctx.hub.settings().clone(),
+                ctx.link_event_tx.clone(),
+            )
         };
 
         self.ivars().view_mode.set(restored_view_mode);
-        *self.ivars().notifier.borrow_mut() = Some(MacOsNotificationCenter::new(mtm));
+        let mut notifier = MacOsNotificationCenter::new(mtm);
+        notifier.set_audio_policy(
+            initial_settings.alerts_enabled,
+            initial_settings.alert_sound_enabled,
+            initial_settings.audio_mute_mode,
+        );
+        notifier.set_click_handler(move |account_id| {
+            let _ = link_tx.send(LinkUiEvent::FocusAccountFromNotification { account_id });
+            wake_main_thread();
+        });
+        *self.ivars().notifier.borrow_mut() = Some(notifier);
 
         let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
         unsafe {
@@ -1748,7 +2686,7 @@ impl AppDelegate {
         self.setup_window(mtm);
 
         let activation_ready = self.activation_allows_games();
-        if activation_ready {
+        if activation_ready && initial_settings.open_accounts_on_startup {
             for account in &restored_active_accounts {
                 let game_name = group_names
                     .get(&account.group_id)
@@ -1758,7 +2696,8 @@ impl AppDelegate {
             }
         }
 
-        let has_selected = self.current_selected_account_id().is_some();
+        let has_selected = self.current_selected_account_id().is_some()
+            && !self.ivars().webviews.borrow().is_empty();
         self.ivars().overlay.set(if has_selected {
             MainOverlay::None
         } else {
@@ -1774,6 +2713,7 @@ impl AppDelegate {
         self.update_window_title();
         self.apply_window_state(config.initial_window_state);
         self.focus_active_surface();
+        self.start_heartbeat_timer();
 
         // Verificação assíncrona em segundo plano: não bloqueia a abertura offline dos jogos,
         // mas detecta revogação explícita quando o servidor do hub estiver acessível.
@@ -1783,6 +2723,9 @@ impl AppDelegate {
 
         // O catálogo é público: atualiza a cópia local em segundo plano desde o início.
         self.spawn_catalog_refresh();
+
+        // Verifica silenciosamente se há nova versão disponível no GitHub Releases.
+        self.spawn_update_check(false);
 
         if let Some(secs) = config.auto_exit_secs {
             thread::spawn(move || {
@@ -1799,6 +2742,25 @@ impl AppDelegate {
         // Menu da aplicação (Idle Hub)
         let app_menu_item = NSMenuItem::new(mtm);
         let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Idle Hub"));
+        let settings_item = self.make_menu_item(
+            mtm,
+            "Ajustes…",
+            sel!(toggleSettingsPanel:),
+            ",",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        app_menu.addItem(&settings_item);
+        let check_updates_item = self.make_menu_item(
+            mtm,
+            "Verificar atualizações…",
+            sel!(checkUpdatesNow:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        app_menu.addItem(&check_updates_item);
+        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         let verify_link_item = self.make_menu_item(
             mtm,
             "Verificar vínculo do Mac",
@@ -1912,6 +2874,47 @@ impl AppDelegate {
             Some(self),
         );
         tabs_menu.addItem(&close_tab_item);
+        tabs_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let refresh_group_item = self.make_menu_item(
+            mtm,
+            "Atualizar todas do grupo",
+            sel!(refreshCurrentGroup:),
+            "R",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Some(self),
+        );
+        tabs_menu.addItem(&refresh_group_item);
+
+        let sync_controls_item = self.make_menu_item(
+            mtm,
+            "Sincronizar controles (⇆)",
+            sel!(toggleInputSyncShortcut:),
+            "S",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Some(self),
+        );
+        tabs_menu.addItem(&sync_controls_item);
+
+        let mute_account_item = self.make_menu_item(
+            mtm,
+            "Silenciar / ativar som da conta",
+            sel!(toggleMuteFocusedAccount:),
+            "M",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Some(self),
+        );
+        tabs_menu.addItem(&mute_account_item);
+
+        let popout_account_item = self.make_menu_item(
+            mtm,
+            "Destacar conta em janela (⧉)",
+            sel!(togglePopoutFocusedAccount:),
+            "P",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Some(self),
+        );
+        tabs_menu.addItem(&popout_account_item);
         tabs_menu_item.setSubmenu(Some(&tabs_menu));
         main_menu.addItem(&tabs_menu_item);
 
@@ -1970,6 +2973,17 @@ impl AppDelegate {
             Some(self),
         );
         view_menu.addItem(&live_item);
+
+        let pokeafk_item = self.make_menu_item(
+            mtm,
+            "Central pokeAFK",
+            sel!(togglePokeAfkHub:),
+            "K",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Some(self),
+        );
+        view_menu.addItem(&pokeafk_item);
+
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let sidebar_toggle_item = self.make_menu_item(
@@ -1990,6 +3004,35 @@ impl AppDelegate {
             Some(self),
         );
         view_menu.addItem(&sidebar_compact_item);
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let zoom_in_item = self.make_menu_item(
+            mtm,
+            "Aumentar zoom",
+            sel!(zoomInFocusedAccount:),
+            "=",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        view_menu.addItem(&zoom_in_item);
+        let zoom_out_item = self.make_menu_item(
+            mtm,
+            "Diminuir zoom",
+            sel!(zoomOutFocusedAccount:),
+            "-",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        view_menu.addItem(&zoom_out_item);
+        let zoom_reset_item = self.make_menu_item(
+            mtm,
+            "Zoom padrão (100%)",
+            sel!(zoomResetFocusedAccount:),
+            "0",
+            NSEventModifierFlags::Command,
+            Some(self),
+        );
+        view_menu.addItem(&zoom_reset_item);
 
         view_menu_item.setSubmenu(Some(&view_menu));
         main_menu.addItem(&view_menu_item);
@@ -2065,6 +3108,9 @@ impl AppDelegate {
             history_item,
             catalog_item,
             live_item,
+            pokeafk_item,
+            settings_item,
+            sync_controls_item,
             sidebar_toggle_item,
             sidebar_compact_item,
             account_slot_items,
@@ -2108,6 +3154,49 @@ impl AppDelegate {
         self.rebuild_status_menu();
     }
 
+    pub(super) fn sync_status_item_title(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let status_item = { self.ivars().status_item.borrow().clone() };
+        let Some(status_item) = status_item else {
+            return;
+        };
+        let active_count = self.ivars().webviews.borrow().len();
+        let (attention_count, reconnecting_count) = {
+            let rec = self.ivars().recovery.borrow();
+            (rec.attention_count(), rec.reconnecting_count())
+        };
+        let total_mem_str = self.app_memory().filter(|_| active_count > 0).map(|m| {
+            if m.total_bytes >= 1024 * 1024 * 1024 {
+                format!(
+                    "{:.1}G",
+                    (m.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+                )
+                .replace('.', ",")
+            } else {
+                format!(
+                    "{}M",
+                    ((m.total_bytes as f64) / (1024.0 * 1024.0)).round() as u64
+                )
+            }
+        });
+        if let Some(button) = status_item.button(mtm) {
+            let title = if attention_count > 0 {
+                format!("IdleHub {active_count} · !{attention_count}")
+            } else if reconnecting_count > 0 {
+                format!("IdleHub {active_count} · ↻{reconnecting_count}")
+            } else if let Some(mem) = &total_mem_str {
+                format!("IdleHub {active_count} · {mem}")
+            } else if active_count > 0 {
+                format!("IdleHub ({active_count})")
+            } else {
+                "IdleHub".to_string()
+            };
+            if button.title().to_string() != title {
+                button.setTitle(&NSString::from_str(&title));
+            }
+        }
+    }
+
     fn rebuild_status_menu(&self) {
         let mtm = MainThreadMarker::from(self);
         let status_item = { self.ivars().status_item.borrow().clone() };
@@ -2133,18 +3222,20 @@ impl AppDelegate {
         };
         let view_mode = self.ivars().view_mode.get();
         let window_state = self.ivars().window_state.get();
+        let settings = self.current_app_settings();
+        let app_mem_label = self
+            .app_memory()
+            .filter(|_| active_count > 0)
+            .map(|m| crate::memory::app_total_label(Some(&m)));
+        let last_alert = self
+            .ivars()
+            .pokeafk_state
+            .borrow()
+            .last_alert_summary
+            .clone();
 
+        self.sync_status_item_title();
         if let Some(button) = status_item.button(mtm) {
-            let title = if attention_count > 0 {
-                format!("IdleHub ({active_count} · !{attention_count})")
-            } else if reconnecting_count > 0 {
-                format!("IdleHub ({active_count} · ↻{reconnecting_count})")
-            } else if active_count > 0 {
-                format!("IdleHub ({active_count})")
-            } else {
-                "IdleHub".to_string()
-            };
-            button.setTitle(&NSString::from_str(&title));
             let state_desc = match window_state {
                 WindowState::Visible => "janela visível",
                 WindowState::Minimized => "janela minimizada",
@@ -2156,10 +3247,16 @@ impl AppDelegate {
             };
             let mut tip =
                 format!("Idle Hub — {active_count} sessões ativas · {mode_desc} · {state_desc}");
+            if let Some(ref mem) = app_mem_label {
+                tip.push_str(&format!(" · RAM {mem}"));
+            }
             if attention_count > 0 {
                 tip.push_str(&format!(" · {attention_count} precisa(m) de atenção"));
             } else if reconnecting_count > 0 {
                 tip.push_str(&format!(" · {reconnecting_count} reconectando"));
+            }
+            if let Some(ref alert) = last_alert {
+                tip.push_str(&format!("\nÚltimo alerta: {alert}"));
             }
             button.setToolTip(Some(&NSString::from_str(&tip)));
         }
@@ -2179,10 +3276,14 @@ impl AppDelegate {
             WindowState::Minimized => "Minimizado",
             WindowState::Hidden => "Em segundo plano",
         };
+        let ram_part = app_mem_label
+            .as_deref()
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
         let summary_text = match active_count {
             0 => format!("Nenhuma sessão ativa · {window_label}"),
-            1 => format!("1 sessão ativa · {mode_label} · {window_label}"),
-            n => format!("{n} sessões ativas · {mode_label} · {window_label}"),
+            1 => format!("1 sessão ativa{ram_part} · {mode_label}"),
+            n => format!("{n} sessões ativas{ram_part} · {mode_label}"),
         };
         let summary_item = self.make_menu_item(
             mtm,
@@ -2195,6 +3296,67 @@ impl AppDelegate {
         summary_item.setEnabled(false);
         menu.addItem(&summary_item);
         next_idx += 1;
+
+        if let Some(ref alert) = last_alert {
+            let alert_item = self.make_menu_item(
+                mtm,
+                &format!("Último alerta: {alert}"),
+                sel!(showWindow:),
+                "",
+                NSEventModifierFlags::empty(),
+                None,
+            );
+            alert_item.setEnabled(false);
+            menu.addItem(&alert_item);
+            next_idx += 1;
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        next_idx += 1;
+
+        // Ações rápidas ao vivo direto da barra de menus (Áudio, Otimizar RAM, Central pokeAFK)
+        let mute_item = self.make_menu_item(
+            mtm,
+            &format!(
+                "Áudio: {} (alternar)",
+                settings.audio_mute_mode.short_label()
+            ),
+            sel!(cycleGlobalAudioMuteMode:),
+            "",
+            NSEventModifierFlags::empty(),
+            Some(self),
+        );
+        menu.addItem(&mute_item);
+        actions.push(("cycle_audio".to_string(), next_idx));
+        next_idx += 1;
+
+        if active_count > 0 {
+            let opt_item = self.make_menu_item(
+                mtm,
+                "⚡ Otimizar RAM agora",
+                sel!(optimizeMemoryNow:),
+                "",
+                NSEventModifierFlags::empty(),
+                Some(self),
+            );
+            menu.addItem(&opt_item);
+            actions.push(("optimize_ram".to_string(), next_idx));
+            next_idx += 1;
+        }
+
+        if crate::game_modules::has_module_accounts(&groups, GameModuleId::PokeAfk) {
+            let pk_item = self.make_menu_item(
+                mtm,
+                "Abrir Central pokeAFK",
+                sel!(togglePokeAfkHub:),
+                "",
+                NSEventModifierFlags::empty(),
+                Some(self),
+            );
+            menu.addItem(&pk_item);
+            actions.push(("open_pokeafk".to_string(), next_idx));
+            next_idx += 1;
+        }
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         next_idx += 1;
@@ -2394,15 +3556,13 @@ impl AppDelegate {
             | NSWindowStyleMask::Miniaturizable
             | NSWindowStyleMask::Resizable;
 
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                initial_rect,
-                style_mask,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
+        let window = HubWindow::create(
+            mtm,
+            initial_rect,
+            style_mask,
+            NSBackingStoreType::Buffered,
+            false,
+        );
         unsafe {
             window.setReleasedWhenClosed(false);
         }
@@ -2436,7 +3596,7 @@ impl AppDelegate {
         root_view.addSubview(&main_area);
 
         // Container para WKWebViews (em Foco 100% tela; em Grade, backdrop + 4 molduras atrás das WebViews)
-        let game_container = NSView::initWithFrame(NSView::alloc(mtm), main_area.bounds());
+        let game_container = GameKeyAbsorbingView::new_with_frame(mtm, main_area.bounds());
         game_container.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -2478,16 +3638,26 @@ impl AppDelegate {
         login_controls.overlay.setHidden(true);
         main_area.addSubview(&login_controls.overlay);
 
+        // Tela dedicada de Ajustes (⌘,)
+        let settings_controls = self.build_settings_panel(mtm, main_area.bounds());
+        settings_controls.overlay.setHidden(true);
+        main_area.addSubview(&settings_controls.overlay);
+
         // Painel nativo de Ativação / Vínculo do Mac via navegador padrão (primeiro uso ou revogado)
         let activation_controls = self.build_activation_panel(mtm, main_area.bounds());
         activation_controls.overlay.setHidden(true);
         main_area.addSubview(&activation_controls.overlay);
+
+        // Central pokeAFK (UI híbrida: overlay na área principal OU painel lateral redimensionável)
+        let pokeafk_hub = self.build_pokeafk_hub(mtm, main_area.bounds(), root_bounds.size.height);
+        main_area.addSubview(&pokeafk_hub.main_overlay);
 
         // Painel de lives: fora da área principal, para os jogos continuarem visíveis ao lado
         let live_panel_controls = self.build_live_panel(mtm, root_bounds.size.height);
         live_panel_controls.divider.setHidden(true);
         live_panel_controls.panel.setHidden(true);
         root_view.addSubview(&live_panel_controls.panel);
+        root_view.addSubview(&pokeafk_hub.side_container);
         // A zona de arraste invade 4 pt de cada lado: fica por cima do jogo e do painel.
         root_view.addSubview(&live_panel_controls.divider);
 
@@ -2505,8 +3675,10 @@ impl AppDelegate {
         let _ = self.ivars().history_controls.set(history_controls);
         let _ = self.ivars().catalog_controls.set(catalog_controls);
         let _ = self.ivars().login_controls.set(login_controls);
+        let _ = self.ivars().settings_controls.set(settings_controls);
         let _ = self.ivars().activation_controls.set(activation_controls);
         let _ = self.ivars().live_panel_controls.set(live_panel_controls);
+        let _ = self.ivars().pokeafk_hub.set(pokeafk_hub);
         let _ = self.ivars().window.set(window);
     }
 
@@ -2744,7 +3916,12 @@ impl AppDelegate {
         }
     }
 
+    pub(super) fn is_side_panel_open(&self) -> bool {
+        self.ivars().side_panel_mode.get() != SidePanelMode::Closed
+    }
+
     fn open_live_panel(&self) {
+        self.ivars().side_panel_mode.set(SidePanelMode::Live);
         self.ivars().showing_live_panel.set(true);
         self.after_live_panel_toggle();
         if let (Some(window), Some(controls)) = (
@@ -2758,6 +3935,9 @@ impl AppDelegate {
     /// Fecha o painel e libera a WebView (e o processo WebContent dela). O perfil
     /// do painel, com o login, continua salvo.
     fn close_live_panel(&self) {
+        if self.ivars().side_panel_mode.get() == SidePanelMode::Live {
+            self.ivars().side_panel_mode.set(SidePanelMode::Closed);
+        }
         if !self.ivars().showing_live_panel.replace(false) {
             return;
         }
@@ -2813,7 +3993,7 @@ impl AppDelegate {
             .hub
             .web_panel_data_store_uuid();
         let mtm = MainThreadMarker::from(self);
-        let ns_uuid = NSUUID::from_bytes(*uuid.as_bytes());
+        let ns_uuid = nsuuid_from_uuid(uuid);
         let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&ns_uuid, mtm) };
         Some(
             self.ivars()
@@ -2831,12 +4011,38 @@ impl AppDelegate {
             .map(|ctx| ctx.hub.web_panel_data_store_uuid())
     }
 
+    /// Devolve o `WKWebsiteDataStore` adequado para a página do painel:
+    /// - Votação TopIdle de uma conta específica usa perfil isolado por conta (`account_id`),
+    ///   separado das outras contas e também separado do perfil do jogo.
+    /// - Lives e TopIdle global (catálogo/ranking) usam o perfil persistente do painel.
+    fn data_store_for_panel_page(&self, page: &PanelPage) -> Option<Retained<WKWebsiteDataStore>> {
+        if let PanelPage::TopIdle {
+            account_id: Some(acc_id),
+            ..
+        } = page
+        {
+            let mtm = MainThreadMarker::from(self);
+            let store_uuid = crate::topidle::topidle_data_store_uuid_for_account(*acc_id);
+            let ns_uuid = nsuuid_from_uuid(store_uuid);
+            return Some(unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&ns_uuid, mtm) });
+        }
+        self.web_panel_data_store()
+    }
+
+    /// Conta cujo perfil de votação está aberto no painel, se houver.
+    fn panel_topidle_account(&self) -> Option<Uuid> {
+        match self.ivars().panel_session.borrow().as_ref()?.page {
+            PanelPage::TopIdle { account_id, .. } => account_id,
+            _ => None,
+        }
+    }
+
     fn start_panel_webview(&self, page: PanelPage) {
         let mtm = MainThreadMarker::from(self);
         let Some(controls) = self.ivars().live_panel_controls.get() else {
             return;
         };
-        let Some(data_store) = self.web_panel_data_store() else {
+        let Some(data_store) = self.data_store_for_panel_page(&page) else {
             self.set_live_status(
                 "Perfil do painel indisponível.",
                 LiveStatusTone::Error,
@@ -2851,7 +4057,12 @@ impl AppDelegate {
         // Kick continua salvo). Nenhum script ou handler do hub é injetado.
         let wk_config = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe {
+            wk_config
+                .setApplicationNameForUserAgent(Some(ns_string!("Version/18.3 Safari/605.1.15")));
             wk_config.setWebsiteDataStore(&data_store);
+            wk_config
+                .preferences()
+                .setJavaScriptCanOpenWindowsAutomatically(true);
         }
         let webview = unsafe {
             WKWebView::initWithFrame_configuration(
@@ -3265,6 +4476,10 @@ impl AppDelegate {
     /// **Fechar** (e Esc) do painel: fecha primeiro a janela de login sobreposta,
     /// se houver; senão, o painel.
     fn close_panel_top_layer(&self) {
+        if self.ivars().side_panel_mode.get() == SidePanelMode::PokeAfk {
+            self.close_pokeafk_hub();
+            return;
+        }
         let popup = self
             .ivars()
             .panel_session
@@ -4055,6 +5270,24 @@ impl AppDelegate {
                     pasteboard.clearContents();
                 }
             }
+            LinkUiEvent::FocusAccountFromNotification { account_id } => {
+                self.apply_window_state(WindowState::Visible);
+                let _ = self.select_or_activate_account(account_id);
+            }
+            LinkUiEvent::UpdateChecked { result, manual } => {
+                self.handle_update_check_result(result, manual);
+            }
+            LinkUiEvent::UpdateDownloadProgress { downloaded, total } => {
+                {
+                    let mut st = self.ivars().update_state.borrow_mut();
+                    st.downloaded_bytes = downloaded;
+                    st.total_bytes = total;
+                }
+                self.sync_update_sheet();
+            }
+            LinkUiEvent::UpdateDownloadFinished { result } => {
+                self.handle_update_download_finished(result);
+            }
             LinkUiEvent::LinkStarted {
                 attempt_id,
                 prepared,
@@ -4434,6 +5667,143 @@ impl AppDelegate {
         }
     }
 
+    fn account_display_name(&self, account_id: Uuid) -> Option<String> {
+        let guard = self.ivars().context.borrow();
+        let ctx = guard.as_ref()?;
+        ctx.hub
+            .find_account(account_id)
+            .ok()
+            .flatten()
+            .map(|a| a.account_name)
+    }
+
+    pub(super) fn apply_design_theme_to_ui(&self) {
+        let active_theme = self.current_app_settings().design_theme;
+        theme::set_active_design_theme(active_theme);
+
+        fn refresh_header_surface(header: &NSView) {
+            if let Some(bx) = header.downcast_ref::<NSBox>() {
+                bx.setFillColor(&theme::SURFACE.color());
+            }
+            for sub in header.subviews().to_vec() {
+                if let Some(rule) = sub.downcast_ref::<NSBox>() {
+                    if rule.frame().size.height <= 2.5 {
+                        rule.setFillColor(&theme::BORDER.border());
+                    }
+                } else if let Some(label) = sub.downcast_ref::<NSTextField>() {
+                    let is_title = label
+                        .font()
+                        .is_some_and(|f| f.pointSize() >= theme::TEXT_LG);
+                    if is_title {
+                        label.setFont(Some(&Type::Title.font()));
+                        label.setTextColor(Some(&theme::TEXT_PRIMARY.color()));
+                    } else {
+                        label.setFont(Some(&Type::Body.font()));
+                        label.setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+                    }
+                }
+            }
+        }
+
+        if let Some(window) = self.ivars().window.get() {
+            window.setBackgroundColor(Some(&theme::BACKGROUND.color()));
+        }
+        self.refresh_chrome_theme();
+
+        if let Some(tiles) = self.ivars().grid_tiles.get() {
+            for tile in tiles {
+                tile.divider.setFillColor(&theme::BORDER.border());
+            }
+        }
+        if let Some(backdrop) = self.ivars().grid_backdrop.get() {
+            backdrop.setFillColor(&theme::BACKGROUND.color());
+        }
+        if let Some(settings_ctrl) = self.ivars().settings_controls.get() {
+            refresh_header_surface(&settings_ctrl.header_bar);
+            settings_ctrl
+                .scroll_view
+                .setBackgroundColor(&theme::BACKGROUND.color());
+        }
+        if let Some(history_ctrl) = self.ivars().history_controls.get() {
+            refresh_header_surface(&history_ctrl.header_bar);
+            theme::style_notice(
+                &history_ctrl.notification_banner,
+                &history_ctrl.notification_label,
+                Tone::Neutral,
+            );
+            history_ctrl
+                .notification_label
+                .setFont(Some(&Type::Caption.font()));
+        }
+        if let Some(catalog_ctrl) = self.ivars().catalog_controls.get() {
+            refresh_header_surface(&catalog_ctrl.header_bar);
+        }
+        if let Some(live_ctrl) = self.ivars().live_panel_controls.get() {
+            for sub in live_ctrl.panel.subviews().to_vec() {
+                if let Some(header_box) = sub.downcast_ref::<NSBox>() {
+                    header_box.setFillColor(&theme::SURFACE.color());
+                }
+            }
+            live_ctrl.title_label.setFont(Some(&Type::Heading.font()));
+            live_ctrl
+                .title_label
+                .setTextColor(Some(&theme::TEXT_PRIMARY.color()));
+            theme::style_text_field(&live_ctrl.url_field);
+            live_ctrl.status_label.setFont(Some(&Type::Caption.font()));
+            live_ctrl
+                .placeholder_label
+                .setFont(Some(&Type::Body.font()));
+            live_ctrl
+                .placeholder_label
+                .setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+        }
+        if let Some(new_tab) = self.ivars().new_tab_controls.get() {
+            theme::style_card(&new_tab.card, theme::RADIUS_XL);
+            theme::style_text_field(&new_tab.url_field);
+            theme::style_text_field(&new_tab.game_name_field);
+            theme::style_text_field(&new_tab.account_name_field);
+            theme::style_notice(&new_tab.error_box, &new_tab.error_label, Tone::Danger);
+        }
+        if let Some(activation) = self.ivars().activation_controls.get() {
+            theme::style_card(&activation.card, theme::RADIUS_XL);
+        }
+        if let Some(login) = self.ivars().login_controls.get() {
+            theme::style_card(&login.card, theme::RADIUS_XL);
+            theme::style_text_field(&login.username_field);
+            theme::style_text_field(&login.password_field);
+            theme::style_text_field(&login.note_field);
+        }
+        if let Some(sheet) = self.ivars().update_sheet.get() {
+            sheet
+                .window
+                .setBackgroundColor(Some(&theme::BACKGROUND.color()));
+            sheet
+                .notes_scroll
+                .setBackgroundColor(&theme::SURFACE.color());
+            sheet.title_label.setFont(Some(&Type::Title.font()));
+            sheet.subtitle_label.setFont(Some(&Type::Body.font()));
+        }
+
+        self.rebuild_sidebar();
+        self.sync_top_bar();
+        self.sync_all_popout_headers();
+        self.rebuild_history_panel();
+        self.rebuild_catalog_panel();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        self.relayout_views();
+        if let Some(root) = self
+            .ivars()
+            .window
+            .get()
+            .and_then(|window| window.contentView())
+        {
+            theme::invalidate_subtree(&root);
+        }
+        self.sync_pokeafk_theme();
+    }
+
     fn make_chrome_button(
         &self,
         mtm: MainThreadMarker,
@@ -4492,31 +5862,49 @@ impl AppDelegate {
             return;
         };
 
-        let ns_uuid = NSUUID::from_bytes(*account.data_store_uuid.as_bytes());
+        let ns_uuid = nsuuid_from_uuid(account.data_store_uuid);
         let data_store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&ns_uuid, mtm) };
         let wk_config = unsafe { WKWebViewConfiguration::new(mtm) };
+        let group_key = self.group_key_for_account(account.id).unwrap_or_default();
+        let script_message_handler = GameScriptMessageHandler::new(mtm, self, account.id);
+        let (user_content_controller, registered_script_handlers) = self
+            .configure_game_user_content_controller(
+                mtm,
+                account,
+                &group_key,
+                &script_message_handler,
+            );
         unsafe {
+            wk_config
+                .setApplicationNameForUserAgent(Some(ns_string!("Version/18.3 Safari/605.1.15")));
+            wk_config.setUserContentController(&user_content_controller);
             wk_config.setWebsiteDataStore(&data_store);
             let prefs = wk_config.preferences();
+            prefs.setJavaScriptCanOpenWindowsAutomatically(true);
             prefs.setInactiveSchedulingPolicy(to_wk_scheduling_policy(policy));
         }
 
-        let webview = unsafe {
-            WKWebView::initWithFrame_configuration(
-                WKWebView::alloc(mtm),
-                container.bounds(),
-                &wk_config,
-            )
-        };
+        let webview = GameWebView::create(mtm, container.bounds(), &wk_config);
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
+            webview.setUIDelegate(Some(ProtocolObject::from_ref(self)));
+            webview.setPageZoom(zoom_factor(account.zoom_percent));
         }
+        let settings = self.current_app_settings();
+        apply_webview_mute(
+            &webview,
+            settings.is_account_effectively_muted(account.is_muted),
+        );
         webview.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         webview.setHidden(true);
         container.addSubview(&webview);
 
         let instance_id = self.ivars().next_webview_instance_id.get();
         self.ivars().next_webview_instance_id.set(instance_id + 1);
+        self.ivars()
+            .last_heartbeat_ok_at
+            .borrow_mut()
+            .insert(account.id, unix_now());
 
         let webview_for_load = webview.clone();
         self.ivars().webviews.borrow_mut().insert(
@@ -4527,6 +5915,9 @@ impl AppDelegate {
                 data_store_uuid: account.data_store_uuid,
                 url: account.url.clone(),
                 data_store,
+                user_content_controller,
+                _script_message_handler: script_message_handler,
+                registered_script_handlers,
                 webview,
             },
         );
@@ -4541,13 +5932,23 @@ impl AppDelegate {
 
     fn destroy_webview(&self, account_id: Uuid) {
         self.cancel_retry_timer(account_id);
+        self.reattach_popout_account(account_id);
+        self.ivars()
+            .last_heartbeat_ok_at
+            .borrow_mut()
+            .remove(&account_id);
         if let Some(active) = self.ivars().webviews.borrow_mut().remove(&account_id) {
+            cleanup_webview_script_handlers(&active);
             unsafe {
                 active.webview.setNavigationDelegate(None);
+                active.webview.setUIDelegate(None);
                 active.webview.stopLoading();
             }
             active.webview.setHidden(true);
             active.webview.removeFromSuperview();
+        }
+        if !self.ivars().is_terminating.get() {
+            self.reconcile_input_sync();
         }
         self.mark_memory_dirty(Some(account_id));
     }
@@ -4558,9 +5959,18 @@ impl AppDelegate {
         }
 
         self.stop_link_listener();
+        self.stop_heartbeat_timer();
         self.cancel_all_retry_timers();
         self.stop_memory_sampling();
+        self.ivars()
+            .input_sync
+            .borrow_mut()
+            .deactivate("Encerrando o Idle Hub.");
+        self.close_update_sheet();
+        self.reattach_all_popout_windows();
         self.release_panel_webview();
+        self.teardown_pokeafk_engine();
+        self.teardown_pokeafk_hub();
         let _ = self.ivars().recovery.borrow_mut().on_app_shutdown();
 
         if self
@@ -4584,11 +5994,13 @@ impl AppDelegate {
         let closed_count = drained.len();
         let mut stores = self.ivars().shutdown_data_stores.borrow_mut();
         for active in drained {
+            cleanup_webview_script_handlers(&active);
             // Mantém o WKWebsiteDataStore vivo até NSApplicationWillTerminateNotification
             // para que o WebKit.Networking conclua o flush de cookies em disco antes do exit(0).
             stores.push(active.data_store);
             unsafe {
                 active.webview.setNavigationDelegate(None);
+                active.webview.setUIDelegate(None);
                 active.webview.stopLoading();
             }
             active.webview.setHidden(true);
@@ -4643,6 +6055,47 @@ impl AppDelegate {
     fn handle_webview_did_finish(&self, account_id: Uuid, web_view: &WKWebView) {
         // Uma navegação pode ter trocado o processo da aba.
         self.mark_memory_dirty(None);
+        let now = unix_now();
+        self.ivars()
+            .last_heartbeat_ok_at
+            .borrow_mut()
+            .insert(account_id, now);
+        self.ivars()
+            .recovery
+            .borrow_mut()
+            .on_heartbeat_ok(account_id, now);
+
+        // Reaplica zoom e mute persistidos após recarregamento ou navegação.
+        let (zoom_pct, effective_mute) = {
+            let guard = self.ivars().context.borrow();
+            match guard.as_ref() {
+                Some(ctx) => {
+                    let acc = ctx.hub.find_account(account_id).ok().flatten();
+                    let zoom = acc
+                        .as_ref()
+                        .map(|a| a.zoom_percent)
+                        .unwrap_or(DEFAULT_ZOOM_PERCENT);
+                    let muted = ctx
+                        .hub
+                        .settings()
+                        .is_account_effectively_muted(acc.is_some_and(|a| a.is_muted));
+                    (zoom, muted)
+                }
+                None => (DEFAULT_ZOOM_PERCENT, false),
+            }
+        };
+        unsafe {
+            web_view.setPageZoom(zoom_factor(zoom_pct));
+        }
+        apply_webview_mute(web_view, effective_mute);
+
+        // Restaura papel da sincronização de controles se a página foi recarregada durante sync.
+        let (sync_role, blocked_terms) = {
+            let sync = self.ivars().input_sync.borrow();
+            (sync.role_for(account_id), sync.safety_blocked_terms.clone())
+        };
+        evaluate_in_page_world(web_view, &build_set_role_js(sync_role, &blocked_terms));
+
         let http_status = self.ivars().recovery.borrow().last_http_status(account_id);
         let current_url = unsafe {
             web_view
@@ -4750,6 +6203,10 @@ impl AppDelegate {
                     self.reload_webview_in_place(account_id);
                     ui_dirty = true;
                 }
+                RecoveryAction::ReopenSession { account_id } => {
+                    self.reopen_webview_cleanly(account_id);
+                    ui_dirty = true;
+                }
                 RecoveryAction::ProbeSessionHealth { account_id } => {
                     self.probe_session_health_on_wake(account_id);
                 }
@@ -4777,6 +6234,7 @@ impl AppDelegate {
         self.sync_view_mode_controls();
         self.rebuild_sidebar();
         self.relayout_views();
+        self.sync_all_popout_headers();
         self.rebuild_status_menu();
         self.update_window_title();
         self.rebuild_info_panel();
@@ -5074,8 +6532,8 @@ impl AppDelegate {
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, 200.0)),
         );
 
-        let pad_x = theme::SPACE_6;
-        let inner_w = (doc_w - pad_x * 2.0).max(320.0);
+        let inner_w = (doc_w - theme::SPACE_6 * 2.0).clamp(360.0, 900.0);
+        let pad_x = ((doc_w - inner_w) / 2.0).max(theme::SPACE_6).floor();
         let mut y = theme::SPACE_2;
         let mut action_account_ids: Vec<Uuid> = Vec::new();
         let section_gap = theme::SPACE_2;
@@ -5290,12 +6748,12 @@ impl AppDelegate {
                 row.addSubview(&ts_lbl);
 
                 let badge_color = match ev.event_kind {
-                    SessionEventKind::Disconnected | SessionEventKind::ReconnectExhausted => {
-                        Tone::Danger.text()
-                    }
-                    SessionEventKind::LoginRequired | SessionEventKind::ReconnectAttempt => {
-                        Tone::Warning.text()
-                    }
+                    SessionEventKind::Disconnected
+                    | SessionEventKind::ReconnectExhausted
+                    | SessionEventKind::ProlongedDisconnect => Tone::Danger.text(),
+                    SessionEventKind::LoginRequired
+                    | SessionEventKind::ReconnectAttempt
+                    | SessionEventKind::FreezeDetected => Tone::Warning.text(),
                     SessionEventKind::Recovered => Tone::Success.text(),
                     SessionEventKind::ReconnectCancelled => theme::TEXT_SECONDARY,
                     SessionEventKind::WakeReevaluation => theme::ACCENT_TEXT,
@@ -5376,7 +6834,16 @@ impl AppDelegate {
         match self.ivars().overlay.get() {
             MainOverlay::History => self.rebuild_history_panel(),
             MainOverlay::Catalog => self.rebuild_catalog_panel(),
-            MainOverlay::None | MainOverlay::NewTab | MainOverlay::Login => {}
+            MainOverlay::Settings => self.rebuild_settings_panel(),
+            MainOverlay::PokeAfk => {
+                self.sync_pokeafk_theme();
+                self.push_pokeafk_ui_state();
+            }
+            MainOverlay::None | MainOverlay::NewTab | MainOverlay::Login => {
+                if self.ivars().side_panel_mode.get() == SidePanelMode::PokeAfk {
+                    self.push_pokeafk_ui_state();
+                }
+            }
         }
     }
 
@@ -6216,6 +7683,16 @@ impl AppDelegate {
         title: Option<&str>,
         target: PanelTarget,
     ) -> Result<OpenedTopIdleLink, String> {
+        self.open_topidle_link_for_account(raw, title, target, None)
+    }
+
+    fn open_topidle_link_for_account(
+        &self,
+        raw: &str,
+        title: Option<&str>,
+        target: PanelTarget,
+        account_id: Option<Uuid>,
+    ) -> Result<OpenedTopIdleLink, String> {
         let url = validate_topidle_link(raw).map_err(|err| err.to_string())?;
         let default_browser_app_path = match target {
             PanelTarget::Browser => {
@@ -6226,7 +7703,7 @@ impl AppDelegate {
                 app_path
             }
             PanelTarget::Panel => {
-                self.show_topidle_in_panel(&url, title.unwrap_or("TopIdle"))?;
+                self.show_topidle_in_panel(&url, title.unwrap_or("TopIdle"), account_id)?;
                 None
             }
         };
@@ -6237,15 +7714,26 @@ impl AppDelegate {
         })
     }
 
-    /// Abre o painel lateral (se fechado) com a página do TopIdle ao lado do jogo.
+    /// Abre o painel lateral (se fechado ou em outro modo) com a página do TopIdle ao lado do jogo.
     /// As sessões de jogo não são recarregadas: só a área dos jogos é redimensionada.
-    fn show_topidle_in_panel(&self, url: &str, title: &str) -> Result<(), String> {
-        if !self.ivars().showing_live_panel.get() {
+    fn show_topidle_in_panel(
+        &self,
+        url: &str,
+        title: &str,
+        account_id: Option<Uuid>,
+    ) -> Result<(), String> {
+        if self.ivars().window_state.get() != WindowState::Visible {
+            self.apply_window_state(WindowState::Visible);
+        }
+        if !self.ivars().showing_live_panel.get()
+            || self.ivars().side_panel_mode.get() != SidePanelMode::Live
+        {
             self.open_live_panel();
         }
         self.start_panel_webview(PanelPage::TopIdle {
             url: url.to_string(),
             title: title.to_string(),
+            account_id,
         });
         let webview = self
             .ivars()
@@ -6337,8 +7825,8 @@ impl AppDelegate {
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, 200.0)),
         );
-        let pad_x = theme::SPACE_6;
-        let inner_w = (doc_w - pad_x * 2.0).max(360.0);
+        let inner_w = (doc_w - theme::SPACE_6 * 2.0).clamp(380.0, 900.0);
+        let pad_x = ((doc_w - inner_w) / 2.0).max(theme::SPACE_6).floor();
         let mut y = theme::SPACE_4;
 
         if let Some(text) = &notice {
@@ -6690,6 +8178,11 @@ impl AppDelegate {
             self.set_new_tab_error(None);
             self.ivars().overlay.set(MainOverlay::None);
         }
+        if updated != ViewMode::Grid {
+            self.deactivate_input_sync("Sincronização encerrada ao sair do modo Grade.");
+        } else {
+            self.reconcile_input_sync();
+        }
 
         self.sync_view_mode_controls();
         self.rebuild_sidebar();
@@ -6777,6 +8270,7 @@ impl AppDelegate {
         match &focused {
             Some(account) => self.show_selected_account(account),
             None => {
+                self.reconcile_input_sync();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.relayout_views();
@@ -6806,6 +8300,7 @@ impl AppDelegate {
         self.set_new_tab_error(None);
         self.create_webview_for_account(mtm, account, &game_name, policy);
         self.ivars().overlay.set(MainOverlay::None);
+        self.reconcile_input_sync();
         self.sync_activity_assertion();
         self.sync_view_mode_controls();
         self.rebuild_sidebar();
@@ -6957,6 +8452,7 @@ impl AppDelegate {
                 self.create_webview_for_account(mtm, &account, &group.name, policy);
                 self.ivars().overlay.set(MainOverlay::None);
                 self.sync_activity_assertion();
+                self.reconcile_pokeafk_visibility();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.relayout_views();
@@ -7031,6 +8527,7 @@ impl AppDelegate {
                     }
                 }
                 self.sync_activity_assertion();
+                self.reconcile_pokeafk_visibility();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.rebuild_info_panel();
@@ -7078,15 +8575,20 @@ impl AppDelegate {
         match outcome {
             Ok(deleted) => {
                 self.destroy_webview(account_id);
-                let ns_uuid =
-                    NSUUID::from_bytes(*deleted.deleted_account.data_store_uuid.as_bytes());
-                let completion = RcBlock::new(|_err: *mut NSError| {});
-                unsafe {
-                    WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(
-                        &ns_uuid,
-                        &completion,
-                        mtm,
-                    );
+                // O WebKit não remove um store em uso: o painel de votação desta conta fecha antes.
+                if self.panel_topidle_account() == Some(account_id) {
+                    self.close_live_panel();
+                }
+                self.ivars()
+                    .pokeafk_state
+                    .borrow_mut()
+                    .live_hunt_tracker
+                    .clear_account(account_id);
+                for store in [
+                    deleted.deleted_account.data_store_uuid,
+                    crate::topidle::topidle_data_store_uuid_for_account(account_id),
+                ] {
+                    remove_data_store(mtm, store, DATA_STORE_REMOVAL_ATTEMPTS);
                 }
 
                 *self.ivars().sidebar_notice.borrow_mut() = None;
@@ -7109,6 +8611,7 @@ impl AppDelegate {
                     }
                 }
                 self.sync_activity_assertion();
+                self.reconcile_pokeafk_visibility();
                 self.sync_view_mode_controls();
                 self.rebuild_sidebar();
                 self.rebuild_info_panel();
@@ -7174,6 +8677,14 @@ impl AppDelegate {
             if let Some(controls) = self.ivars().login_controls.get() {
                 let _ = window.makeFirstResponder(Some(&controls.username_field));
             }
+        } else if self.ivars().overlay.get() == MainOverlay::Settings {
+            if let Some(controls) = self.ivars().settings_controls.get() {
+                let _ = window.makeFirstResponder(Some(&controls.close_button));
+            }
+        } else if self.ivars().overlay.get() == MainOverlay::PokeAfk {
+            if let Some(controls) = self.ivars().pokeafk_hub.get() {
+                let _ = window.makeFirstResponder(Some(&controls.webview));
+            }
         } else if let Some(selected_id) = self.current_selected_account_id() {
             if let Some(entry) = self.ivars().webviews.borrow().get(&selected_id) {
                 if !entry.webview.isHidden() {
@@ -7187,6 +8698,7 @@ impl AppDelegate {
         let mode = self.ivars().view_mode.get();
         let showing_history = self.ivars().overlay.get() == MainOverlay::History;
         let showing_catalog = self.ivars().overlay.get() == MainOverlay::Catalog;
+        let showing_settings = self.ivars().overlay.get() == MainOverlay::Settings;
         let (attention_count, reconnecting_count) = {
             let rec = self.ivars().recovery.borrow();
             (rec.attention_count(), rec.reconnecting_count())
@@ -7218,9 +8730,20 @@ impl AppDelegate {
             sidebar
                 .live_button
                 .set_panel_state(self.ivars().showing_live_panel.get(), 0);
+            sidebar
+                .pokeafk_button
+                .set_panel_state(self.is_pokeafk_hub_open(), 0);
+            sidebar.settings_button.set_panel_state(showing_settings, 0);
         }
 
         if let Some(menus) = self.ivars().menu_controls.get() {
+            let has_pokeafk = self.has_pokeafk_accounts();
+            menus.pokeafk_item.setHidden(!has_pokeafk);
+            menus.pokeafk_item.setState(if self.is_pokeafk_hub_open() {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
             menus.focus_view_item.setState(if mode == ViewMode::Focus {
                 NSControlStateValueOn
             } else {
@@ -7248,6 +8771,22 @@ impl AppDelegate {
                 } else {
                     NSControlStateValueOff
                 });
+            menus.settings_item.setState(if showing_settings {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            let sync_active = self.ivars().input_sync.borrow().is_active();
+            menus.sync_controls_item.setState(if sync_active {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            menus.sync_controls_item.setTitle(if sync_active {
+                ns_string!("Desativar sincronização (⇆)")
+            } else {
+                ns_string!("Sincronizar controles (⇆)")
+            });
 
             let sidebar_state = self.sidebar_state();
             menus
@@ -7314,6 +8853,8 @@ impl AppDelegate {
                 (MainOverlay::History, _) => "history",
                 (MainOverlay::Catalog, _) => "catalog",
                 (MainOverlay::Login, _) => "login_vault",
+                (MainOverlay::Settings, _) => "settings",
+                (MainOverlay::PokeAfk, _) => "pokeafk_hub",
                 (MainOverlay::None, ViewMode::Focus) => "game",
                 (MainOverlay::None, ViewMode::Grid) => "grid",
             }
@@ -7404,6 +8945,10 @@ impl AppDelegate {
                 LOGIN_CARD_HEIGHT,
             ));
         }
+        self.layout_settings_panel(bounds);
+        if let Some(pk) = self.ivars().pokeafk_hub.get() {
+            pk.main_overlay.setFrame(bounds);
+        }
 
         new_tab.card.setFrame(centered_card_rect(
             bounds,
@@ -7486,15 +9031,31 @@ impl AppDelegate {
         if let Some(login) = login {
             login.overlay.setHidden(shown != Some(MainOverlay::Login));
         }
+        if let Some(settings_ctrl) = self.ivars().settings_controls.get() {
+            settings_ctrl
+                .overlay
+                .setHidden(shown != Some(MainOverlay::Settings));
+            settings_ctrl.close_button.setTitle(&back_title);
+        }
+        if let Some(pk) = self.ivars().pokeafk_hub.get() {
+            pk.main_overlay
+                .setHidden(shown != Some(MainOverlay::PokeAfk));
+            if shown == Some(MainOverlay::PokeAfk) {
+                self.sync_pokeafk_webview_host();
+            }
+        }
 
+        let popouts = self.ivars().popout_windows.borrow();
         if shown != Some(MainOverlay::None) {
             game_container.setHidden(true);
             grid_backdrop.setHidden(true);
             for tile in grid_tiles {
                 tile.hide();
             }
-            for entry in webviews.values() {
-                entry.webview.setHidden(true);
+            for (id, entry) in webviews.iter() {
+                if !popouts.contains_key(id) {
+                    entry.webview.setHidden(true);
+                }
             }
             return;
         }
@@ -7509,6 +9070,9 @@ impl AppDelegate {
                 }
                 let full_bounds = game_container.bounds();
                 for (id, entry) in webviews.iter() {
+                    if popouts.contains_key(id) {
+                        continue;
+                    }
                     entry.webview.setFrame(full_bounds);
                     grid::round_game_corners(&entry.webview, false);
                     entry.webview.setHidden(visibility_plan.is_hidden(*id));
@@ -7516,6 +9080,7 @@ impl AppDelegate {
             }
             ViewMode::Grid => {
                 let window_is_visible = window_state == WindowState::Visible;
+                let global_muted = self.current_app_settings().audio_mute_mode.mutes_games();
                 grid_backdrop.setHidden(!window_is_visible);
 
                 let groups_by_id: HashMap<Uuid, &crate::model::GameGroup> =
@@ -7534,8 +9099,12 @@ impl AppDelegate {
                     GRID_TILE_BORDER_INSET,
                 );
 
-                // Oculta todas as WebViews fora da grade (ou todas se janela minimizada/oculta)
+                // Oculta todas as WebViews fora da grade (ou todas se janela minimizada/oculta),
+                // sem mexer nas que estão destacadas em janela pop-out.
                 for (id, entry) in webviews.iter() {
+                    if popouts.contains_key(id) {
+                        continue;
+                    }
                     if visibility_plan.is_hidden(*id) {
                         entry.webview.setHidden(true);
                     }
@@ -7551,11 +9120,13 @@ impl AppDelegate {
                     };
                     let group = groups_by_id.get(&account.group_id);
                     let health = self.ivars().recovery.borrow().health_snapshot(acc_id);
+                    let is_popped_out = popouts.contains_key(&acc_id);
                     // O rótulo ⌘N do quadro é o mesmo da barra lateral: só no grupo atual.
                     let shortcut = shortcut_ids
                         .iter()
                         .position(|id| *id == acc_id)
                         .map(|idx| format!("⌘{}", idx + 1));
+                    let sync_role = self.ivars().input_sync.borrow().role_for(acc_id);
                     self.layout_grid_tile(
                         tile,
                         geom,
@@ -7567,17 +9138,23 @@ impl AppDelegate {
                             selected: selected_id == Some(acc_id),
                             shortcut,
                             health: &health,
+                            global_muted,
+                            is_popped_out,
+                            sync_role,
                         },
                         window_is_visible,
                     );
-                    if let Some(entry) = webviews.get(&acc_id) {
-                        entry.webview.setFrame(to_ns_rect(geom.webview_frame));
-                        grid::round_game_corners(&entry.webview, true);
-                        entry.webview.setHidden(visibility_plan.is_hidden(acc_id));
+                    if !is_popped_out {
+                        if let Some(entry) = webviews.get(&acc_id) {
+                            entry.webview.setFrame(to_ns_rect(geom.webview_frame));
+                            grid::round_game_corners(&entry.webview, true);
+                            entry.webview.setHidden(visibility_plan.is_hidden(acc_id));
+                        }
                     }
                 }
             }
         }
+        drop(popouts);
         drop(webviews);
         // Os ⤢ visíveis entram na ordem de Tab depois da barra lateral.
         self.link_key_views();
@@ -7606,14 +9183,27 @@ impl AppDelegate {
         let Some(live) = self.ivars().live_panel_controls.get() else {
             return;
         };
+        let side_mode = self.ivars().side_panel_mode.get();
         live.divider.setHidden(!show_panel);
-        live.panel.setHidden(!show_panel);
+        live.panel
+            .setHidden(!(show_panel && side_mode == SidePanelMode::Live));
+        let panel_rect = NSRect::new(
+            NSPoint::new(main_x + main_width + theme::BORDER_WIDTH, 0.0),
+            NSSize::new(panel_width, height),
+        );
         if show_panel {
             live.divider.place(main_x + main_width, height, panel_width);
-            live.panel.setFrame(NSRect::new(
-                NSPoint::new(main_x + main_width + theme::BORDER_WIDTH, 0.0),
-                NSSize::new(panel_width, height),
-            ));
+            if side_mode == SidePanelMode::Live {
+                live.panel.setFrame(panel_rect);
+            }
+        }
+        if let Some(pk) = self.ivars().pokeafk_hub.get() {
+            let show_pk_side = show_panel && side_mode == SidePanelMode::PokeAfk;
+            pk.side_container.setHidden(!show_pk_side);
+            if show_pk_side {
+                pk.side_container.setFrame(panel_rect);
+                self.sync_pokeafk_webview_host();
+            }
         }
     }
 
@@ -7635,6 +9225,10 @@ impl AppDelegate {
             "Idle Hub — Catálogo de jogos".to_string()
         } else if self.ivars().overlay.get() == MainOverlay::Login {
             "Idle Hub — Cofre de login".to_string()
+        } else if self.ivars().overlay.get() == MainOverlay::Settings {
+            "Idle Hub — Ajustes".to_string()
+        } else if self.ivars().overlay.get() == MainOverlay::PokeAfk {
+            "Idle Hub — Central pokeAFK".to_string()
         } else {
             let guard = self.ivars().context.borrow();
             let view_mode = self.ivars().view_mode.get();
@@ -7688,6 +9282,7 @@ impl AppDelegate {
                 }
                 self.ivars().window_state.set(state);
                 self.relayout_views();
+                self.sync_popout_windows_visibility(WindowState::Visible);
                 if self.no_activate_for_testing() {
                     // Só suítes locais: mostra a janela sem ativar o app; o teclado e a janela da
                     // frente continuam com quem está usando o Mac.
@@ -7704,6 +9299,7 @@ impl AppDelegate {
             WindowState::Minimized => {
                 // Diretriz #260 / #262: ao minimizar, aplicar setHidden(true) nas WKWebViews mantendo sessões ativas.
                 self.ivars().window_state.set(state);
+                self.sync_popout_windows_visibility(WindowState::Minimized);
                 self.relayout_views();
                 if !window.isVisible() {
                     window.orderFront(None);
@@ -7719,6 +9315,7 @@ impl AppDelegate {
                 }
                 // Diretriz #260 / #262: ocultar explicitamente todas as WKWebViews antes de orderOut.
                 self.ivars().window_state.set(state);
+                self.sync_popout_windows_visibility(WindowState::Hidden);
                 self.relayout_views();
                 window.orderOut(None);
                 self.rebuild_status_menu();
@@ -8955,6 +10552,15 @@ impl AppDelegate {
                         fields.insert("slot_index".into(), json!(idx));
                         fields.insert("account_id".into(), json!(acc_id.to_string()));
                         fields.insert("selected".into(), json!(selected_id == Some(*acc_id)));
+                        fields.insert(
+                            "sync_role".into(),
+                            json!(self
+                                .ivars()
+                                .input_sync
+                                .borrow()
+                                .role_for(*acc_id)
+                                .as_js_str()),
+                        );
                         fields.insert("hidden".into(), json!(tile.container.isHidden()));
                         fields.insert("tile_frame".into(), ns_rect_to_json(tile_frame));
                         fields.insert("webview_frame".into(), json!(wv_frame.map(ns_rect_to_json)));
@@ -9073,9 +10679,1429 @@ impl AppDelegate {
         status["captured_browser_urls"] = json!(*self.ivars().captured_browser_urls.borrow());
         status["sidebar"] = self.sidebar_status_json();
         status["memory"] = self.memory_status_json();
+        status["showing_settings"] = json!(self.ivars().overlay.get() == MainOverlay::Settings);
+        status["settings"] = json!(self.current_app_settings());
+        status["popout_account_ids"] = json!(self
+            .popout_account_ids()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>());
+        status["update_available_version"] = json!(self.visible_update_info().map(|u| u.version));
+        status["input_sync"] = self.input_sync_status_json();
         status
     }
+
+    // -----------------------------------------------------------------------
+    // Núcleo Multi-Conta 2.0 (Fase 1): Settings, Zoom, Mute, Heartbeat, Grupo, Logout, Updater
+
+    pub(super) fn current_app_settings(&self) -> AppSettings {
+        self.ivars()
+            .context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.hub.settings().clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn mutate_settings(&self, f: impl FnOnce(&mut AppSettings)) -> AppSettings {
+        let updated = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let Some(ctx) = guard.as_mut() else {
+                return AppSettings::default();
+            };
+            let mut next = ctx.hub.settings().clone();
+            f(&mut next);
+            ctx.hub.update_settings(next).unwrap_or_default()
+        };
+
+        self.ivars().recovery.borrow_mut().update_policy(
+            updated.auto_reopen_enabled,
+            updated.freeze_timeout_secs,
+            updated.disconnect_reopen_secs,
+        );
+        if let Some(notifier) = self.ivars().notifier.borrow_mut().as_mut() {
+            notifier.set_audio_policy(
+                updated.alerts_enabled,
+                updated.alert_sound_enabled,
+                updated.audio_mute_mode,
+            );
+        }
+        updated
+    }
+
+    /// Conta alvo para atalhos de zoom/mute: se uma janela pop-out está em foco (keyWindow),
+    /// aplica nela; caso contrário, aplica na conta selecionada da janela principal.
+    fn active_target_account_id(&self) -> Option<Uuid> {
+        let mtm = MainThreadMarker::from(self);
+        if let Some(key_win) = NSApplication::sharedApplication(mtm).keyWindow() {
+            let key_ptr: *const NSWindow = &*key_win;
+            for (acc_id, entry) in self.ivars().popout_windows.borrow().iter() {
+                if std::ptr::eq(&*entry.window as *const NSWindow, key_ptr) {
+                    return Some(*acc_id);
+                }
+            }
+        }
+        self.current_selected_account_id()
+    }
+
+    fn group_key_for_account(&self, account_id: Uuid) -> Option<String> {
+        let guard = self.ivars().context.borrow();
+        let ctx = guard.as_ref()?;
+        let acc = ctx.hub.find_account(account_id).ok()??;
+        let grp = ctx.hub.find_group(acc.group_id).ok()??;
+        Some(grp.group_key)
+    }
+
+    fn apply_audio_settings_to_all_webviews(&self) {
+        let (settings, accounts) = {
+            let guard = self.ivars().context.borrow();
+            match guard.as_ref() {
+                Some(ctx) => (
+                    ctx.hub.settings().clone(),
+                    ctx.hub.active_accounts().unwrap_or_default(),
+                ),
+                None => return,
+            }
+        };
+        let muted_by_id: HashMap<Uuid, bool> =
+            accounts.into_iter().map(|a| (a.id, a.is_muted)).collect();
+        for (acc_id, entry) in self.ivars().webviews.borrow().iter() {
+            let acc_muted = muted_by_id.get(acc_id).copied().unwrap_or(false);
+            apply_webview_mute(
+                &entry.webview,
+                settings.is_account_effectively_muted(acc_muted),
+            );
+        }
+    }
+
+    fn toggle_account_mute(&self, account_id: Uuid) -> Result<bool, String> {
+        let (new_muted, effective_muted) = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard
+                .as_mut()
+                .ok_or_else(|| "RuntimeContext indisponível".to_string())?;
+            let current = ctx
+                .hub
+                .find_account(account_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "conta não encontrada".to_string())?;
+            let updated = ctx
+                .hub
+                .set_account_muted(account_id, !current.is_muted)
+                .map_err(|e| e.to_string())?;
+            let eff = ctx
+                .hub
+                .settings()
+                .is_account_effectively_muted(updated.is_muted);
+            (updated.is_muted, eff)
+        };
+
+        if let Some(entry) = self.ivars().webviews.borrow().get(&account_id) {
+            apply_webview_mute(&entry.webview, effective_muted);
+        }
+        self.sync_popout_window_header(account_id);
+        self.rebuild_sidebar();
+        self.relayout_views();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        Ok(new_muted)
+    }
+
+    fn adjust_account_zoom(&self, account_id: Uuid, delta: i16) -> Result<u16, String> {
+        let current_zoom = {
+            let guard = self.ivars().context.borrow();
+            let ctx = guard
+                .as_ref()
+                .ok_or_else(|| "RuntimeContext indisponível".to_string())?;
+            ctx.hub
+                .find_account(account_id)
+                .map_err(|e| e.to_string())?
+                .map(|a| a.zoom_percent)
+                .unwrap_or(DEFAULT_ZOOM_PERCENT)
+        };
+        let next = step_zoom_percent(current_zoom, delta);
+        self.set_account_zoom_exact(account_id, next)
+    }
+
+    fn set_account_zoom_exact(&self, account_id: Uuid, zoom_percent: u16) -> Result<u16, String> {
+        let updated = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard
+                .as_mut()
+                .ok_or_else(|| "RuntimeContext indisponível".to_string())?;
+            ctx.hub
+                .set_account_zoom(account_id, zoom_percent)
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(entry) = self.ivars().webviews.borrow().get(&account_id) {
+            unsafe {
+                entry.webview.setPageZoom(zoom_factor(updated.zoom_percent));
+            }
+        }
+        self.sync_popout_window_header(account_id);
+        self.rebuild_sidebar();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        Ok(updated.zoom_percent)
+    }
+
+    /// "Atualizar todas": no grupo atual, ativa contas fechadas (até o limite de 4),
+    /// iguala o zoom pela 1ª conta do grupo, recarrega todas e dispara o hook para módulos de jogo.
+    fn refresh_current_group(&self) -> Result<usize, String> {
+        if !self.activation_allows_games() {
+            return Err("ative o vínculo do Mac antes de atualizar contas".to_string());
+        }
+        let mtm = MainThreadMarker::from(self);
+        let (group_key, group_name, accounts, policy) = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard
+                .as_mut()
+                .ok_or_else(|| "RuntimeContext indisponível".to_string())?;
+            let group_id = ctx
+                .hub
+                .current_group_id()
+                .or_else(|| {
+                    ctx.hub
+                        .selected_account_id()
+                        .and_then(|id| ctx.hub.find_account(id).ok().flatten())
+                        .map(|a| a.group_id)
+                })
+                .ok_or_else(|| "nenhum grupo de jogo selecionado".to_string())?;
+            let group = ctx
+                .hub
+                .find_group(group_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "grupo de jogo não encontrado".to_string())?;
+            let mut active = ctx
+                .hub
+                .activate_group_accounts_up_to_limit(group_id)
+                .map_err(|e| e.to_string())?;
+            // Iguala o zoom pela 1ª conta do grupo.
+            if let Some(first_zoom) = active.first().map(|a| a.zoom_percent) {
+                for acc in &mut active {
+                    if acc.zoom_percent != first_zoom {
+                        if let Ok(updated) = ctx.hub.set_account_zoom(acc.id, first_zoom) {
+                            *acc = updated;
+                        }
+                    }
+                }
+            }
+            (
+                group.group_key,
+                group.name,
+                active,
+                ctx.config.scheduling_policy,
+            )
+        };
+
+        for acc in &accounts {
+            let existed = self.ivars().webviews.borrow().contains_key(&acc.id);
+            if !existed {
+                self.create_webview_for_account(mtm, acc, &group_name, policy);
+            } else {
+                if let Some(entry) = self.ivars().webviews.borrow().get(&acc.id) {
+                    unsafe {
+                        entry.webview.setPageZoom(zoom_factor(acc.zoom_percent));
+                    }
+                }
+                self.reload_webview_in_place(acc.id);
+            }
+            self.sync_popout_window_header(acc.id);
+        }
+
+        self.notify_group_refreshed(&group_key);
+
+        self.sync_activity_assertion();
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        self.rebuild_status_menu();
+        self.update_window_title();
+        Ok(accounts.len())
+    }
+
+    /// Hook extensível chamado ao concluir "Atualizar todas" em um grupo de jogo.
+    pub(super) fn notify_group_refreshed(&self, group_key: &str) {
+        eprintln!("[idle-hub] grupo atualizado: {group_key}");
+        if module_for_group_key(group_key) == Some(GameModuleId::PokeAfk) {
+            self.trigger_pokeafk_passive_inspect_now();
+            if self.is_pokeafk_hub_open() {
+                self.push_pokeafk_ui_state();
+            }
+        }
+    }
+
+    /// "Sair da conta": limpa cookies, localStorage, IndexedDB e cache do `WKWebsiteDataStore`
+    /// da conta e recarrega a URL do jogo, preservando o `AccountProfile`, zoom, mute e histórico.
+    fn clear_account_login_data(&self, account_id: Uuid) -> Result<(), String> {
+        let mtm = MainThreadMarker::from(self);
+        let account = {
+            let mut guard = self.ivars().context.borrow_mut();
+            let ctx = guard
+                .as_mut()
+                .ok_or_else(|| "RuntimeContext indisponível".to_string())?;
+            ctx.hub
+                .clear_account_session_metadata(account_id)
+                .map_err(|e| e.to_string())?
+        };
+
+        let data_store = self
+            .ivars()
+            .webviews
+            .borrow()
+            .get(&account_id)
+            .map(|entry| entry.data_store.clone())
+            .unwrap_or_else(|| {
+                let ns_uuid = nsuuid_from_uuid(account.data_store_uuid);
+                unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&ns_uuid, mtm) }
+            });
+
+        let all_types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+        let epoch = NSDate::dateWithTimeIntervalSince1970(0.0);
+        let reload_url = account.url.clone();
+        let completion = RcBlock::new(move || {
+            ACTIVE_DELEGATE.with(|slot| {
+                if let Some(delegate) = slot.borrow().as_ref() {
+                    if delegate.ivars().is_terminating.get() {
+                        return;
+                    }
+                    if let Some(entry) = delegate.ivars().webviews.borrow().get(&account_id) {
+                        let ns_url_str = NSString::from_str(&reload_url);
+                        if let Some(ns_url) = NSURL::URLWithString(&ns_url_str) {
+                            let req = NSURLRequest::requestWithURL(&ns_url);
+                            let _ = unsafe { entry.webview.loadRequest(&req) };
+                        }
+                    }
+                    if let Some(ctrl) = delegate.ivars().settings_controls.get() {
+                        *ctrl.feedback_text.borrow_mut() = Some((
+                            format!(
+                                "Dados de login da conta “{}” limpos. Perfil e histórico preservados.",
+                                account.account_name
+                            ),
+                            false,
+                        ));
+                    }
+                    if delegate.ivars().overlay.get() == MainOverlay::Settings {
+                        delegate.rebuild_settings_panel();
+                    }
+                }
+            });
+        });
+
+        unsafe {
+            data_store.removeDataOfTypes_modifiedSince_completionHandler(
+                &all_types,
+                &epoch,
+                &completion,
+            );
+        }
+
+        // O login do TopIdle desta conta fica em um perfil à parte e sai junto.
+        if self.panel_topidle_account() == Some(account_id) {
+            self.close_live_panel();
+        }
+        let topidle_uuid = nsuuid_from_uuid(crate::topidle::topidle_data_store_uuid_for_account(
+            account_id,
+        ));
+        let done = RcBlock::new(|| {});
+        unsafe {
+            WKWebsiteDataStore::dataStoreForIdentifier(&topidle_uuid, mtm)
+                .removeDataOfTypes_modifiedSince_completionHandler(&all_types, &epoch, &done);
+        }
+        Ok(())
+    }
+
+    // --- Heartbeat (15s) para FreezeDetected (45s) e ProlongedDisconnect (120s) ---
+
+    fn start_heartbeat_timer(&self) {
+        self.stop_heartbeat_timer();
+        let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            ACTIVE_DELEGATE.with(|slot| {
+                if let Some(delegate) = slot.borrow().as_ref() {
+                    delegate.run_heartbeat_tick();
+                }
+            });
+        });
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(15.0, true, &block) };
+        *self.ivars().heartbeat_timer.borrow_mut() = Some(timer);
+    }
+
+    fn stop_heartbeat_timer(&self) {
+        if let Some(timer) = self.ivars().heartbeat_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    fn run_heartbeat_tick(&self) {
+        if self.ivars().is_terminating.get() {
+            return;
+        }
+        let mtm = MainThreadMarker::from(self);
+        let now = unix_now();
+
+        let actions = {
+            let hb_map = self.ivars().last_heartbeat_ok_at.borrow();
+            self.ivars()
+                .recovery
+                .borrow_mut()
+                .check_heartbeat_and_disconnect_timeouts(now, &hb_map)
+        };
+        self.execute_recovery_actions(actions);
+        self.maybe_auto_optimize_heavy_tabs(now);
+        self.check_vote_reminders(now);
+
+        let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
+        let script = ns_string!("\"ok\"");
+        let targets: Vec<(Uuid, Retained<WKWebView>)> = self
+            .ivars()
+            .webviews
+            .borrow()
+            .iter()
+            .map(|(id, entry)| (*id, entry.webview.clone()))
+            .collect();
+
+        for (account_id, webview) in targets {
+            let handler = RcBlock::new(move |_res: *mut AnyObject, error: *mut NSError| {
+                if error.is_null() {
+                    ACTIVE_DELEGATE.with(|slot| {
+                        if let Some(delegate) = slot.borrow().as_ref() {
+                            if delegate.ivars().is_terminating.get() {
+                                return;
+                            }
+                            let ts = unix_now();
+                            delegate
+                                .ivars()
+                                .last_heartbeat_ok_at
+                                .borrow_mut()
+                                .insert(account_id, ts);
+                            delegate
+                                .ivars()
+                                .recovery
+                                .borrow_mut()
+                                .on_heartbeat_ok(account_id, ts);
+                        }
+                    });
+                }
+            });
+            unsafe {
+                webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    script,
+                    None,
+                    &world,
+                    Some(&handler),
+                );
+            }
+        }
+    }
+
+    /// Atualiza a pill de voto e avisa as contas ativas cuja espera terminou desde a última checagem.
+    fn check_vote_reminders(&self, now: i64) {
+        let since = self.ivars().last_vote_check_at.replace(now);
+        if !self.current_app_settings().vote_reminder_enabled {
+            return;
+        }
+        let ready: Vec<_> = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            ctx.hub
+                .storage()
+                .list_accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| {
+                    a.is_active && crate::topidle::vote_became_ready(a.last_voted_at, since, now)
+                })
+                .filter_map(|a| {
+                    let group = ctx.hub.storage().find_group(a.group_id).ok()??;
+                    Some((group, a))
+                })
+                .collect()
+        };
+        for (group, account) in &ready {
+            if self
+                .topidle_vote_link_for_group_key(&group.group_key, Some(&group.name))
+                .is_none()
+            {
+                continue;
+            }
+            let request = NotificationRequest {
+                account_id: Some(account.id),
+                game_name: group.name.clone(),
+                account_name: account.account_name.clone(),
+                data_store_uuid: Some(account.data_store_uuid),
+                kind: NotificationKind::VoteAvailable,
+                sound_kind: NotificationKind::VoteAvailable.default_sound(),
+                title: format!("Voto disponível: {}", group.name),
+                subtitle: format!("TopIdle · {}", account.account_name),
+                body: format!(
+                    "“{}” já pode votar de novo. Clique para focar a conta.",
+                    account.account_name
+                ),
+                created_at: now,
+            };
+            if let Some(notifier) = self.ivars().notifier.borrow_mut().as_mut() {
+                let _ = notifier.dispatch(&request);
+            }
+        }
+        if !ready.is_empty() {
+            self.rebuild_sidebar();
+        }
+        self.sync_vote_pill();
+    }
+
+    /// Recria a `WKWebView` da conta de forma limpa no mesmo `data_store_uuid`
+    /// (usada na recuperação de desconexão prolongada).
+    fn reopen_webview_cleanly(&self, account_id: Uuid) {
+        let mtm = MainThreadMarker::from(self);
+        let was_popped_out = self.is_account_popped_out(account_id);
+        let info = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let Ok(Some(account)) = ctx.hub.find_account(account_id) else {
+                return;
+            };
+            let game_name = ctx
+                .hub
+                .group_name_for_account(account_id)
+                .unwrap_or_else(|_| "Jogo".to_string());
+            (account, game_name, ctx.config.scheduling_policy)
+        };
+        self.destroy_webview(account_id);
+        self.create_webview_for_account(mtm, &info.0, &info.1, info.2);
+        if was_popped_out {
+            let _ = self.pop_out_account(account_id);
+        }
+        self.relayout_views();
+    }
+
+    // --- Atualizador Nativo Leve (GitHub Releases + SHA-256) ---
+
+    pub(super) fn visible_update_info(&self) -> Option<UpdateInfo> {
+        let info = self.ivars().update_state.borrow().available.clone()?;
+        let dismissed = self.current_app_settings().dismissed_update_version;
+        if dismissed.as_deref() == Some(info.version.as_str()) {
+            None
+        } else {
+            Some(info)
+        }
+    }
+
+    fn spawn_update_check(&self, manual: bool) {
+        {
+            let mut st = self.ivars().update_state.borrow_mut();
+            if st.checking {
+                return;
+            }
+            st.checking = true;
+            if manual {
+                st.last_error = None;
+                st.status_message = Some("Verificando atualizações…".to_string());
+            }
+        }
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+
+        let tx = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            ctx.link_event_tx.clone()
+        };
+
+        thread::spawn(move || {
+            let result = check_for_updates(CURRENT_APP_VERSION);
+            let _ = tx.send(LinkUiEvent::UpdateChecked { result, manual });
+            wake_main_thread();
+        });
+    }
+
+    fn handle_update_check_result(&self, result: Result<UpdateCheckOutcome, String>, manual: bool) {
+        self.mutate_settings(|s| s.last_update_check_at = Some(unix_now()));
+        let mut open_sheet = false;
+        {
+            let mut st = self.ivars().update_state.borrow_mut();
+            st.checking = false;
+            match result {
+                Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                    st.available = None;
+                    st.last_error = None;
+                    st.status_message = Some(format!(
+                        "Você já está na versão mais recente (v{current_version})."
+                    ));
+                }
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    st.last_error = None;
+                    st.status_message = Some(format!("Nova versão v{} disponível.", info.version));
+                    st.available = Some(info.clone());
+                    if manual {
+                        open_sheet = true;
+                    }
+                }
+                Err(err) => {
+                    st.last_error = Some(err);
+                    st.status_message = None;
+                }
+            }
+        }
+        self.sync_top_bar();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        self.sync_update_sheet();
+        if open_sheet {
+            self.open_update_sheet();
+        }
+    }
+
+    fn start_update_download(&self) {
+        let Some(info) = self.ivars().update_state.borrow().available.clone() else {
+            return;
+        };
+        if info.dmg_asset.is_none() || info.sha256_asset.is_none() {
+            let _ = self.open_url_in_default_browser(&info.html_url);
+            return;
+        }
+        {
+            let mut st = self.ivars().update_state.borrow_mut();
+            if st.downloading {
+                return;
+            }
+            st.downloading = true;
+            st.downloaded_bytes = 0;
+            st.total_bytes = info.dmg_asset.as_ref().map(|a| a.size);
+            st.last_error = None;
+            st.status_message = None;
+        }
+        self.sync_update_sheet();
+
+        let tx = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            ctx.link_event_tx.clone()
+        };
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let result = download_and_verify_update(&info, move |downloaded, total| {
+                let _ = tx_prog.send(LinkUiEvent::UpdateDownloadProgress { downloaded, total });
+                wake_main_thread();
+            });
+            let _ = tx.send(LinkUiEvent::UpdateDownloadFinished { result });
+            wake_main_thread();
+        });
+    }
+
+    /// Otimiza RAM recarregando abas pesadas (acima do limite em `settings.ram_alert_threshold_mb`)
+    /// ou todas as abas do escopo caso o usuário clique manualmente e nenhuma esteja acima do limite.
+    pub(super) fn optimize_memory_tabs(
+        &self,
+        group_filter: Option<Uuid>,
+        account_filter: Option<Uuid>,
+    ) {
+        let threshold_bytes =
+            u64::from(self.current_app_settings().ram_alert_threshold_mb) * 1024 * 1024;
+        let candidates: Vec<Uuid> = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            ctx.hub
+                .sidebar_groups()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|g| group_filter.is_none_or(|gid| g.group.id == gid))
+                .flat_map(|g| g.accounts.into_iter())
+                .filter(|acc| acc.is_active && account_filter.is_none_or(|aid| acc.id == aid))
+                .map(|acc| acc.id)
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let heavy: Vec<Uuid> = candidates
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.tab_memory(*id)
+                    .and_then(|m| m.bytes())
+                    .is_some_and(|b| b >= threshold_bytes)
+            })
+            .collect();
+        let targets = if account_filter.is_some() || heavy.is_empty() {
+            candidates
+        } else {
+            heavy
+        };
+
+        let mut optimized = 0usize;
+        for acc_id in targets {
+            let wv = self
+                .ivars()
+                .webviews
+                .borrow()
+                .get(&acc_id)
+                .map(|entry| entry.webview.clone());
+            if let Some(webview) = wv {
+                unsafe {
+                    let _ = webview.reload();
+                }
+                self.ivars()
+                    .last_heartbeat_ok_at
+                    .borrow_mut()
+                    .insert(acc_id, unix_now());
+                optimized += 1;
+            }
+        }
+        if optimized > 0 {
+            self.mark_memory_dirty(None);
+            if let Some(ctrl) = self.ivars().settings_controls.get() {
+                *ctrl.feedback_text.borrow_mut() = Some((
+                    format!(
+                        "⚡ Otimização concluída: {optimized} aba(s) recarregada(s) para liberar RAM."
+                    ),
+                    false,
+                ));
+                if self.ivars().overlay.get() == MainOverlay::Settings {
+                    self.rebuild_settings_panel();
+                }
+            }
+            self.rebuild_status_menu();
+        }
+    }
+
+    fn maybe_auto_optimize_heavy_tabs(&self, now: i64) {
+        let settings = self.current_app_settings();
+        if settings.auto_optimize_ram_hours == 0 {
+            return;
+        }
+        let min_age_secs = i64::from(settings.auto_optimize_ram_hours) * 3_600;
+        let threshold_bytes = u64::from(settings.ram_alert_threshold_mb) * 1024 * 1024;
+        let ids: Vec<Uuid> = self.ivars().webviews.borrow().keys().copied().collect();
+        for acc_id in ids {
+            let age_ok = self
+                .ivars()
+                .recovery
+                .borrow()
+                .session_opened_at(acc_id)
+                .is_some_and(|opened| now - opened >= min_age_secs);
+            let heavy = self
+                .tab_memory(acc_id)
+                .and_then(|m| m.bytes())
+                .is_some_and(|b| b >= threshold_bytes);
+            if age_ok && heavy {
+                self.optimize_memory_tabs(None, Some(acc_id));
+                break;
+            }
+        }
+    }
+
+    /// Resolve link oficial de votação no TopIdle para um `group_key` a partir do catálogo
+    /// salvo ou do mapeamento oficial verificado em [`crate::topidle`].
+    pub(super) fn topidle_vote_link_for_group_key(
+        &self,
+        group_key: &str,
+        group_name_hint: Option<&str>,
+    ) -> Option<(String, String)> {
+        let norm = group_key.trim().to_ascii_lowercase();
+        let norm_trimmed = norm.strip_prefix("www.").unwrap_or(&norm);
+        {
+            let guard = self.ivars().context.borrow();
+            if let Some(ctx) = guard.as_ref() {
+                if let Ok(Some(snap)) = ctx.hub.catalog_snapshot() {
+                    for game in &snap.catalog.games {
+                        let game_host = crate::url_policy::validate_game_url(&game.url)
+                            .ok()
+                            .map(|v| v.group_key.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let game_host_trimmed =
+                            game_host.strip_prefix("www.").unwrap_or(&game_host);
+                        if game_host_trimmed == norm_trimmed {
+                            if let Some(vote_url) = game.topidle_vote_url() {
+                                return Some((vote_url, game.name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((slug, display_name)) =
+            crate::topidle::known_topidle_game_for_host(group_key, group_name_hint)
+        {
+            if let Ok(vote_url) = crate::topidle::topidle_vote_url(slug) {
+                return Some((vote_url, display_name.to_string()));
+            }
+        }
+        None
+    }
+
+    fn vote_for_group_or_account(&self, group_id: Uuid, account_id: Option<Uuid>) {
+        let (group_name, group_key, resolved_account) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let Some(group) = ctx.hub.storage().find_group(group_id).ok().flatten() else {
+                return;
+            };
+            let accounts = ctx.hub.accounts_in_group(group_id).unwrap_or_default();
+            let selected_id = ctx.hub.selected_account_id();
+            let resolved = account_id
+                .and_then(|aid| accounts.iter().find(|a| a.id == aid).cloned())
+                .or_else(|| {
+                    selected_id.and_then(|sid| accounts.iter().find(|a| a.id == sid).cloned())
+                })
+                .or_else(|| accounts.iter().find(|a| a.is_active).cloned())
+                .or_else(|| accounts.first().cloned());
+            (group.name, group.group_key, resolved)
+        };
+        let resolved_id = resolved_account.as_ref().map(|a| a.id);
+        let acc_suffix = resolved_account
+            .as_ref()
+            .map(|a| format!(" · {}", a.account_name))
+            .unwrap_or_default();
+        let target = self.panel_target_for_click();
+        let vote_link = self.topidle_vote_link_for_group_key(&group_key, Some(&group_name));
+        // Reabrir a página durante a espera não reinicia a contagem, e o ranking não é voto.
+        let now = unix_now();
+        let starts_cycle = vote_link.is_some()
+            && resolved_account
+                .as_ref()
+                .is_some_and(|a| VoteStatus::at(a.last_voted_at, now) == VoteStatus::Ready);
+        let opened = if let Some((vote_url, game_name)) = vote_link {
+            self.open_topidle_link_for_account(
+                &vote_url,
+                Some(&format!("Votação de {game_name}{acc_suffix}")),
+                target,
+                resolved_id,
+            )
+        } else {
+            self.open_topidle_link_for_account(
+                TOPIDLE_RANKING_URL,
+                Some(&format!("Ranking mensal{acc_suffix}")),
+                target,
+                resolved_id,
+            )
+        };
+        if let Err(err) = opened {
+            eprintln!("[idle-hub] votar no TopIdle ({group_key}): {err}");
+            return;
+        }
+        if starts_cycle {
+            if let (Some(aid), Some(ctx)) =
+                (resolved_id, self.ivars().context.borrow_mut().as_mut())
+            {
+                let _ = ctx.hub.mark_account_voted(aid, now);
+            }
+            self.rebuild_sidebar();
+            self.sync_vote_pill();
+        }
+    }
+
+    fn select_group_and_refresh(&self, group_id: Uuid) {
+        let _ = self.select_group(group_id);
+        let _ = self.refresh_current_group();
+    }
+
+    fn toggle_mute_entire_group(&self, group_id: Uuid) {
+        let new_muted = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            ctx.hub
+                .accounts_in_group(group_id)
+                .unwrap_or_default()
+                .iter()
+                .any(|a| !a.is_muted)
+        };
+        if let Some(ctx) = self.ivars().context.borrow_mut().as_mut() {
+            let _ = ctx.hub.set_group_muted(group_id, new_muted);
+        }
+        self.apply_audio_settings_to_all_webviews();
+        self.sync_top_bar();
+        self.sync_all_popout_headers();
+        self.rebuild_sidebar();
+    }
+
+    fn move_group_in_sidebar(&self, group_id: Uuid, delta: i32) {
+        let changed = {
+            let mut guard = self.ivars().context.borrow_mut();
+            guard
+                .as_mut()
+                .and_then(|ctx| ctx.hub.move_group_order(group_id, delta).ok())
+                .unwrap_or(false)
+        };
+        if changed {
+            self.rebuild_sidebar();
+            self.rebuild_status_menu();
+        }
+    }
+
+    fn move_account_in_sidebar(&self, account_id: Uuid, delta: i32) {
+        let changed = {
+            let mut guard = self.ivars().context.borrow_mut();
+            guard
+                .as_mut()
+                .and_then(|ctx| ctx.hub.move_account_order(account_id, delta).ok())
+                .unwrap_or(false)
+        };
+        if changed {
+            self.rebuild_sidebar();
+            self.relayout_views();
+            self.rebuild_status_menu();
+        }
+    }
+
+    fn handle_update_download_finished(&self, result: Result<std::path::PathBuf, String>) {
+        let mut st = self.ivars().update_state.borrow_mut();
+        st.downloading = false;
+        let mut should_relaunch = false;
+        match result {
+            Ok(path) => match install_verified_dmg_and_relaunch(&path) {
+                Ok(Some(msg)) => {
+                    st.last_error = None;
+                    st.status_message = Some(msg);
+                    should_relaunch = true;
+                }
+                Ok(None) => {
+                    st.last_error = None;
+                    st.status_message = Some(format!(
+                        "SHA-256 verificado! Instalador {} aberto no Finder.",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("IdleHub.dmg")
+                    ));
+                }
+                Err(err) => {
+                    let _ = open_verified_dmg(&path);
+                    st.last_error = Some(err);
+                }
+            },
+            Err(err) => {
+                st.last_error = Some(err);
+            }
+        }
+        drop(st);
+        self.sync_update_sheet();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        if should_relaunch {
+            self.quit_app_cleanly(false);
+        }
+    }
+
+    fn dismiss_available_update(&self) {
+        if let Some(info) = self.ivars().update_state.borrow().available.clone() {
+            self.mutate_settings(|s| s.dismissed_update_version = Some(info.version));
+        }
+        self.close_update_sheet();
+        self.sync_top_bar();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Ponte WebKit reutilizável e Sincronização de Controles (Fase 2)
+
+    /// Configura o `WKUserContentController` de uma `WKWebView` de jogo.
+    ///
+    /// Estrutura extensível: a Fase 2 registra `SYNC_BRIDGE_JS` + handler `idleHubSync` em todos
+    /// os jogos; a Fase 3 adicionará aqui os scripts específicos de domínio (ex.: `pokeafk.io`) e
+    /// o handler `idleHubPokeAfk` no mesmo `WKUserContentController`.
+    fn configure_game_user_content_controller(
+        &self,
+        mtm: MainThreadMarker,
+        _account: &AccountProfile,
+        group_key: &str,
+        handler: &GameScriptMessageHandler,
+    ) -> (Retained<WKUserContentController>, Vec<&'static str>) {
+        let ucc = unsafe { WKUserContentController::new(mtm) };
+        let mut registered_handlers = Vec::new();
+
+        let sync_script = unsafe {
+            WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(SYNC_BRIDGE_JS),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+            )
+        };
+        unsafe {
+            ucc.addUserScript(&sync_script);
+            ucc.addScriptMessageHandler_name(
+                ProtocolObject::from_ref(handler),
+                &NSString::from_str(SYNC_MESSAGE_HANDLER_NAME),
+            );
+        }
+        registered_handlers.push(SYNC_MESSAGE_HANDLER_NAME);
+
+        // Fase 3: ponte estritamente passiva injetada EXCLUSIVAMENTE em abas `pokeafk.io`.
+        if module_for_group_key(group_key) == Some(GameModuleId::PokeAfk) {
+            let observer_script = unsafe {
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(mtm),
+                    &NSString::from_str(POKEAFK_OBSERVER_JS),
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    true,
+                )
+            };
+            unsafe {
+                ucc.addUserScript(&observer_script);
+            }
+            if self.ivars().pokeafk_state.borrow().diagnostic_enabled {
+                let diag_script = unsafe {
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                        WKUserScript::alloc(mtm),
+                        &NSString::from_str(&build_set_diagnostic_js(true)),
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        true,
+                    )
+                };
+                unsafe {
+                    ucc.addUserScript(&diag_script);
+                }
+            }
+            unsafe {
+                ucc.addScriptMessageHandler_name(
+                    ProtocolObject::from_ref(handler),
+                    &NSString::from_str(POKEAFK_MESSAGE_HANDLER_NAME),
+                );
+            }
+            registered_handlers.push(POKEAFK_MESSAGE_HANDLER_NAME);
+        }
+
+        (ucc, registered_handlers)
+    }
+
+    fn handle_game_script_message(&self, account_id: Uuid, handler_name: &str, raw_body: &str) {
+        if self.ivars().is_terminating.get() {
+            return;
+        }
+        match handler_name {
+            SYNC_MESSAGE_HANDLER_NAME => self.handle_input_sync_message(account_id, raw_body),
+            POKEAFK_MESSAGE_HANDLER_NAME => self.handle_pokeafk_game_message(account_id, raw_body),
+            _ => {}
+        }
+    }
+
+    fn handle_input_sync_message(&self, account_id: Uuid, raw_body: &str) {
+        let Ok(msg) = parse_bridge_message(raw_body) else {
+            return;
+        };
+
+        if let SyncBridgeMessage::Blocked { reason } = msg {
+            let role = self.ivars().input_sync.borrow().role_for(account_id);
+            if role != SyncRole::Off {
+                self.ivars()
+                    .input_sync
+                    .borrow_mut()
+                    .record_blocked_event(reason);
+                if self.ivars().overlay.get() == MainOverlay::Settings {
+                    self.rebuild_settings_panel();
+                }
+            }
+            return;
+        }
+
+        if self.ivars().view_mode.get() != ViewMode::Grid
+            || self.ivars().overlay.get() != MainOverlay::None
+            || self.ivars().window_state.get() != WindowState::Visible
+        {
+            return;
+        }
+
+        let Some(raw_event) = msg.into_sync_event() else {
+            return;
+        };
+        let Some(event) = validate_and_normalize_event(raw_event) else {
+            return;
+        };
+
+        let (followers, blocked_terms) = {
+            let mut sync = self.ivars().input_sync.borrow_mut();
+            if sync.role_for(account_id) != SyncRole::Leader {
+                return;
+            }
+            sync.record_synced_event();
+            (sync.follower_ids.clone(), sync.safety_blocked_terms.clone())
+        };
+
+        let replay_js = build_replay_event_js(&event, &blocked_terms);
+        let popouts = self.ivars().popout_windows.borrow();
+        let webviews = self.ivars().webviews.borrow();
+        for follower_id in followers {
+            if popouts.contains_key(&follower_id) {
+                continue;
+            }
+            if let Some(entry) = webviews.get(&follower_id) {
+                evaluate_in_page_world(&entry.webview, &replay_js);
+            }
+        }
+    }
+
+    fn push_sync_role_to_webview(
+        &self,
+        account_id: Uuid,
+        role: SyncRole,
+        blocked_terms: &[String],
+    ) {
+        if let Some(entry) = self.ivars().webviews.borrow().get(&account_id) {
+            evaluate_in_page_world(&entry.webview, &build_set_role_js(role, blocked_terms));
+        }
+    }
+
+    fn toggle_input_sync_shortcut(&self) -> Result<(), String> {
+        if self.ivars().input_sync.borrow().is_active() {
+            self.deactivate_input_sync("Sincronização desativada pelo atalho ⌘⇧S.");
+            return Ok(());
+        }
+        let Some(selected_id) = self.current_selected_account_id() else {
+            let msg =
+                "Selecione uma conta com ao menos 2 sessões abertas no grupo para sincronizar."
+                    .to_string();
+            *self.ivars().sidebar_notice.borrow_mut() = Some(msg.clone());
+            self.rebuild_sidebar();
+            return Err(msg);
+        };
+        self.activate_input_sync(selected_id)
+    }
+
+    fn toggle_input_sync_for_account(&self, account_id: Uuid) -> Result<(), String> {
+        let is_current_leader = self.ivars().input_sync.borrow().leader_account_id
+            == Some(account_id)
+            && self.ivars().input_sync.borrow().is_active();
+        if is_current_leader {
+            self.deactivate_input_sync("Sincronização desativada pelo usuário.");
+            return Ok(());
+        }
+        self.activate_input_sync(account_id)
+    }
+
+    fn activate_input_sync(&self, leader_id: Uuid) -> Result<(), String> {
+        if !self.activation_allows_games() {
+            return Err("ative o vínculo do Mac antes de sincronizar controles".to_string());
+        }
+        if self.is_account_popped_out(leader_id) {
+            let msg =
+                "Devolva a conta destacada à grade 2×2 antes de usá-la como Líder da sincronização."
+                    .to_string();
+            *self.ivars().sidebar_notice.borrow_mut() = Some(msg.clone());
+            self.rebuild_sidebar();
+            return Err(msg);
+        }
+
+        let (leader_group_id, leader_zoom, active_accounts) = {
+            let guard = self.ivars().context.borrow();
+            let ctx = guard
+                .as_ref()
+                .ok_or_else(|| "RuntimeContext indisponível".to_string())?;
+            let leader = ctx
+                .hub
+                .find_account(leader_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "conta líder não encontrada".to_string())?;
+            if !leader.is_active {
+                return Err("a conta líder precisa estar com sessão ativa".to_string());
+            }
+            let active = ctx.hub.active_accounts().map_err(|e| e.to_string())?;
+            (leader.group_id, leader.zoom_percent, active)
+        };
+
+        let eligible_in_group: Vec<Uuid> = {
+            let webviews = self.ivars().webviews.borrow();
+            let popouts = self.ivars().popout_windows.borrow();
+            active_accounts
+                .iter()
+                .filter(|acc| {
+                    acc.is_active
+                        && acc.group_id == leader_group_id
+                        && webviews.contains_key(&acc.id)
+                        && !popouts.contains_key(&acc.id)
+                })
+                .map(|acc| acc.id)
+                .collect()
+        };
+
+        if eligible_in_group.len() < 2 || !eligible_in_group.contains(&leader_id) {
+            let msg = "Para sincronizar controles (⇆), abra ao menos 2 contas do mesmo grupo na grade 2×2."
+                .to_string();
+            *self.ivars().sidebar_notice.borrow_mut() = Some(msg.clone());
+            self.rebuild_sidebar();
+            return Err(msg);
+        }
+
+        // Encerra sincronização anterior (se houver) antes de promover o novo Líder.
+        if self.ivars().input_sync.borrow().is_active() {
+            self.deactivate_input_sync("Trocando conta líder da sincronização.");
+        }
+
+        // Garante que o grupo do líder esteja em foco na Grade 2×2 (inclusive vindo do modo Foco).
+        if self.current_selected_account_id() != Some(leader_id) {
+            let _ = self.select_or_activate_account(leader_id)?;
+        }
+        if self.ivars().view_mode.get() != ViewMode::Grid {
+            let _ = self.set_view_mode(ViewMode::Grid, true)?;
+        }
+
+        let visible_group_followers: Vec<Uuid> = {
+            let active_now = self
+                .ivars()
+                .context
+                .borrow()
+                .as_ref()
+                .and_then(|ctx| ctx.hub.active_accounts().ok())
+                .unwrap_or_default();
+            let grid_ids = select_grid_account_ids(&active_now, Some(leader_id));
+            let webviews = self.ivars().webviews.borrow();
+            let popouts = self.ivars().popout_windows.borrow();
+            grid_ids
+                .into_iter()
+                .filter(|id| {
+                    *id != leader_id
+                        && webviews.contains_key(id)
+                        && !popouts.contains_key(id)
+                        && active_now
+                            .iter()
+                            .any(|acc| acc.id == *id && acc.group_id == leader_group_id)
+                })
+                .collect()
+        };
+
+        let blocked_terms = {
+            let mut sync = self.ivars().input_sync.borrow_mut();
+            sync.activate(leader_id, leader_group_id, visible_group_followers.clone())?;
+            sync.safety_blocked_terms.clone()
+        };
+
+        // Igualação automática de zoom das seguidoras ao zoom da Líder.
+        for &follower_id in &visible_group_followers {
+            let _ = self.set_account_zoom_exact(follower_id, leader_zoom);
+        }
+
+        self.push_sync_role_to_webview(leader_id, SyncRole::Leader, &blocked_terms);
+        for &follower_id in &visible_group_followers {
+            self.push_sync_role_to_webview(follower_id, SyncRole::Follower, &blocked_terms);
+        }
+
+        *self.ivars().sidebar_notice.borrow_mut() = None;
+        self.sync_view_mode_controls();
+        self.rebuild_sidebar();
+        self.relayout_views();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        Ok(())
+    }
+
+    fn deactivate_input_sync(&self, reason: &str) {
+        let (affected, blocked_terms) = {
+            let mut sync = self.ivars().input_sync.borrow_mut();
+            if !sync.is_active() {
+                return;
+            }
+            let affected = sync.deactivate(reason);
+            (affected, sync.safety_blocked_terms.clone())
+        };
+        for acc_id in affected {
+            self.push_sync_role_to_webview(acc_id, SyncRole::Off, &blocked_terms);
+        }
+        if !self.ivars().is_terminating.get() {
+            self.sync_view_mode_controls();
+            self.relayout_views();
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+        }
+    }
+
+    /// Reconcilia a sincronização ativa contra o estado atual da grade, grupo e pop-outs.
+    /// Desliga automaticamente se sair da Grade, trocar de grupo, destacar/fechar a Líder
+    /// ou se não restarem seguidoras.
+    pub(super) fn reconcile_input_sync(&self) {
+        let (active, sync_group_id, leader_id) = {
+            let sync = self.ivars().input_sync.borrow();
+            (sync.is_active(), sync.group_id, sync.leader_account_id)
+        };
+        if !active {
+            return;
+        }
+        if self.ivars().view_mode.get() != ViewMode::Grid {
+            self.deactivate_input_sync("Sincronização encerrada ao sair do modo Grade.");
+            return;
+        }
+
+        let (current_group_id, active_accounts, selected_id, leader_zoom) = {
+            let guard = self.ivars().context.borrow();
+            match guard.as_ref() {
+                Some(ctx) => {
+                    let zoom = leader_id
+                        .and_then(|id| ctx.hub.find_account(id).ok().flatten())
+                        .map(|a| a.zoom_percent)
+                        .unwrap_or(DEFAULT_ZOOM_PERCENT);
+                    (
+                        ctx.hub.current_group_id(),
+                        ctx.hub.active_accounts().unwrap_or_default(),
+                        ctx.hub.selected_account_id(),
+                        zoom,
+                    )
+                }
+                None => (None, Vec::new(), None, DEFAULT_ZOOM_PERCENT),
+            }
+        };
+
+        if current_group_id.is_some() && current_group_id != sync_group_id {
+            self.deactivate_input_sync("Sincronização encerrada ao trocar de grupo de jogo.");
+            return;
+        }
+
+        let eligible_group_grid_ids: Vec<Uuid> = {
+            let grid_ids = select_grid_account_ids(&active_accounts, selected_id);
+            let webviews = self.ivars().webviews.borrow();
+            let popouts = self.ivars().popout_windows.borrow();
+            grid_ids
+                .into_iter()
+                .filter(|id| {
+                    webviews.contains_key(id)
+                        && !popouts.contains_key(id)
+                        && active_accounts
+                            .iter()
+                            .any(|acc| acc.id == *id && Some(acc.group_id) == sync_group_id)
+                })
+                .collect()
+        };
+
+        let (outcome, blocked_terms) = {
+            let mut sync = self.ivars().input_sync.borrow_mut();
+            let outcome = sync.refresh_followers(&eligible_group_grid_ids);
+            (outcome, sync.safety_blocked_terms.clone())
+        };
+
+        for acc_id in &outcome.removed_account_ids {
+            self.push_sync_role_to_webview(*acc_id, SyncRole::Off, &blocked_terms);
+        }
+        if outcome.still_active {
+            for &acc_id in &outcome.added_follower_ids {
+                let _ = self.set_account_zoom_exact(acc_id, leader_zoom);
+                self.push_sync_role_to_webview(acc_id, SyncRole::Follower, &blocked_terms);
+            }
+        }
+        if !outcome.removed_account_ids.is_empty() || !outcome.added_follower_ids.is_empty() {
+            self.sync_view_mode_controls();
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+        }
+    }
+
+    fn input_sync_status_json(&self) -> Value {
+        let sync = self.ivars().input_sync.borrow();
+        json!({
+            "active": sync.is_active(),
+            "leader_account_id": sync.leader_account_id.map(|id| id.to_string()),
+            "group_id": sync.group_id.map(|id| id.to_string()),
+            "follower_ids": sync.follower_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "synced_events_count": sync.synced_events_count,
+            "blocked_events_count": sync.blocked_events_count,
+            "last_blocked_reason": sync.last_blocked_reason,
+            "last_deactivation_reason": sync.last_deactivation_reason,
+            "safety_blocked_terms": sync.safety_blocked_terms,
+        })
+    }
 }
+
+fn cleanup_webview_script_handlers(active: &ActiveWebView) {
+    for name in &active.registered_script_handlers {
+        unsafe {
+            active
+                .user_content_controller
+                .removeScriptMessageHandlerForName(&NSString::from_str(name));
+        }
+    }
+    unsafe {
+        active.user_content_controller.removeAllUserScripts();
+    }
+}
+
+fn evaluate_in_page_world(webview: &WKWebView, script: &str) {
+    let mtm = MainThreadMarker::from(webview);
+    let world = unsafe { WKContentWorld::pageWorld(mtm) };
+    let ns_script = NSString::from_str(script);
+    unsafe {
+        webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &ns_script, None, &world, None,
+        );
+    }
+}
+
+/// Aplica mute a uma `WKWebView` usando `_setPageMuted:` (quando disponível) e fallback JS
+/// para `<audio>`, `<video>` e `AudioContext` (WebAudio).
+fn apply_webview_mute(webview: &WKWebView, muted: bool) {
+    let sel = sel!(_setPageMuted:);
+    let responds: bool = unsafe { msg_send![webview, respondsToSelector: sel] };
+    if responds {
+        // `_setPageMuted:` recebe `_WKMediaMutedState` (`NSUInteger` / `usize`):
+        // 0 = `_WKMediaNoneMuted`, 1 = `_WKMediaAudioMuted`.
+        let muted_state: usize = if muted { 1 } else { 0 };
+        unsafe {
+            let _: () = msg_send![webview, _setPageMuted: muted_state];
+        }
+    }
+
+    let script = if muted {
+        MUTE_WEBVIEW_JS_ON
+    } else {
+        MUTE_WEBVIEW_JS_OFF
+    };
+    let mtm = MainThreadMarker::from(webview);
+    let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
+    let ns_script = NSString::from_str(script);
+    unsafe {
+        webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &ns_script, None, &world, None,
+        );
+    }
+}
+
+const MUTE_WEBVIEW_JS_ON: &str = r#"(function(){try{
+  window.__idleHubMuted=true;
+  if(!window.__idleHubAudioPatched){
+    window.__idleHubAudioPatched=true;
+    window.__idleHubAudioContexts=[];
+    var AC=window.AudioContext||window.webkitAudioContext;
+    if(AC){
+      var OrigAC=AC;
+      var Wrapped=function(){
+        var ctx=new (Function.prototype.bind.apply(OrigAC,[null].concat(Array.prototype.slice.call(arguments))))();
+        try{window.__idleHubAudioContexts.push(ctx);if(window.__idleHubMuted&&ctx.suspend){ctx.suspend().catch(function(){});}}catch(_){}
+        return ctx;
+      };
+      Wrapped.prototype=OrigAC.prototype;
+      if(window.AudioContext)window.AudioContext=Wrapped;
+      if(window.webkitAudioContext)window.webkitAudioContext=Wrapped;
+    }
+  }
+  document.querySelectorAll('audio,video').forEach(function(el){try{el.muted=true;}catch(_){}});
+  (window.__idleHubAudioContexts||[]).forEach(function(ctx){try{if(ctx&&ctx.suspend)ctx.suspend().catch(function(){});}catch(_){}});
+}catch(_){}})();"#;
+
+const MUTE_WEBVIEW_JS_OFF: &str = r#"(function(){try{
+  window.__idleHubMuted=false;
+  document.querySelectorAll('audio,video').forEach(function(el){try{el.muted=false;}catch(_){}});
+  (window.__idleHubAudioContexts||[]).forEach(function(ctx){try{if(ctx&&ctx.resume)ctx.resume().catch(function(){});}catch(_){}});
+}catch(_){}})();"#;
 
 fn serialize_group_view(
     group_view: &GameGroupView,
@@ -9131,6 +12157,8 @@ fn serialize_group_view(
                 "data_store_uuid": acc.data_store_uuid.to_string(),
                 "webview_data_store_uuid": webview_uuid,
                 "is_active": acc.is_active,
+                "zoom_percent": acc.zoom_percent,
+                "is_muted": acc.is_muted,
                 "has_webview": has_webview,
                 "webview_instance_id": webview_instance_id,
                 "webview_hidden": webview_hidden,
@@ -9434,7 +12462,7 @@ fn make_custom_box(
     bx.setTitlePosition(NSTitlePosition::NoTitle);
     bx.setBorderWidth(0.0);
     bx.setFillColor(fill_color);
-    bx.setCornerRadius(corner_radius);
+    bx.setCornerRadius(theme::radius(corner_radius));
     bx
 }
 
@@ -9507,6 +12535,38 @@ fn make_input_field(
     theme::style_text_field(&field);
     field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     field
+}
+
+const DATA_STORE_REMOVAL_ATTEMPTS: u32 = 10;
+
+/// Apaga do disco o perfil de uma conta excluída. O WebKit recusa enquanto a WebView recém-fechada
+/// não solta o perfil, o que leva alguns instantes: tenta de novo a cada 2 s.
+fn remove_data_store(mtm: MainThreadMarker, store: Uuid, attempts_left: u32) {
+    let completion = RcBlock::new(move |err: *mut NSError| {
+        let Some(err) = (unsafe { err.as_ref() }) else {
+            return;
+        };
+        if attempts_left <= 1 {
+            eprintln!(
+                "[idle-hub] falha ao remover dados da conta excluída: {}",
+                err.localizedDescription()
+            );
+            return;
+        }
+        let retry = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                remove_data_store(mtm, store, attempts_left - 1);
+            }
+        });
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.0, false, &retry) };
+    });
+    unsafe {
+        WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(
+            &nsuuid_from_uuid(store),
+            &completion,
+            mtm,
+        );
+    }
 }
 
 fn schedule_terminate_on_main() {
@@ -9767,6 +12827,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             config.db_path.display()
         )
     })?;
+    theme::set_active_design_theme(hub.settings().design_theme);
 
     let store: Arc<dyn DeviceCredentialStore> =
         Arc::new(MacOsKeychainStore::new(config.keychain_service.clone()));
@@ -9909,4 +12970,12 @@ impl Column {
         self.top -= gap;
         rect
     }
+}
+
+/// Constrói `NSUUID` a partir de string canônica para evitar incompatibilidade de encoding
+/// em `NSUUID::from_bytes` sob `objc2` em builds debug no macOS.
+fn nsuuid_from_uuid(uuid: Uuid) -> Retained<NSUUID> {
+    let raw = NSString::from_str(&uuid.to_string());
+    NSUUID::initWithUUIDString(NSUUID::alloc(), &raw)
+        .expect("UUID canônico deve ser aceito por NSUUID::initWithUUIDString")
 }

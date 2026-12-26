@@ -142,8 +142,22 @@ pub struct AccountProfile {
     pub data_store_uuid: Uuid,
     pub is_active: bool,
     pub sort_order: i64,
+    #[serde(default = "default_zoom_percent")]
+    pub zoom_percent: u16,
+    #[serde(default)]
+    pub is_muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color_idx: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_voted_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+fn default_zoom_percent() -> u16 {
+    crate::settings::DEFAULT_ZOOM_PERCENT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +185,8 @@ pub enum SessionEventKind {
     ReconnectCancelled,
     LoginRequired,
     WakeReevaluation,
+    FreezeDetected,
+    ProlongedDisconnect,
 }
 
 impl SessionEventKind {
@@ -183,6 +199,8 @@ impl SessionEventKind {
             Self::ReconnectCancelled => "reconnect_cancelled",
             Self::LoginRequired => "login_required",
             Self::WakeReevaluation => "wake_reevaluation",
+            Self::FreezeDetected => "freeze_detected",
+            Self::ProlongedDisconnect => "prolonged_disconnect",
         }
     }
 
@@ -195,6 +213,8 @@ impl SessionEventKind {
             "reconnect_cancelled" => Ok(Self::ReconnectCancelled),
             "login_required" => Ok(Self::LoginRequired),
             "wake_reevaluation" => Ok(Self::WakeReevaluation),
+            "freeze_detected" => Ok(Self::FreezeDetected),
+            "prolonged_disconnect" => Ok(Self::ProlongedDisconnect),
             other => Err(format!("tipo de evento de sessão inválido '{other}'")),
         }
     }
@@ -208,6 +228,8 @@ impl SessionEventKind {
             Self::ReconnectCancelled => "Cancelada",
             Self::LoginRequired => "Login",
             Self::WakeReevaluation => "Retomada",
+            Self::FreezeDetected => "Congelada",
+            Self::ProlongedDisconnect => "Queda longa",
         }
     }
 }

@@ -11,9 +11,9 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBox, NSButton, NSControlSize, NSEvent, NSEventModifierFlags,
-    NSEventType, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImageView,
-    NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSScrollView, NSScroller, NSScrollerStyle,
+    NSAccessibility, NSApplication, NSBox, NSButton, NSCellImagePosition, NSControlSize, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFontWeightRegular, NSFontWeightSemibold, NSImageView,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSScroller, NSScrollerStyle,
     NSTextAlignment, NSTextField, NSView,
 };
 use objc2_foundation::{
@@ -25,12 +25,13 @@ use uuid::Uuid;
 use super::theme::{
     self, font, font_tabular, ButtonStyle, Plate, Weight, BORDER_WIDTH, CONTROL_HEIGHT, ICON_LG,
     ICON_MD, ICON_SM, ICON_XS, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, SPACE_1, SPACE_2,
-    SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_8, TEXT_2XS, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XS,
+    SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_8, TEXT_2XS, TEXT_LG, TEXT_SM, TEXT_XS,
 };
 use super::{
     make_custom_box, make_label_with, make_wrapping_label_with, ns_rect_to_json, AppDelegate,
     FlippedView, MainOverlay,
 };
+use crate::game_modules::{has_module_accounts, GameModuleId};
 use crate::layout::{monogram_palette_index, monogram_text, sidebar_width};
 use crate::memory::{self, TabMemory};
 use crate::model::{
@@ -38,6 +39,7 @@ use crate::model::{
     ViewMode,
 };
 use crate::recovery::{format_session_elapsed, spoken_session_elapsed, SessionHealthSnapshot};
+use crate::topidle::VoteStatus;
 
 // Métricas da barra superior e da barra lateral, todas na escala de 4 pt de `theme`.
 
@@ -58,14 +60,17 @@ const FOOTER_HEIGHT: f64 = 14.0 * SPACE_1;
 const LINK_STRIP_HEIGHT: f64 = CONTROL_HEIGHT;
 const SMALL_BUTTON: f64 = SPACE_6;
 const LIST_PADDING_X: f64 = SPACE_2;
-const GROUP_HEIGHT: f64 = SPACE_8;
+const CARD_PAD_X: f64 = SPACE_2;
+const GROUP_HEADER_HEIGHT: f64 = 46.0;
 const GROUP_MARGIN_TOP: f64 = SPACE_2;
-const DISCLOSURE_WIDTH: f64 = SPACE_5;
-const MONOGRAM_SIZE: f64 = SPACE_5;
-const COUNTER_WIDTH: f64 = 7.0 * SPACE_1;
-const ROW_HEIGHT: f64 = CONTROL_HEIGHT;
-/// Conta com sessão ativa: nome na 1ª linha; tempo de sessão e RAM na 2ª.
-const ACTIVE_ROW_HEIGHT: f64 = 10.0 * SPACE_1;
+const DISCLOSURE_WIDTH: f64 = 18.0;
+const GROUP_DOT_SIZE: f64 = 10.0;
+const AVATAR_SIZE: f64 = 28.0;
+const AVATAR_DOT_SIZE: f64 = 9.0;
+const DASHED_ADD_HEIGHT: f64 = 32.0;
+const ROW_HEIGHT: f64 = 38.0;
+/// Conta com sessão ativa: avatar 28×28 com status no canto, nome/atalho e tempo/RAM.
+const ACTIVE_ROW_HEIGHT: f64 = 46.0;
 /// Maior tempo de sessão curto: a 2ª linha reserva esta largura para o tempo, e a RAM fica
 /// num quadro fixo alinhado à direita, sem “pular” a cada amostra (algarismos de largura fixa).
 const WIDEST_SESSION_LABEL: &str = "88 h 88";
@@ -73,19 +78,13 @@ const WIDEST_SESSION_LABEL: &str = "88 h 88";
 const MEMORY_STRIP_HEIGHT: f64 = CONTROL_HEIGHT;
 const MEMORY_VALUE_WIDTH: f64 = 16.0 * SPACE_1;
 const ROW_MARGIN_TOP: f64 = SPACE_1;
-const ROW_INDENT: f64 = 7.0 * SPACE_1;
-const ROW_GAP: f64 = SPACE_2;
 const DOT_SIZE: f64 = SPACE_2;
-const DOT_X: f64 = SPACE_3;
-const CLOSE_TARGET: f64 = SPACE_6;
+const CLOSE_TARGET: f64 = 20.0;
 const KEYCAP_WIDTH: f64 = SPACE_6;
-const KEYCAP_HEIGHT: f64 = SPACE_5;
-const TAG_HEIGHT: f64 = SPACE_4;
+const KEYCAP_HEIGHT: f64 = 18.0;
 const NAME_HEIGHT: f64 = 18.0;
 /// ✓ de seleção: 2 pt para dentro do canto da placa.
 const MARK_INSET: f64 = 2.0;
-/// Abaixo desta largura, a etiqueta de estado esconde o texto para não empurrar ⌘N e ×.
-const MIN_NAME_WIDTH: f64 = 15.0 * SPACE_1;
 const RAIL_GROUP_X: f64 = SPACE_2;
 const RAIL_GROUP_WIDTH: f64 = 10.0 * SPACE_1;
 const RAIL_HEADER_HEIGHT: f64 = 12.0 * SPACE_1;
@@ -110,6 +109,7 @@ pub(super) struct SidebarControls {
     memory_strip: Retained<NSView>,
     memory_title: Retained<NSTextField>,
     memory_value: Retained<NSTextField>,
+    optimize_ram_button: Retained<theme::Button>,
     link_strip: Retained<NSView>,
     pub(super) account_status_label: Retained<NSTextField>,
     pub(super) verify_link_button: Retained<theme::Button>,
@@ -135,6 +135,9 @@ pub(super) struct SidebarControls {
     narrowed: Cell<bool>,
 }
 
+/// Largura mínima do título da conta antes de a pill de voto encolher para o ícone.
+const VOTE_PILL_MIN_TITLE: f64 = 120.0;
+
 pub(super) struct TopBarControls {
     pub(super) bar: Retained<NSBox>,
     pub(super) separator: Retained<NSBox>,
@@ -142,11 +145,19 @@ pub(super) struct TopBarControls {
     sidebar_button: Retained<theme::Button>,
     title_label: Retained<NSTextField>,
     subtitle_label: Retained<NSTextField>,
-    account_picker: Retained<NSPopUpButton>,
+    pub(super) account_picker: Retained<theme::Button>,
+    pub(super) pokeafk_button: Retained<theme::Button>,
+    pub(super) update_button: Retained<theme::Button>,
+    /// Voto da conta em foco no TopIdle: espera restante ou "Votar".
+    pub(super) vote_button: Retained<theme::Button>,
     pub(super) mode_control: Retained<theme::ModeControl>,
+    pub(super) mute_button: Retained<theme::Button>,
+    pub(super) refresh_group_button: Retained<theme::Button>,
+    pub(super) popout_button: Retained<theme::Button>,
     pub(super) catalog_button: Retained<theme::Button>,
     pub(super) history_button: Retained<theme::Button>,
     pub(super) live_button: Retained<theme::Button>,
+    pub(super) settings_button: Retained<theme::Button>,
     pub(super) add_button: Retained<theme::Button>,
 }
 
@@ -161,6 +172,44 @@ pub(super) struct SidebarRowRecord {
     parts: Vec<(&'static str, Retained<NSView>)>,
     /// Métricas da conta ativa (RAM e tempo de sessão), que mudam com as amostras.
     metrics: Option<RowMetrics>,
+    /// Subtítulo dinâmico do card de jogo (`2/4 · 319 MiB` / `4/4 · 1,4 GiB`).
+    group_meta: Option<GroupMeta>,
+}
+
+struct GroupMeta {
+    account_ids: Vec<Uuid>,
+    active_count: usize,
+    max_sessions: usize,
+    counter_label: Retained<NSTextField>,
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        let gib = (bytes as f64) / GIB;
+        format!("{:.1} GiB", gib).replace('.', ",")
+    } else {
+        let mib = ((bytes as f64) / MIB).round() as u64;
+        format!("{mib} MiB")
+    }
+}
+
+/// Iniciais de 2 caracteres para o avatar da conta (`Principal` -> `PR`, `Conta 1` -> `C1`).
+fn account_initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().filter(|w| !w.is_empty()).collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('?');
+        let b = words[1].chars().next().unwrap_or('?');
+        return format!("{}{}", a.to_uppercase(), b.to_uppercase());
+    }
+    let mut chars = name.trim().chars();
+    let a = chars.next().unwrap_or('?');
+    let b = chars.next();
+    match b {
+        Some(ch) => format!("{}{}", a.to_uppercase(), ch.to_uppercase()),
+        None => a.to_uppercase().to_string(),
+    }
 }
 
 /// Valor acessível e dica da conta ativa sem as métricas, e os textos visíveis delas.
@@ -184,7 +233,13 @@ fn set_text_if_changed(label: &NSTextField, text: &str) {
 impl RowMetrics {
     /// Junta RAM e tempo de sessão ao controle da conta e às legendas da 2ª linha.
     /// `elapsed` é o tempo desde a abertura da sessão nesta execução, em segundos.
-    fn apply(&self, control: &NSView, reading: Option<&TabMemory>, elapsed: Option<i64>) {
+    fn apply(
+        &self,
+        control: &NSView,
+        reading: Option<&TabMemory>,
+        elapsed: Option<i64>,
+        ram_alert_threshold_mb: u32,
+    ) {
         let ram = memory::short_label(reading);
         let session = elapsed.map(format_session_elapsed);
         let mut value = format!("{}, {}", self.value, memory::spoken(reading));
@@ -198,8 +253,6 @@ impl RowMetrics {
             ));
         }
         value.push_str(self.selected_suffix);
-        // Sem notificação de acessibilidade: o VoiceOver lê o valor atual ao chegar à conta,
-        // sem anunciar cada amostra; e só reescreve quando o texto muda.
         if control
             .accessibilityValueDescription()
             .map(|s| s.to_string())
@@ -211,7 +264,24 @@ impl RowMetrics {
             control.setToolTip(Some(&NSString::from_str(&tip)));
         }
         if let Some(label) = &self.ram {
-            set_text_if_changed(label, &ram);
+            let compact_ram = ram.strip_prefix("RAM ").unwrap_or(&ram);
+            set_text_if_changed(label, compact_ram);
+            let ram_color = match reading.and_then(TabMemory::bytes) {
+                Some(bytes) => {
+                    let mb = (bytes as f64) / (1024.0 * 1024.0);
+                    let warn = f64::from(ram_alert_threshold_mb.max(256));
+                    let crit = (warn * 1.6).max(1200.0);
+                    if mb >= crit {
+                        theme::DANGER_TEXT
+                    } else if mb >= warn {
+                        theme::WARNING_TEXT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                }
+                None => theme::TEXT_SECONDARY,
+            };
+            label.setTextColor(Some(&ram_color.color()));
         }
         if let (Some(label), Some(text)) = (&self.session, &session) {
             set_text_if_changed(label, text);
@@ -343,7 +413,7 @@ impl AppDelegate {
     ) -> Retained<theme::Button> {
         let button = self.make_chrome_button(mtm, "", NSRect::ZERO, style, action, -1);
         button.set_symbol(symbol, label, size, unsafe { NSFontWeightRegular });
-        button.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+        button.set_icon_color(theme::TEXT_SECONDARY);
         button.setToolTip(Some(&NSString::from_str(label)));
         button
     }
@@ -386,16 +456,59 @@ impl AppDelegate {
         single_line(&subtitle_label);
         bar.addSubview(&subtitle_label);
 
-        let account_picker =
-            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+        let account_picker = self.make_button(
+            mtm,
+            "Selecionar conta ▾",
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
+            sel!(openAccountPickerMenu:),
+            -1,
+        );
         account_picker.setAccessibilityLabel(Some(ns_string!("Conta em foco")));
-        account_picker.setFont(Some(&font(TEXT_BASE, Weight::Semibold)));
-        unsafe {
-            account_picker.setTarget(Some(self));
-            account_picker.setAction(Some(sel!(selectAccountFromPicker:)));
-        }
+        account_picker.set_themed_font(TEXT_SM, Weight::Semibold);
         account_picker.setHidden(true);
         bar.addSubview(&account_picker);
+
+        let pokeafk_button = self.make_button(
+            mtm,
+            "pokeAFK",
+            NSRect::ZERO,
+            ButtonStyle::Toggle,
+            sel!(togglePokeAfkHub:),
+            -1,
+        );
+        pokeafk_button.set_themed_font(TEXT_XS, Weight::Semibold);
+        pokeafk_button.setToolTip(Some(ns_string!(
+            "Abrir Central pokeAFK — Radar, Histórico, Diagnóstico e ferramentas (⌘⇧K)"
+        )));
+        pokeafk_button.setAccessibilityLabel(Some(ns_string!("Central pokeAFK")));
+        pokeafk_button.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas K")));
+        pokeafk_button.setHidden(true);
+        bar.addSubview(&pokeafk_button);
+
+        let update_button = self.make_button(
+            mtm,
+            "Nova versão",
+            NSRect::ZERO,
+            ButtonStyle::Primary,
+            sel!(openUpdateDialog:),
+            -1,
+        );
+        update_button.set_themed_font(TEXT_XS, Weight::Semibold);
+        update_button.setHidden(true);
+        bar.addSubview(&update_button);
+
+        let vote_button = self.make_button(
+            mtm,
+            "Votar",
+            NSRect::ZERO,
+            ButtonStyle::Bordered,
+            sel!(voteFromTopBar:),
+            -1,
+        );
+        vote_button.set_themed_font(TEXT_XS, Weight::Semibold);
+        vote_button.setHidden(true);
+        bar.addSubview(&vote_button);
 
         let mode_control = theme::ModeControl::new(
             mtm,
@@ -406,6 +519,47 @@ impl AppDelegate {
             mode_control.setAction(Some(sel!(selectViewMode:)));
         }
         bar.addSubview(&mode_control);
+
+        let mute_button = self.icon_button(
+            mtm,
+            "speaker.wave.2",
+            "Áudio: Som ativo",
+            ICON_LG,
+            ButtonStyle::Borderless,
+            sel!(cycleGlobalAudioMuteMode:),
+        );
+        mute_button.setToolTip(Some(ns_string!(
+            "Alternar áudio global: Som ativo / Mute jogo / Mute tudo"
+        )));
+        bar.addSubview(&mute_button);
+
+        let refresh_group_button = self.icon_button(
+            mtm,
+            "arrow.triangle.2.circlepath",
+            "Atualizar todas do grupo",
+            ICON_LG,
+            ButtonStyle::Borderless,
+            sel!(refreshCurrentGroup:),
+        );
+        refresh_group_button.setToolTip(Some(ns_string!(
+            "Atualizar todas as contas do grupo atual, ativar fechadas e igualar o zoom (⌘⇧R)"
+        )));
+        refresh_group_button.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas R")));
+        bar.addSubview(&refresh_group_button);
+
+        let popout_button = self.icon_button(
+            mtm,
+            "macwindow.on.rectangle",
+            "Destacar conta em janela (⧉)",
+            ICON_LG,
+            ButtonStyle::Borderless,
+            sel!(togglePopoutFocusedAccount:),
+        );
+        popout_button.setToolTip(Some(ns_string!(
+            "Destacar a conta atual em janela separada sem recarregar (⌘⇧P)"
+        )));
+        popout_button.setAccessibilityHelp(Some(ns_string!("Comando Maiúsculas P")));
+        bar.addSubview(&popout_button);
 
         let catalog_button = self.icon_button(
             mtm,
@@ -449,6 +603,20 @@ impl AppDelegate {
         live_button.setAccessibilityHelp(Some(ns_string!("Comando Opção L")));
         bar.addSubview(&live_button);
 
+        let settings_button = self.icon_button(
+            mtm,
+            "gearshape",
+            "Ajustes",
+            ICON_LG,
+            ButtonStyle::Toggle,
+            sel!(toggleSettingsPanel:),
+        );
+        settings_button.setToolTip(Some(ns_string!(
+            "Ajustes do Idle Hub: recuperação, áudio, sessões e atualizações (⌘,)"
+        )));
+        settings_button.setAccessibilityHelp(Some(ns_string!("Comando Vírgula")));
+        bar.addSubview(&settings_button);
+
         let add_button = self.icon_button(
             mtm,
             "plus",
@@ -457,7 +625,7 @@ impl AppDelegate {
             ButtonStyle::Bordered,
             sel!(openNewTab:),
         );
-        add_button.setContentTintColor(Some(&theme::TEXT_PRIMARY.color()));
+        add_button.set_icon_color(theme::TEXT_PRIMARY);
         add_button.setToolTip(Some(ns_string!("Nova aba de jogo (⌘T)")));
         add_button.setAccessibilityHelp(Some(ns_string!("Comando T")));
         bar.addSubview(&add_button);
@@ -470,10 +638,17 @@ impl AppDelegate {
             title_label,
             subtitle_label,
             account_picker,
+            pokeafk_button,
+            update_button,
+            vote_button,
             mode_control,
+            mute_button,
+            refresh_group_button,
+            popout_button,
             catalog_button,
             history_button,
             live_button,
+            settings_button,
             add_button,
         }
     }
@@ -538,6 +713,18 @@ impl AppDelegate {
         // O VoiceOver lê o total como “Memória do Idle Hub, 1.234 MiB”, com a origem na ajuda.
         memory_value.setAccessibilityLabel(Some(ns_string!("Memória do Idle Hub")));
         memory_strip.addSubview(&memory_value);
+        let optimize_ram_button = self.icon_button(
+            mtm,
+            "bolt.fill",
+            "Otimizar RAM",
+            ICON_SM,
+            ButtonStyle::Borderless,
+            sel!(optimizeMemoryNow:),
+        );
+        optimize_ram_button.setToolTip(Some(ns_string!(
+            "Otimizar RAM — recarrega abas pesadas (ou todas se nenhuma exceder o limite) para liberar memória do WebKit"
+        )));
+        memory_strip.addSubview(&optimize_ram_button);
         container.addSubview(&memory_strip);
 
         let link_strip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
@@ -653,6 +840,7 @@ impl AppDelegate {
             memory_strip,
             memory_title,
             memory_value,
+            optimize_ram_button,
             link_strip,
             account_status_label,
             verify_link_button,
@@ -775,22 +963,26 @@ impl AppDelegate {
                     verify_x - SPACE_1 - INSET_X,
                     LABEL_HEIGHT,
                 ));
-                // Memória do app, acima do vínculo: título à esquerda, total à direita.
+                // Memória do app, acima do vínculo: título à esquerda, total + botão Otimizar à direita.
                 let memory_y = FOOTER_HEIGHT + LINK_STRIP_HEIGHT;
                 sb.memory_strip
                     .setFrame(rect(0.0, memory_y, sw, MEMORY_STRIP_HEIGHT));
                 let memory_label_y = centered(0.0, MEMORY_STRIP_HEIGHT, LABEL_HEIGHT);
-                let value_w = MEMORY_VALUE_WIDTH;
-                sb.memory_value.setFrame(rect(
-                    sw - INSET_X - value_w,
-                    memory_label_y,
-                    value_w,
-                    LABEL_HEIGHT,
+                let opt_btn_x = sw - SPACE_2 - SMALL_BUTTON;
+                sb.optimize_ram_button.setFrame(rect(
+                    opt_btn_x,
+                    centered(0.0, MEMORY_STRIP_HEIGHT, SMALL_BUTTON),
+                    SMALL_BUTTON,
+                    SMALL_BUTTON,
                 ));
+                let value_w = MEMORY_VALUE_WIDTH;
+                let value_x = opt_btn_x - SPACE_1 - value_w;
+                sb.memory_value
+                    .setFrame(rect(value_x, memory_label_y, value_w, LABEL_HEIGHT));
                 sb.memory_title.setFrame(rect(
                     INSET_X,
                     memory_label_y,
-                    sw - 2.0 * INSET_X - value_w - SPACE_2,
+                    (value_x - INSET_X - SPACE_1).max(40.0),
                     LABEL_HEIGHT,
                 ));
                 let list_bottom = memory_y + MEMORY_STRIP_HEIGHT;
@@ -832,7 +1024,12 @@ impl AppDelegate {
             let mut right = bar_w - TOP_BAR_PADDING_X - size;
             tb.add_button.setFrame(rect(right, control_y, size, size));
             right -= TOP_BAR_GAP;
-            for button in [&tb.live_button, &tb.history_button, &tb.catalog_button] {
+            for button in [
+                &tb.settings_button,
+                &tb.live_button,
+                &tb.history_button,
+                &tb.catalog_button,
+            ] {
                 right -= size;
                 button.setFrame(rect(right, control_y, size, size));
                 right -= TOOL_GAP;
@@ -845,13 +1042,64 @@ impl AppDelegate {
                 TOOLS_SEPARATOR_HEIGHT,
             ));
             right -= TOP_BAR_GAP;
+            for button in [&tb.refresh_group_button, &tb.popout_button, &tb.mute_button] {
+                right -= size;
+                button.setFrame(rect(right, control_y, size, size));
+                right -= TOOL_GAP;
+            }
+            right -= TOP_BAR_GAP - TOOL_GAP;
             let mode_w = tb.mode_control.update_available_width(bar_w);
             right -= mode_w;
             tb.mode_control
                 .setFrame(rect(right, control_y, mode_w, size));
             right -= TOP_BAR_GAP;
             let title_x = TOP_BAR_PADDING_X + size + TOP_BAR_GAP;
-            let title_w = right - title_x;
+            if !tb.pokeafk_button.isHidden() {
+                let pk_w =
+                    (tb.pokeafk_button.fittingSize().width.ceil() + SPACE_4).clamp(72.0, 108.0);
+                right -= pk_w;
+                tb.pokeafk_button.setFrame(rect(
+                    right,
+                    centered(0.0, TOP_BAR_HEIGHT, 24.0),
+                    pk_w,
+                    24.0,
+                ));
+                right -= TOP_BAR_GAP;
+            }
+            if !tb.update_button.isHidden() {
+                let upd_w =
+                    (tb.update_button.fittingSize().width.ceil() + SPACE_4).clamp(96.0, 156.0);
+                right -= upd_w;
+                tb.update_button.setFrame(rect(
+                    right,
+                    centered(0.0, TOP_BAR_HEIGHT, 24.0),
+                    upd_w,
+                    24.0,
+                ));
+                right -= TOP_BAR_GAP;
+            }
+            if !tb.vote_button.isHidden() {
+                // Sem espaço para o título da conta, a pill fica só com o ícone.
+                tb.vote_button
+                    .setImagePosition(NSCellImagePosition::ImageLeft);
+                let full_w = tb.vote_button.fittingSize().width.ceil() + SPACE_4;
+                let vote_w = if right - full_w - TOP_BAR_GAP - title_x >= VOTE_PILL_MIN_TITLE {
+                    full_w
+                } else {
+                    tb.vote_button
+                        .setImagePosition(NSCellImagePosition::ImageOnly);
+                    size
+                };
+                right -= vote_w;
+                tb.vote_button.setFrame(rect(
+                    right,
+                    centered(0.0, TOP_BAR_HEIGHT, 24.0),
+                    vote_w,
+                    24.0,
+                ));
+                right -= TOP_BAR_GAP;
+            }
+            let title_w = (right - title_x).max(0.0);
             // Título `lg` sobre o subtítulo `xs`, o par centrado na barra.
             let (title_h, subtitle_h) = (SPACE_5, LABEL_HEIGHT);
             let subtitle_y = centered(0.0, TOP_BAR_HEIGHT, title_h + subtitle_h);
@@ -1077,10 +1325,12 @@ impl AppDelegate {
 
     /// RAM e tempo de sessão de uma conta no controle e na 2ª linha dela.
     fn apply_row_metrics(&self, account_id: Uuid, metrics: &RowMetrics, control: &NSView) {
+        let threshold_mb = self.current_app_settings().ram_alert_threshold_mb;
         metrics.apply(
             control,
             self.tab_memory(account_id).as_ref(),
             self.session_elapsed(account_id),
+            threshold_mb,
         );
     }
 
@@ -1092,6 +1342,9 @@ impl AppDelegate {
             return;
         };
         for record in self.ivars().sidebar_rows.borrow().iter() {
+            if let Some(meta) = &record.group_meta {
+                self.apply_group_meta(meta);
+            }
             let Some(metrics) = &record.metrics else {
                 continue;
             };
@@ -1101,6 +1354,35 @@ impl AppDelegate {
         }
         self.sync_footer_memory(sidebar);
         self.sync_app_memory_strip(sidebar);
+        self.sync_status_item_title();
+    }
+
+    fn apply_group_meta(&self, meta: &GroupMeta) {
+        let mut seen_pids = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut has_measured = false;
+        for &acc_id in &meta.account_ids {
+            if let Some(mem) = self.tab_memory(acc_id) {
+                if let (Some(pid), Some(bytes)) = (mem.pid(), mem.bytes()) {
+                    if !seen_pids.contains(&pid) {
+                        seen_pids.push(pid);
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        has_measured = true;
+                    }
+                }
+            }
+        }
+        let text = if has_measured && total_bytes > 0 {
+            format!(
+                "{}/{} · {}",
+                meta.active_count,
+                meta.max_sessions,
+                format_compact_bytes(total_bytes)
+            )
+        } else {
+            format!("{}/{} ativas", meta.active_count, meta.max_sessions)
+        };
+        set_text_if_changed(&meta.counter_label, &text);
     }
 
     /// Total medido do Idle Hub no rodapé fixo, com a origem do número na dica e na ajuda
@@ -1223,66 +1505,154 @@ impl AppDelegate {
             let group_idx = out.group_ids.len() as isize;
             out.group_ids.push(group.id);
             y += GROUP_MARGIN_TOP;
+            let card_y = y;
             let selected = data.current_group == Some(group.id);
             let collapsed = self.ivars().collapsed_groups.borrow().contains(&group.id);
             let at_limit = group_view.active_count >= group_view.max_concurrent_sessions;
 
-            let background = make_custom_box(
-                mtm,
-                rect(x0, y, row_w, GROUP_HEIGHT),
-                &fill_if(selected, theme::SELECTED),
-                RADIUS_MD,
-            );
-            if selected {
-                out.plate(&background, Plate::Overlay);
-            }
-            doc.addSubview(&background);
-            if selected {
-                doc.addSubview(&mark_label(mtm, x0 + MARK_INSET, y + MARK_INSET));
-            }
+            let attention_count = group_view
+                .accounts
+                .iter()
+                .filter(|acc| {
+                    if !acc.is_active {
+                        return false;
+                    }
+                    let h = self.ivars().recovery.borrow().health_snapshot(acc.id);
+                    matches!(
+                        h.state,
+                        SessionHealthState::AttentionRequired { .. }
+                            | SessionHealthState::Reconnecting { .. }
+                    )
+                })
+                .count();
 
-            let monogram_x = x0 + DISCLOSURE_WIDTH;
-            let monogram = monogram_view(
+            // Card externo do grupo (estilo shadcn/21st.dev): altura final ajustada após filhos.
+            let card = make_custom_box(
                 mtm,
-                group_view,
+                rect(x0, card_y, row_w, GROUP_HEADER_HEIGHT),
+                &theme::SURFACE.color(),
+                RADIUS_LG,
+            );
+            theme::style_card(&card, RADIUS_LG);
+            if selected {
+                let accent_border = if theme::active_design_theme().is_arcade() {
+                    theme::ACCENT.color()
+                } else {
+                    theme::ACCENT.with_alpha(0.55, 0.55).border()
+                };
+                card.setBorderColor(&accent_border);
+            }
+            doc.addSubview(&card);
+
+            // Cabeçalho de 2 linhas do card do jogo:
+            // Linha 1: [⌄] [●] Nome do jogo        [! N]
+            // Linha 2:         4/4 · 1,4 GiB
+            let header_y = card_y;
+            let inner_x = x0 + CARD_PAD_X;
+            let inner_right = x0 + row_w - CARD_PAD_X;
+            let dot_x = inner_x + DISCLOSURE_WIDTH + 2.0;
+            let dot_color = theme::monogram_color(monogram_palette_index(&group.group_key));
+            let dot_r = if theme::active_design_theme().is_arcade() {
+                2.0
+            } else {
+                GROUP_DOT_SIZE / 2.0
+            };
+            let game_dot = make_custom_box(
+                mtm,
+                rect(dot_x, header_y + 10.0, GROUP_DOT_SIZE, GROUP_DOT_SIZE),
+                &dot_color,
+                dot_r,
+            );
+            decorative(&game_dot);
+            doc.addSubview(&game_dot);
+
+            let menu_btn_w = 22.0;
+            let menu_btn_x = inner_right - menu_btn_w;
+            let group_menu_btn = self.make_chrome_button(
+                mtm,
+                "",
                 rect(
-                    monogram_x,
-                    centered(y, GROUP_HEIGHT, MONOGRAM_SIZE),
-                    MONOGRAM_SIZE,
-                    MONOGRAM_SIZE,
+                    menu_btn_x,
+                    centered(header_y, GROUP_HEADER_HEIGHT, 22.0),
+                    menu_btn_w,
+                    22.0,
                 ),
-                TEXT_2XS,
+                ButtonStyle::Borderless,
+                sel!(openGroupCardMenu:),
+                group_idx,
             );
-            doc.addSubview(&monogram);
+            let menu_label = format!("Opções de {}", group.name);
+            group_menu_btn.set_symbol("ellipsis", &menu_label, ICON_SM, unsafe {
+                NSFontWeightSemibold
+            });
+            group_menu_btn.set_icon_color(theme::TEXT_SECONDARY);
+            group_menu_btn.setToolTip(Some(&NSString::from_str(&format!(
+                "Opções rápidas de {} (atualizar, otimizar RAM, grade, mute, ordem)",
+                group.name
+            ))));
+            group_menu_btn.setRefusesFirstResponder(true);
+            doc.addSubview(&group_menu_btn);
 
-            let add_x = x0 + row_w - SPACE_1 - SMALL_BUTTON;
-            let counter_x = add_x - SPACE_1 - COUNTER_WIDTH;
-            let name_x = monogram_x + MONOGRAM_SIZE + SPACE_2;
+            let mut title_right = menu_btn_x - SPACE_1;
+            if attention_count > 0 {
+                let badge_text = format!("! {attention_count}");
+                let badge_w = 30.0;
+                let badge_h = 18.0;
+                let badge_x = title_right - badge_w;
+                let badge_y = header_y + 7.0;
+                let badge_r = if theme::active_design_theme().is_arcade() {
+                    2.0
+                } else {
+                    theme::radius_full(badge_h)
+                };
+                let badge = make_custom_box(
+                    mtm,
+                    rect(badge_x, badge_y, badge_w, badge_h),
+                    &theme::DANGER.color(),
+                    badge_r,
+                );
+                decorative(&badge);
+                doc.addSubview(&badge);
+                let badge_lbl = make_label_with(
+                    mtm,
+                    &badge_text,
+                    rect(badge_x, badge_y + 2.0, badge_w, 14.0),
+                    &font_tabular(TEXT_2XS, Weight::Bold),
+                    &theme::ON_DANGER.color(),
+                );
+                badge_lbl.setAlignment(NSTextAlignment::Center);
+                decorative(&badge_lbl);
+                doc.addSubview(&badge_lbl);
+                title_right = badge_x - SPACE_1;
+            }
+
+            let name_x = dot_x + GROUP_DOT_SIZE + SPACE_2;
             let name = make_label_with(
                 mtm,
                 &group.name,
                 rect(
                     name_x,
-                    centered(y, GROUP_HEIGHT, NAME_HEIGHT),
-                    counter_x - ROW_GAP - name_x,
+                    header_y + 6.0,
+                    (title_right - name_x).max(40.0),
                     NAME_HEIGHT,
                 ),
-                &font(TEXT_BASE, Weight::Semibold),
+                &font(TEXT_SM, Weight::Semibold),
                 &theme::TEXT_PRIMARY.color(),
             );
             single_line(&name);
             decorative(&name);
             doc.addSubview(&name);
+
             let counter = make_label_with(
                 mtm,
                 &format!(
-                    "{}/{}",
+                    "{}/{} ativas",
                     group_view.active_count, group_view.max_concurrent_sessions
                 ),
                 rect(
-                    counter_x,
-                    centered(y, GROUP_HEIGHT, LABEL_HEIGHT),
-                    COUNTER_WIDTH,
+                    name_x,
+                    header_y + 24.0,
+                    (inner_right - name_x).max(40.0),
                     LABEL_HEIGHT,
                 ),
                 &font_tabular(TEXT_XS, Weight::Medium),
@@ -1293,15 +1663,28 @@ impl AppDelegate {
                 }
                 .color(),
             );
-            counter.setAlignment(NSTextAlignment::Right);
+            single_line(&counter);
             decorative(&counter);
             doc.addSubview(&counter);
 
-            // Alvo do cabeçalho: tudo menos o chevron e o +.
+            let group_meta = GroupMeta {
+                account_ids: group_view.accounts.iter().map(|a| a.id).collect(),
+                active_count: group_view.active_count,
+                max_sessions: group_view.max_concurrent_sessions,
+                counter_label: counter.clone(),
+            };
+            self.apply_group_meta(&group_meta);
+
+            // Alvo clicável do cabeçalho do card (entre o chevron e o botão ⋯).
             let select = self.make_chrome_button(
                 mtm,
                 "",
-                rect(monogram_x, y, add_x - monogram_x, GROUP_HEIGHT),
+                rect(
+                    dot_x,
+                    header_y,
+                    (menu_btn_x - dot_x - 2.0).max(40.0),
+                    GROUP_HEADER_HEIGHT,
+                ),
                 ButtonStyle::Borderless,
                 sel!(selectGroupFromSidebar:),
                 group_idx,
@@ -1333,7 +1716,7 @@ impl AppDelegate {
             let chevron = self.make_chrome_button(
                 mtm,
                 "",
-                rect(x0, y, DISCLOSURE_WIDTH, GROUP_HEIGHT),
+                rect(inner_x, header_y, DISCLOSURE_WIDTH, GROUP_HEADER_HEIGHT),
                 ButtonStyle::Borderless,
                 sel!(toggleGroupDisclosure:),
                 group_idx,
@@ -1349,7 +1732,7 @@ impl AppDelegate {
                 ICON_XS,
                 unsafe { NSFontWeightSemibold },
             );
-            chevron.setContentTintColor(Some(&theme::TEXT_TERTIARY.color()));
+            chevron.set_icon_color(theme::TEXT_TERTIARY);
             chevron.setAccessibilityValueDescription(Some(if collapsed {
                 ns_string!("recolhido")
             } else {
@@ -1358,27 +1741,78 @@ impl AppDelegate {
             chevron.setRefusesFirstResponder(true);
             doc.addSubview(&chevron);
 
-            let add = self.make_chrome_button(
-                mtm,
-                "",
-                rect(
-                    add_x,
-                    centered(y, GROUP_HEIGHT, SMALL_BUTTON),
-                    SMALL_BUTTON,
-                    SMALL_BUTTON,
-                ),
-                ButtonStyle::Borderless,
-                sel!(openNewTabForGroup:),
-                group_idx,
-            );
-            let add_label = format!("Adicionar conta em {}", group.name);
-            add.set_symbol("plus", &add_label, ICON_SM, unsafe { NSFontWeightMedium });
-            add.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
-            add.setToolTip(Some(&NSString::from_str(&add_label)));
-            add.setRefusesFirstResponder(true);
-            add.setHidden(at_limit);
-            doc.addSubview(&add);
+            y += GROUP_HEADER_HEIGHT;
 
+            let mut add_part: Option<Retained<NSView>> = None;
+            if !collapsed {
+                // Divisória interna entre cabeçalho do jogo e lista de contas.
+                let divider = make_custom_box(
+                    mtm,
+                    rect(inner_x, y, row_w - 2.0 * CARD_PAD_X, BORDER_WIDTH),
+                    &theme::BORDER.border(),
+                    0.0,
+                );
+                decorative(&divider);
+                doc.addSubview(&divider);
+                y += SPACE_1 + 1.0;
+
+                for account in &group_view.accounts {
+                    y += self.build_account_row(
+                        mtm,
+                        &doc,
+                        data,
+                        account,
+                        &group.name,
+                        &group.group_key,
+                        inner_x,
+                        y,
+                        row_w - 2.0 * CARD_PAD_X,
+                        out,
+                    );
+                    y += ROW_MARGIN_TOP;
+                }
+
+                if !at_limit {
+                    y += SPACE_1;
+                    let add_btn = theme::DashedAddButton::new(
+                        mtm,
+                        "Nova conta",
+                        rect(inner_x, y, row_w - 2.0 * CARD_PAD_X, DASHED_ADD_HEIGHT),
+                    );
+                    let add_label = format!("Adicionar conta em {}", group.name);
+                    add_btn.setTag(group_idx);
+                    add_btn.setAccessibilityLabel(Some(&NSString::from_str(&add_label)));
+                    add_btn.setToolTip(Some(&NSString::from_str(&add_label)));
+                    unsafe {
+                        add_btn.setTarget(Some(self));
+                        add_btn.setAction(Some(sel!(openNewTabForGroup:)));
+                    }
+                    doc.addSubview(&add_btn);
+                    out.key_views.push(as_view(&add_btn));
+                    add_part = Some(as_view(&add_btn));
+                    y += DASHED_ADD_HEIGHT;
+                }
+                y += CARD_PAD_X;
+            }
+
+            // Ajusta altura final do card externo para envolver todo o grupo.
+            card.setFrame(rect(
+                x0,
+                card_y,
+                row_w,
+                (y - card_y).max(GROUP_HEADER_HEIGHT),
+            ));
+
+            let mut group_parts = vec![
+                ("row", as_view(&card)),
+                ("select", as_view(&select)),
+                ("name", as_view(&name)),
+                ("counter", as_view(&counter)),
+                ("chevron", as_view(&chevron)),
+            ];
+            if let Some(ap) = add_part {
+                group_parts.push(("add", ap));
+            }
             out.records.push(SidebarRowRecord {
                 kind: "group",
                 id: group.id,
@@ -1386,35 +1820,10 @@ impl AppDelegate {
                 selected,
                 shortcut: None,
                 tag: None,
-                parts: vec![
-                    ("row", as_view(&background)),
-                    ("select", as_view(&select)),
-                    ("name", as_view(&name)),
-                    ("counter", as_view(&counter)),
-                    ("chevron", as_view(&chevron)),
-                    ("add", as_view(&add)),
-                ],
+                parts: group_parts,
                 metrics: None,
+                group_meta: Some(group_meta),
             });
-            y += GROUP_HEIGHT;
-
-            if collapsed {
-                continue;
-            }
-            for account in &group_view.accounts {
-                y += ROW_MARGIN_TOP;
-                y += self.build_account_row(
-                    mtm,
-                    &doc,
-                    data,
-                    account,
-                    &group.name,
-                    x0,
-                    y,
-                    row_w,
-                    out,
-                );
-            }
         }
 
         doc.setFrame(rect(0.0, 0.0, width, y + SPACE_2));
@@ -1429,6 +1838,7 @@ impl AppDelegate {
         data: &SidebarData,
         account: &AccountProfile,
         game_name: &str,
+        group_key: &str,
         x0: f64,
         y: f64,
         row_w: f64,
@@ -1440,18 +1850,17 @@ impl AppDelegate {
         let state = session_state_for(account, &health);
         let selected = data.shown_id == Some(account.id);
         let shortcut = data.shortcut_label(account.id);
-        let mut tag = session_tag(account, &health);
-        // Conta ativa em duas linhas: nome, estado e ⌘N em cima; tempo de sessão e RAM embaixo.
-        // Encerrada, uma linha só, sem métricas.
+        let tag = session_tag(account, &health);
+        let can_vote_now = account.is_active
+            && self.current_app_settings().vote_reminder_enabled
+            && self
+                .topidle_vote_link_for_group_key(group_key, Some(game_name))
+                .is_some()
+            && VoteStatus::at(account.last_voted_at, super::unix_now()) == VoteStatus::Ready;
         let row_h = if account.is_active {
             ACTIVE_ROW_HEIGHT
         } else {
             ROW_HEIGHT
-        };
-        let (line_y, line_h) = if account.is_active {
-            (centered(y, row_h, NAME_HEIGHT + LABEL_HEIGHT), NAME_HEIGHT)
-        } else {
-            (y, ROW_HEIGHT)
         };
 
         let background = make_custom_box(
@@ -1464,70 +1873,114 @@ impl AppDelegate {
             out.plate(&background, Plate::Raised);
         }
         doc.addSubview(&background);
-        if selected {
-            doc.addSubview(&mark_label(
-                mtm,
-                x0 + MARK_INSET,
-                centered(line_y, line_h, MARK_BOX),
-            ));
-        }
-        let dot = status_dot(
-            mtm,
-            &state,
-            rect(
-                x0 + DOT_X,
-                centered(line_y, line_h, DOT_SIZE),
-                DOT_SIZE,
-                DOT_SIZE,
-            ),
-        );
-        doc.addSubview(&dot);
 
-        // Da direita para a esquerda: × (alvo 24 × 28), ⌘N (24 × 20) e etiqueta.
-        let close_hit_x = x0 + row_w - CLOSE_TARGET;
-        let keycap_x = close_hit_x - SPACE_1 - KEYCAP_WIDTH;
-        let after_keycap = if shortcut.is_some() {
-            keycap_x
-        } else {
-            close_hit_x
+        // Avatar 28×28 com iniciais (PR, C1, C2...) + cor opcional + bolinha de status no canto.
+        let avatar_x = x0 + SPACE_2;
+        let avatar_y = centered(y, row_h, AVATAR_SIZE);
+        let avatar_fill = match account.accent_color_idx {
+            Some(cidx) => theme::monogram_color(usize::from(cidx)),
+            None if selected => theme::ACCENT_SOFT.color(),
+            None => theme::MUTED.color(),
         };
-        let name_x = x0 + ROW_INDENT;
-        let tag_font = font(TEXT_2XS, Weight::Semibold);
-        let mut tag_w = 0.0;
-        if let Some((text, _)) = &tag {
-            let probe = make_label_with(
-                mtm,
-                text,
-                NSRect::ZERO,
-                &tag_font,
-                &theme::TEXT_PRIMARY.color(),
-            );
-            tag_w = probe.fittingSize().width.ceil() + SPACE_3;
-            if after_keycap - ROW_GAP - tag_w - ROW_GAP - name_x < MIN_NAME_WIDTH {
-                tag = None;
-                tag_w = 0.0;
-            }
-        }
-        let tag_x = after_keycap - ROW_GAP - tag_w;
-        let name_right = if tag.is_some() { tag_x } else { after_keycap };
-        let name_font = font(
-            TEXT_BASE,
-            if selected {
-                Weight::Semibold
-            } else {
-                Weight::Regular
-            },
+        let avatar_bg = make_custom_box(
+            mtm,
+            rect(avatar_x, avatar_y, AVATAR_SIZE, AVATAR_SIZE),
+            &avatar_fill,
+            RADIUS_MD,
         );
+        avatar_bg.setBorderWidth(theme::BORDER_WIDTH);
+        let avatar_border = if selected {
+            theme::ACCENT.with_alpha(0.55, 0.55).border()
+        } else {
+            theme::BORDER.border()
+        };
+        avatar_bg.setBorderColor(&avatar_border);
+        decorative(&avatar_bg);
+        doc.addSubview(&avatar_bg);
+
+        let initials = account_initials(&account.account_name);
+        let avatar_lbl_color = if account.accent_color_idx.is_some() {
+            theme::ON_ACCENT
+        } else if selected {
+            theme::ACCENT_TEXT
+        } else if account.is_active {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let avatar_lbl = make_label_with(
+            mtm,
+            &initials,
+            rect(
+                avatar_x,
+                centered(avatar_y, AVATAR_SIZE, 14.0),
+                AVATAR_SIZE,
+                14.0,
+            ),
+            &font(TEXT_2XS, Weight::Bold),
+            &avatar_lbl_color.color(),
+        );
+        avatar_lbl.setAlignment(NSTextAlignment::Center);
+        decorative(&avatar_lbl);
+        doc.addSubview(&avatar_lbl);
+
+        // Bolinha de status com aro recortado na cor da superfície (estilo avatar online/offline).
+        let dot_color = match state {
+            SessionHealthState::Active => theme::SUCCESS,
+            SessionHealthState::Reconnecting { .. } => theme::WARNING,
+            SessionHealthState::AttentionRequired { .. } => theme::DANGER,
+            SessionHealthState::Connecting | SessionHealthState::Closed => theme::TEXT_TERTIARY,
+        };
+        let dot_ring_color = if selected {
+            theme::SURFACE_RAISED
+        } else {
+            theme::SURFACE
+        };
+        let dot_r = if theme::active_design_theme().is_arcade() {
+            2.0
+        } else {
+            AVATAR_DOT_SIZE / 2.0
+        };
+        let status_badge = make_custom_box(
+            mtm,
+            rect(
+                avatar_x + AVATAR_SIZE - AVATAR_DOT_SIZE + 2.0,
+                avatar_y + AVATAR_SIZE - AVATAR_DOT_SIZE + 2.0,
+                AVATAR_DOT_SIZE,
+                AVATAR_DOT_SIZE,
+            ),
+            &dot_color.color(),
+            dot_r,
+        );
+        status_badge.setBorderWidth(1.5);
+        status_badge.setBorderColor(&dot_ring_color.color());
+        decorative(&status_badge);
+        doc.addSubview(&status_badge);
+
+        // Colunas de texto à direita do avatar:
+        // Linha 1: Nome da conta [⌘1] [×]
+        // Linha 2: Estado / tempo      RAM [×]
+        let close_hit_x = x0 + row_w - CLOSE_TARGET - 2.0;
+        let keycap_x = close_hit_x - SPACE_1 - KEYCAP_WIDTH;
+        let name_x = avatar_x + AVATAR_SIZE + SPACE_2;
+        let name_right = if shortcut.is_some() {
+            keycap_x - SPACE_1
+        } else {
+            close_hit_x - SPACE_1
+        };
+        let line1_y = if account.is_active { y + 6.0 } else { y + 4.0 };
+        let line2_y = line1_y + NAME_HEIGHT;
+
         let name = make_label_with(
             mtm,
             &account.account_name,
             rect(
                 name_x,
-                centered(line_y, line_h, NAME_HEIGHT),
-                name_right - ROW_GAP - name_x,
+                line1_y,
+                (name_right - name_x).max(36.0),
                 NAME_HEIGHT,
             ),
-            &name_font,
+            &font(TEXT_SM, Weight::Semibold),
             &if account.is_active {
                 theme::TEXT_PRIMARY
             } else {
@@ -1542,73 +1995,102 @@ impl AppDelegate {
         let mut parts: Vec<(&'static str, Retained<NSView>)> =
             vec![("row", as_view(&background)), ("name", as_view(&name))];
 
-        // 2ª linha: tempo de sessão sob o nome, numa largura reservada, e RAM num quadro fixo
-        // alinhado à direita da coluna do ⌘N: os valores mudam sem deslocar nada. Decorativas:
-        // o VoiceOver lê as duas no valor da conta.
-        let metric_labels = account.is_active.then(|| {
-            let metrics_y = line_y + NAME_HEIGHT;
-            let ram_x = name_x + out.session_width + ROW_GAP;
-            let ram_w = close_hit_x - SPACE_1 - ram_x;
+        // Linha 2: se há alerta/reconexão, destaca na esquerda em vermelho/âmbar; senão mostra tempo.
+        // À direita da linha 2: RAM tabular compacta (ex.: 310 MiB).
+        let ram_w = 56.0;
+        let ram_x = (close_hit_x - SPACE_1 - ram_w).max(name_x + 48.0);
+        let left2_w = (ram_x - SPACE_1 - name_x).max(36.0);
+
+        let metric_labels = if account.is_active {
             let metrics_font = font_tabular(TEXT_XS, Weight::Regular);
-            let session = make_label_with(
-                mtm,
-                "",
-                rect(name_x, metrics_y, out.session_width, LABEL_HEIGHT),
-                &metrics_font,
-                &theme::TEXT_SECONDARY.color(),
-            );
+            let session_lbl = if let Some((tag_text, bad)) = &tag {
+                let lbl = make_label_with(
+                    mtm,
+                    tag_text,
+                    rect(name_x, line2_y, left2_w, LABEL_HEIGHT),
+                    &font(TEXT_XS, Weight::Medium),
+                    &if *bad {
+                        theme::DANGER_TEXT
+                    } else {
+                        theme::WARNING_TEXT
+                    }
+                    .color(),
+                );
+                single_line(&lbl);
+                decorative(&lbl);
+                doc.addSubview(&lbl);
+                parts.push(("tag", as_view(&lbl)));
+                None
+            } else if can_vote_now {
+                let lbl = make_label_with(
+                    mtm,
+                    "votar",
+                    rect(name_x, line2_y, left2_w, LABEL_HEIGHT),
+                    &font(TEXT_XS, Weight::Semibold),
+                    &theme::WARNING_TEXT.color(),
+                );
+                single_line(&lbl);
+                decorative(&lbl);
+                doc.addSubview(&lbl);
+                parts.push(("tag", as_view(&lbl)));
+                None
+            } else if let Some(ref custom_tag) = account.custom_tag {
+                let lbl = make_label_with(
+                    mtm,
+                    custom_tag,
+                    rect(name_x, line2_y, left2_w, LABEL_HEIGHT),
+                    &font(TEXT_XS, Weight::Medium),
+                    &theme::ACCENT_TEXT.color(),
+                );
+                single_line(&lbl);
+                decorative(&lbl);
+                doc.addSubview(&lbl);
+                parts.push(("tag", as_view(&lbl)));
+                None
+            } else {
+                let lbl = make_label_with(
+                    mtm,
+                    "",
+                    rect(name_x, line2_y, left2_w, LABEL_HEIGHT),
+                    &metrics_font,
+                    &theme::TEXT_SECONDARY.color(),
+                );
+                single_line(&lbl);
+                decorative(&lbl);
+                doc.addSubview(&lbl);
+                parts.push(("session", as_view(&lbl)));
+                Some(lbl)
+            };
+
             let ram = make_label_with(
                 mtm,
                 "",
-                rect(ram_x, metrics_y, ram_w, LABEL_HEIGHT),
-                &metrics_font,
+                rect(ram_x, line2_y, ram_w, LABEL_HEIGHT),
+                &font_tabular(TEXT_XS, Weight::Medium),
                 &theme::TEXT_SECONDARY.color(),
             );
             ram.setAlignment(NSTextAlignment::Right);
-            for (part, label) in [("session", &session), ("ram", &ram)] {
-                single_line(label);
-                decorative(label);
-                doc.addSubview(label);
-                parts.push((part, as_view(label)));
-            }
-            (ram, session)
-        });
+            single_line(&ram);
+            decorative(&ram);
+            doc.addSubview(&ram);
+            parts.push(("ram", as_view(&ram)));
+            Some((ram, session_lbl))
+        } else {
+            let closed_lbl = make_label_with(
+                mtm,
+                "encerrada",
+                rect(name_x, line2_y, left2_w + ram_w, LABEL_HEIGHT),
+                &font(TEXT_XS, Weight::Regular),
+                &theme::TEXT_SECONDARY.color(),
+            );
+            single_line(&closed_lbl);
+            decorative(&closed_lbl);
+            doc.addSubview(&closed_lbl);
+            None
+        };
 
-        if let Some((text, bad)) = &tag {
-            // Etiqueta de estado em pílula (`rounded-full`).
-            let tag_y = centered(line_y, line_h, TAG_HEIGHT);
-            let tag_box = make_custom_box(
-                mtm,
-                rect(tag_x, tag_y, tag_w, TAG_HEIGHT),
-                &if *bad {
-                    theme::DANGER_SOFT
-                } else {
-                    theme::WARNING_SOFT
-                }
-                .color(),
-                theme::radius_full(TAG_HEIGHT),
-            );
-            decorative(&tag_box);
-            doc.addSubview(&tag_box);
-            let tag_label = make_label_with(
-                mtm,
-                text,
-                rect(tag_x, centered(tag_y, TAG_HEIGHT, 14.0), tag_w, 14.0),
-                &tag_font,
-                &if *bad {
-                    theme::DANGER_TEXT
-                } else {
-                    theme::WARNING_TEXT
-                }
-                .color(),
-            );
-            tag_label.setAlignment(NSTextAlignment::Center);
-            decorative(&tag_label);
-            doc.addSubview(&tag_label);
-            parts.push(("tag", as_view(&tag_label)));
-        }
         if let Some(text) = &shortcut {
-            let keycap_y = centered(line_y, line_h, KEYCAP_HEIGHT);
+            let keycap_y = centered(line1_y, NAME_HEIGHT, KEYCAP_HEIGHT);
             let keycap = make_custom_box(
                 mtm,
                 rect(keycap_x, keycap_y, KEYCAP_WIDTH, KEYCAP_HEIGHT),
@@ -1627,11 +2109,11 @@ impl AppDelegate {
                 text,
                 rect(
                     keycap_x,
-                    centered(keycap_y, KEYCAP_HEIGHT, LABEL_HEIGHT),
+                    centered(keycap_y, KEYCAP_HEIGHT, 14.0),
                     KEYCAP_WIDTH,
-                    LABEL_HEIGHT,
+                    14.0,
                 ),
-                &font_tabular(TEXT_XS, Weight::Medium),
+                &font_tabular(TEXT_2XS, Weight::Semibold),
                 &if selected {
                     theme::ACCENT_TEXT
                 } else {
@@ -1684,7 +2166,7 @@ impl AppDelegate {
             tip: tip.clone(),
             selected_suffix: "",
             ram: Some(ram),
-            session: Some(session),
+            session,
         });
         match &row_metrics {
             Some(metrics) => self.apply_row_metrics(account.id, metrics, &select),
@@ -1698,6 +2180,23 @@ impl AppDelegate {
         doc.addSubview(&select);
         out.key_views.push(as_view(&select));
         parts.push(("select", as_view(&select)));
+
+        // Se o lembrete "votar" estiver visível na 2ª linha, torna o texto clicável em 1 clique.
+        if can_vote_now && tag.is_none() {
+            let vote_hit = self.make_chrome_button(
+                mtm,
+                "",
+                rect(name_x - 2.0, line2_y - 2.0, 56.0, LABEL_HEIGHT + 4.0),
+                ButtonStyle::Borderless,
+                sel!(voteFromSidebarAccount:),
+                acc_idx,
+            );
+            vote_hit.setToolTip(Some(ns_string!(
+                "Abrir TopIdle no painel lateral para votar (⌘+clique abre no navegador)"
+            )));
+            vote_hit.setRefusesFirstResponder(true);
+            doc.addSubview(&vote_hit);
+        }
 
         let close = if account.is_active {
             let close = self.make_chrome_button(
@@ -1735,7 +2234,7 @@ impl AppDelegate {
             ))));
             delete
         };
-        close.setContentTintColor(Some(&theme::TEXT_SECONDARY.color()));
+        close.set_icon_color(theme::TEXT_SECONDARY);
         close.setRefusesFirstResponder(true);
         doc.addSubview(&close);
         parts.push(("close", as_view(&close)));
@@ -1749,11 +2248,12 @@ impl AppDelegate {
             tag: tag.map(|(text, _)| text),
             parts,
             metrics: row_metrics,
+            group_meta: None,
         });
         row_h
     }
 
-    /// Menu da conta (clique secundário): encerrar, remover e cofre, também no trilho.
+    /// Menu da conta (clique secundário): otimizar RAM, hibernar, votar, etiqueta/cor, ordem e cofre.
     fn account_context_menu(
         &self,
         mtm: MainThreadMarker,
@@ -1764,6 +2264,174 @@ impl AppDelegate {
             NSMenu::alloc(mtm),
             &NSString::from_str(&account.account_name),
         );
+        let add = |target_menu: &NSMenu, title: &str, action: Sel, item_tag: isize| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    ns_string!(""),
+                )
+            };
+            item.setTag(item_tag);
+            unsafe { item.setTarget(Some(self)) };
+            target_menu.addItem(&item);
+        };
+        if account.is_active {
+            add(
+                &menu,
+                "⚡ Otimizar RAM (recarregar aba)",
+                sel!(optimizeAccountRamFromSidebar:),
+                acc_idx,
+            );
+            let pop_title = if self.is_account_popped_out(account.id) {
+                "Devolver à grade"
+            } else {
+                "Destacar em janela (⧉)"
+            };
+            add(
+                &menu,
+                pop_title,
+                sel!(togglePopoutAccountFromSidebar:),
+                acc_idx,
+            );
+            add(
+                &menu,
+                if account.is_muted {
+                    "Ativar som da conta"
+                } else {
+                    "Silenciar conta"
+                },
+                sel!(toggleMuteAccountFromSidebar:),
+                acc_idx,
+            );
+            add(
+                &menu,
+                &format!("Zoom padrão (100% · atual {}%)", account.zoom_percent),
+                sel!(resetZoomAccountFromSidebar:),
+                acc_idx,
+            );
+            add(
+                &menu,
+                "Votar no TopIdle",
+                sel!(voteFromSidebarAccount:),
+                acc_idx,
+            );
+            add(
+                &menu,
+                "Pausar / Hibernar aba (libera RAM)",
+                sel!(closeSessionFromSidebar:),
+                acc_idx,
+            );
+        } else {
+            add(
+                &menu,
+                "Reabrir sessão",
+                sel!(selectAccountFromSidebar:),
+                acc_idx,
+            );
+            add(
+                &menu,
+                "Remover perfil…",
+                sel!(deleteAccountFromSidebar:),
+                acc_idx,
+            );
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        // Submenu Etiqueta & Cor do avatar (codifica acc_idx * 16 + code)
+        let custom_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Etiqueta e Cor"),
+                None,
+                ns_string!(""),
+            )
+        };
+        let custom_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Etiqueta e Cor"));
+        for (code, label) in [
+            (0isize, "Etiqueta: Principal"),
+            (1, "Etiqueta: Alt Farm"),
+            (2, "Etiqueta: Mercado"),
+            (3, "Etiqueta: Shiny"),
+            (4, "Limpar etiqueta"),
+        ] {
+            add(
+                &custom_sub,
+                label,
+                sel!(setAccountTagPresetFromSidebar:),
+                acc_idx * 16 + code,
+            );
+        }
+        custom_sub.addItem(&NSMenuItem::separatorItem(mtm));
+        for (code, label) in [
+            (0isize, "Cor: Azul"),
+            (1, "Cor: Roxo"),
+            (2, "Cor: Rosa"),
+            (3, "Cor: Verde"),
+            (4, "Cor: Vermelho"),
+            (6, "Cor: Ciano"),
+            (7, "Cor: Âmbar"),
+            (15, "Cor padrão do tema"),
+        ] {
+            add(
+                &custom_sub,
+                label,
+                sel!(setAccountColorPresetFromSidebar:),
+                acc_idx * 16 + code,
+            );
+        }
+        custom_item.setSubmenu(Some(&custom_sub));
+        menu.addItem(&custom_item);
+
+        add(
+            &menu,
+            "Subir conta ↑",
+            sel!(moveAccountUpFromSidebar:),
+            acc_idx,
+        );
+        add(
+            &menu,
+            "Descer conta ↓",
+            sel!(moveAccountDownFromSidebar:),
+            acc_idx,
+        );
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add(
+            &menu,
+            "Sair da conta (limpar login)",
+            sel!(clearAccountLoginFromSidebar:),
+            acc_idx,
+        );
+        add(&menu, "Abrir cofre", sel!(openLoginFromSidebar:), acc_idx);
+        menu
+    }
+
+    pub(super) fn show_group_card_menu(&self, sender: &NSButton) {
+        let mtm = MainThreadMarker::from(self);
+        let group_idx = sender.tag();
+        let Some(group_id) = usize::try_from(group_idx)
+            .ok()
+            .and_then(|idx| self.ivars().sidebar_group_ids.borrow().get(idx).copied())
+        else {
+            return;
+        };
+        let (group_name, group_key, any_unmuted) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let Some(group) = ctx.hub.storage().find_group(group_id).ok().flatten() else {
+                return;
+            };
+            let accounts = ctx.hub.accounts_in_group(group_id).unwrap_or_default();
+            let any_unmuted = accounts.iter().any(|a| !a.is_muted);
+            (group.name, group.group_key, any_unmuted)
+        };
+
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&group_name));
         let add = |title: &str, action: Sel| {
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1773,18 +2441,85 @@ impl AppDelegate {
                     ns_string!(""),
                 )
             };
-            item.setTag(acc_idx);
+            item.setTag(group_idx);
             unsafe { item.setTarget(Some(self)) };
             menu.addItem(&item);
         };
-        if account.is_active {
-            add("Encerrar sessão", sel!(closeSessionFromSidebar:));
+        add(
+            "Atualizar todas deste jogo",
+            sel!(refreshGroupFromCardMenu:),
+        );
+        add(
+            "⚡ Otimizar RAM deste jogo",
+            sel!(optimizeGroupRamFromCardMenu:),
+        );
+        add("Abrir em Grade 2×2", sel!(openGroupInGridFromCardMenu:));
+        add(
+            if any_unmuted {
+                "Silenciar todas deste jogo"
+            } else {
+                "Ativar som deste jogo"
+            },
+            sel!(toggleMuteGroupFromCardMenu:),
+        );
+        if self
+            .topidle_vote_link_for_group_key(&group_key, Some(&group_name))
+            .is_some()
+        {
+            add("Votar no TopIdle", sel!(openGroupTopIdleVoteFromCardMenu:));
         } else {
-            add("Reabrir sessão", sel!(selectAccountFromSidebar:));
-            add("Remover perfil…", sel!(deleteAccountFromSidebar:));
+            add(
+                "Abrir TopIdle (Ranking)",
+                sel!(openGroupTopIdleVoteFromCardMenu:),
+            );
         }
-        add("Abrir cofre", sel!(openLoginFromSidebar:));
-        menu
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add("Subir jogo ↑", sel!(moveGroupUpFromCardMenu:));
+        add("Descer jogo ↓", sel!(moveGroupDownFromCardMenu:));
+
+        let origin = NSPoint::new(0.0, sender.bounds().size.height);
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, origin, Some(sender));
+    }
+
+    pub(super) fn show_account_picker_menu(&self, sender: &NSButton) {
+        let mtm = MainThreadMarker::from(self);
+        let Some(data) = self.sidebar_data() else {
+            return;
+        };
+        let picker_ids = self.ivars().picker_account_ids.borrow().clone();
+        if picker_ids.is_empty() {
+            return;
+        }
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Contas ativas"));
+        for (idx, id) in picker_ids.iter().enumerate() {
+            let Some((group, account)) = data.find_account(*id) else {
+                continue;
+            };
+            let health = self.ivars().recovery.borrow().health_snapshot(*id);
+            let mut item_title = format!("{} — {}", account.account_name, group.group.name);
+            if let Some(text) = data.shortcut_label(*id) {
+                item_title.push_str(&format!(" · {text}"));
+            }
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(&item_title),
+                    Some(sel!(selectAccountFromPicker:)),
+                    ns_string!(""),
+                )
+            };
+            item.setTag(idx as isize);
+            if let Some(image) = theme::session_image(&health.state, DOT_SIZE) {
+                item.setImage(Some(&image));
+            }
+            if data.selected_id == Some(*id) {
+                item.setState(objc2_app_kit::NSControlStateValueOn);
+            }
+            unsafe { item.setTarget(Some(self)) };
+            menu.addItem(&item);
+        }
+        let origin = NSPoint::new(0.0, 0.0);
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, origin, Some(sender));
     }
 
     fn build_rail(
@@ -1883,6 +2618,7 @@ impl AppDelegate {
                 tag: None,
                 parts: vec![("row", as_view(&background)), ("select", as_view(&select))],
                 metrics: None,
+                group_meta: None,
             });
 
             // Contas numeradas pela posição entre as ativas do grupo: no grupo atual, é o ⌘N.
@@ -1981,6 +2717,7 @@ impl AppDelegate {
                     tag: number.map(|n| n.to_string()),
                     parts: vec![("select", as_view(&button))],
                     metrics: rail_metrics,
+                    group_meta: None,
                 });
                 ay += RAIL_ACCOUNT_STEP;
             }
@@ -2005,6 +2742,63 @@ impl AppDelegate {
     }
 
     /// Título, seletor de conta e estado do botão da barra lateral na barra superior.
+    pub(super) fn refresh_chrome_theme(&self) {
+        if let Some(sb) = self.ivars().sidebar_controls.get() {
+            sb.container.setFillColor(&theme::SURFACE_SIDEBAR.color());
+            sb.edge.setFillColor(&theme::BORDER.border());
+            sb.link_separator.setFillColor(&theme::BORDER.border());
+            for divider in &sb.horizontal_dividers {
+                divider.setFillColor(&theme::BORDER.border());
+            }
+            sb.section_label
+                .setFont(Some(&font(TEXT_XS, Weight::Semibold)));
+            sb.section_label
+                .setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+            sb.total_label
+                .setFont(Some(&font_tabular(TEXT_XS, Weight::Medium)));
+            sb.total_label
+                .setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+            sb.memory_title
+                .setFont(Some(&font(TEXT_XS, Weight::Regular)));
+            sb.memory_title
+                .setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+            sb.memory_value
+                .setFont(Some(&font_tabular(TEXT_XS, Weight::Semibold)));
+            sb.memory_value
+                .setTextColor(Some(&theme::TEXT_PRIMARY.color()));
+            sb.account_status_label
+                .setFont(Some(&font(TEXT_XS, Weight::Regular)));
+            sb.footer_title
+                .setFont(Some(&font(TEXT_SM, Weight::Semibold)));
+            sb.footer_title
+                .setTextColor(Some(&theme::TEXT_PRIMARY.color()));
+            sb.footer_detail
+                .setFont(Some(&font_tabular(TEXT_XS, Weight::Regular)));
+            sb.footer_detail
+                .setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+            sb.built.set(None);
+        }
+        if let Some(tb) = self.ivars().top_bar_controls.get() {
+            tb.bar.setFillColor(&theme::SURFACE.color());
+            tb.separator.setFillColor(&theme::BORDER.border());
+            tb.tools_separator.setFillColor(&theme::BORDER.border());
+            tb.title_label
+                .setFont(Some(&font(TEXT_LG, Weight::Semibold)));
+            tb.title_label
+                .setTextColor(Some(&theme::TEXT_PRIMARY.color()));
+            tb.subtitle_label
+                .setFont(Some(&font(TEXT_XS, Weight::Regular)));
+            tb.subtitle_label
+                .setTextColor(Some(&theme::TEXT_SECONDARY.color()));
+            tb.account_picker.set_themed_font(TEXT_SM, Weight::Semibold);
+            tb.sidebar_button.set_icon_color(theme::TEXT_SECONDARY);
+            tb.refresh_group_button
+                .set_icon_color(theme::TEXT_SECONDARY);
+            tb.add_button.set_icon_color(theme::TEXT_PRIMARY);
+            objc2_app_kit::NSView::setNeedsDisplay(&tb.mode_control, true);
+        }
+    }
+
     pub(super) fn sync_top_bar(&self) {
         let Some(tb) = self.ivars().top_bar_controls.get() else {
             return;
@@ -2035,6 +2829,11 @@ impl AppDelegate {
                 }
                 MainOverlay::Catalog => ("Catálogo de jogos".to_string(), "Idle Hub".to_string()),
                 MainOverlay::Login => ("Cofre de login".to_string(), "Idle Hub".to_string()),
+                MainOverlay::Settings => ("Ajustes".to_string(), "Idle Hub".to_string()),
+                MainOverlay::PokeAfk => (
+                    "Central pokeAFK".to_string(),
+                    "pokeafk.io · Somente leitura".to_string(),
+                ),
                 MainOverlay::None => match self.ivars().view_mode.get() {
                     ViewMode::Grid => {
                         // Os jogos dos quadros, na ordem da Grade: com até 4 sessões ela
@@ -2090,28 +2889,15 @@ impl AppDelegate {
         tb.account_picker.setHidden(!show_picker);
         tb.title_label.setHidden(show_picker);
         tb.subtitle_label.setHidden(show_picker);
-        tb.account_picker.removeAllItems();
         if show_picker {
-            for (idx, id) in picker_ids.iter().enumerate() {
-                let Some((group, account)) = data.find_account(*id) else {
-                    continue;
-                };
-                let health = self.ivars().recovery.borrow().health_snapshot(*id);
-                let mut item_title = format!("{} — {}", account.account_name, group.group.name);
-                if let Some(text) = data.shortcut_label(*id) {
-                    item_title.push_str(&format!(" · {text}"));
-                }
-                item_title.push_str(&format!(" ({})", health.display_label.to_lowercase()));
-                tb.account_picker
-                    .addItemWithTitle(&NSString::from_str(&item_title));
-                if let Some(item) = tb.account_picker.lastItem() {
-                    item.setTag(idx as isize);
-                    if let Some(image) = theme::session_image(&health.state, DOT_SIZE) {
-                        item.setImage(Some(&image));
+            if let Some(selected_id) = data.selected_id {
+                if let Some((group, account)) = data.find_account(selected_id) {
+                    let health = self.ivars().recovery.borrow().health_snapshot(selected_id);
+                    let mut label = format!("{} — {} ▾", account.account_name, group.group.name);
+                    if let Some(text) = data.shortcut_label(selected_id) {
+                        label = format!("{} · {} ▾", account.account_name, text);
                     }
-                }
-                if data.selected_id == Some(*id) {
-                    tb.account_picker.selectItemAtIndex(idx as isize);
+                    tb.account_picker.setTitle(&NSString::from_str(&label));
                     let value = format!(
                         "{}, {}",
                         account.account_name,
@@ -2123,7 +2909,149 @@ impl AppDelegate {
             }
         }
         *self.ivars().picker_account_ids.borrow_mut() = picker_ids;
+
+        // Áudio global, ações de grupo/pop-out e badge de Nova Versão.
+        let settings = self.current_app_settings();
+        let mute_mode = settings.audio_mute_mode;
+        let (mute_sym, mute_tint) = match mute_mode {
+            crate::settings::AudioMuteMode::Normal => ("speaker.wave.2", theme::TEXT_SECONDARY),
+            crate::settings::AudioMuteMode::MuteGame => ("speaker.slash.fill", theme::WARNING_TEXT),
+            crate::settings::AudioMuteMode::MuteAll => ("bell.slash.fill", theme::DANGER_TEXT),
+        };
+        tb.mute_button
+            .set_symbol(mute_sym, mute_mode.display_label(), ICON_LG, unsafe {
+                NSFontWeightRegular
+            });
+        tb.mute_button.set_icon_color(mute_tint);
+        tb.mute_button.setToolTip(Some(&NSString::from_str(&format!(
+            "{} — clique para alternar (Som ativo / Mute jogo / Mute tudo)",
+            mute_mode.display_label()
+        ))));
+
+        let has_active_selected = data
+            .selected_id
+            .is_some_and(|id| self.ivars().webviews.borrow().contains_key(&id));
+        let selected_popped = data
+            .selected_id
+            .is_some_and(|id| self.is_account_popped_out(id));
+        tb.popout_button.setEnabled(has_active_selected);
+        tb.popout_button.set_icon_color(if selected_popped {
+            theme::ACCENT_TEXT
+        } else {
+            theme::TEXT_SECONDARY
+        });
+        tb.popout_button
+            .setToolTip(Some(&NSString::from_str(if selected_popped {
+                "Devolver conta atual à janela principal (⌘⇧P)"
+            } else {
+                "Destacar conta atual em janela separada sem recarregar (⌘⇧P)"
+            })));
+
+        tb.refresh_group_button
+            .setEnabled(data.current_group.is_some());
+
+        let has_pokeafk = has_module_accounts(&data.groups, GameModuleId::PokeAfk);
+        let pokeafk_was_hidden = tb.pokeafk_button.isHidden();
+        tb.pokeafk_button.setHidden(!has_pokeafk);
+        tb.pokeafk_button
+            .set_panel_state(self.is_pokeafk_hub_open(), 0);
+
+        let available_update = self.visible_update_info();
+        let was_hidden = tb.update_button.isHidden();
+        match available_update {
+            Some(info) => {
+                tb.update_button.setTitle(&NSString::from_str(&format!(
+                    "Nova versão v{}",
+                    info.version
+                )));
+                tb.update_button
+                    .setToolTip(Some(&NSString::from_str(&format!(
+                        "Nova versão v{} disponível — clique para ver notas e baixar .dmg",
+                        info.version
+                    ))));
+                tb.update_button.setHidden(false);
+            }
+            None => {
+                tb.update_button.setHidden(true);
+            }
+        }
+        if was_hidden != tb.update_button.isHidden()
+            || pokeafk_was_hidden != tb.pokeafk_button.isHidden()
+        {
+            let _ = self.layout_chrome();
+        }
+        self.sync_vote_pill();
+
         self.link_key_views();
+    }
+
+    /// Atualiza a pill de voto da conta em foco. Só refaz o layout quando o texto muda.
+    pub(super) fn sync_vote_pill(&self) {
+        let Some(tb) = self.ivars().top_bar_controls.get() else {
+            return;
+        };
+        let focused = {
+            let guard = self.ivars().context.borrow();
+            guard.as_ref().and_then(|ctx| {
+                let account = ctx
+                    .hub
+                    .find_account(ctx.hub.selected_account_id()?)
+                    .ok()??;
+                let group = ctx.hub.storage().find_group(account.group_id).ok()??;
+                Some((group, account))
+            })
+        }
+        .filter(|(group, _)| {
+            self.activation_allows_games()
+                && self.current_app_settings().vote_reminder_enabled
+                && self
+                    .topidle_vote_link_for_group_key(&group.group_key, Some(&group.name))
+                    .is_some()
+        });
+        let was_hidden = tb.vote_button.isHidden();
+        let Some((group, account)) = focused else {
+            if !was_hidden {
+                tb.vote_button.setHidden(true);
+                let _ = self.layout_chrome();
+                self.link_key_views();
+            }
+            return;
+        };
+
+        let status = VoteStatus::at(account.last_voted_at, super::unix_now());
+        let label = status.label();
+        let (symbol, color, hint) = match status {
+            VoteStatus::Ready => (
+                "hand.thumbsup.fill",
+                theme::WARNING_TEXT,
+                "Voto disponível no TopIdle",
+            ),
+            VoteStatus::Active { .. } => (
+                "clock",
+                theme::SUCCESS_TEXT,
+                "Contagem local de 12 h desde a última votação aberta",
+            ),
+        };
+        let tip = format!(
+            "{} · {}: {hint}. Clique para abrir o TopIdle desta conta.",
+            group.name, account.account_name
+        );
+        let title = NSString::from_str(&label);
+        let changed = was_hidden || tb.vote_button.title() != title;
+        tb.vote_button.setToolTip(Some(&NSString::from_str(&tip)));
+        if !changed {
+            return;
+        }
+        tb.vote_button.setTitle(&title);
+        tb.vote_button
+            .set_symbol(symbol, &label, TEXT_XS, unsafe { NSFontWeightRegular });
+        tb.vote_button.set_icon_color(color);
+        tb.vote_button.set_title_color(color);
+        tb.vote_button.setHidden(false);
+        let _ = self.layout_chrome();
+        if was_hidden {
+            self.link_key_views();
+        }
     }
 
     /// Liga a ordem de Tab: barra superior → lista → rodapé ou trilho → barra superior.
@@ -2135,11 +3063,21 @@ impl AppDelegate {
         if !tb.account_picker.isHidden() {
             chain.push(as_view(&tb.account_picker));
         }
+        if !tb.pokeafk_button.isHidden() {
+            chain.push(as_view(&tb.pokeafk_button));
+        }
+        if !tb.vote_button.isHidden() {
+            chain.push(as_view(&tb.vote_button));
+        }
         for view in [
             &*tb.mode_control as &NSView,
+            &tb.mute_button,
+            &tb.popout_button,
+            &tb.refresh_group_button,
             &tb.catalog_button,
             &tb.history_button,
             &tb.live_button,
+            &tb.settings_button,
             &tb.add_button,
         ] {
             chain.push(as_view(view));
@@ -2175,10 +3113,17 @@ impl AppDelegate {
             for (name, view) in [
                 ("top_bar_sidebar_button", &*tb.sidebar_button as &NSView),
                 ("top_bar_account_picker", &tb.account_picker),
+                ("top_bar_pokeafk_button", &tb.pokeafk_button),
                 ("top_bar_mode_control", &tb.mode_control),
+                ("top_bar_update_button", &tb.update_button),
+                ("top_bar_vote_button", &tb.vote_button),
+                ("top_bar_mute_button", &tb.mute_button),
+                ("top_bar_popout_button", &tb.popout_button),
+                ("top_bar_refresh_group_button", &tb.refresh_group_button),
                 ("top_bar_catalog_button", &tb.catalog_button),
                 ("top_bar_history_button", &tb.history_button),
                 ("top_bar_live_button", &tb.live_button),
+                ("top_bar_settings_button", &tb.settings_button),
                 ("top_bar_add_button", &tb.add_button),
             ] {
                 if matches(view) {
@@ -2224,6 +3169,7 @@ impl AppDelegate {
                 "top_bar.catalog" => Some(&tb.catalog_button),
                 "top_bar.history" => Some(&tb.history_button),
                 "top_bar.live" => Some(&tb.live_button),
+                "top_bar.vote" => Some(&tb.vote_button),
                 "top_bar.new_tab" => Some(&tb.add_button),
                 _ => None,
             };
@@ -2510,6 +3456,7 @@ impl AppDelegate {
                 ("catalog", &tb.catalog_button),
                 ("history", &tb.history_button),
                 ("live", &tb.live_button),
+                ("vote", &tb.vote_button),
                 ("new_tab", &tb.add_button),
             ] {
                 controls.insert(
@@ -2517,20 +3464,40 @@ impl AppDelegate {
                     json!({ "frame": ns_rect_to_json(window_rect(view)), "hidden": view.isHiddenOrHasHiddenAncestor() }),
                 );
             }
-            let picker_items: Vec<String> = tb
-                .account_picker
-                .itemTitles()
-                .iter()
-                .map(|title| title.to_string())
-                .collect();
+            let picker_ids = self.ivars().picker_account_ids.borrow().clone();
+            let selected_acc = self
+                .ivars()
+                .context
+                .borrow()
+                .as_ref()
+                .and_then(|ctx| ctx.hub.selected_account_id());
+            let picker_items: Vec<String> = if picker_ids.is_empty() {
+                vec![tb.account_picker.title().to_string()]
+            } else {
+                let guard = self.ivars().context.borrow();
+                picker_ids
+                    .iter()
+                    .filter_map(|id| {
+                        guard
+                            .as_ref()
+                            .and_then(|ctx| ctx.hub.storage().find_account(*id).ok().flatten())
+                            .map(|a| a.account_name)
+                    })
+                    .collect()
+            };
+            let picker_selected_index: isize = selected_acc
+                .and_then(|sel_id| picker_ids.iter().position(|id| *id == sel_id))
+                .and_then(|idx| isize::try_from(idx).ok())
+                .unwrap_or(-1);
             json!({
                 "frame": ns_rect_to_json(bar),
                 "controls": controls,
                 "title": tb.title_label.stringValue().to_string(),
                 "subtitle": tb.subtitle_label.stringValue().to_string(),
                 "sidebar_button_label": tb.sidebar_button.accessibilityLabel().map(|s| s.to_string()),
+                "vote_label": tb.vote_button.title().to_string(),
                 "picker_items": picker_items,
-                "picker_selected_index": tb.account_picker.indexOfSelectedItem(),
+                "picker_selected_index": picker_selected_index,
             })
         });
         json!({

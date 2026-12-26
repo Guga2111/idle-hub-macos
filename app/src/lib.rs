@@ -1,7 +1,10 @@
+#![recursion_limit = "256"]
+
 pub mod catalog;
 pub mod config;
 pub mod control;
 pub mod device_link;
+pub mod game_modules;
 pub mod hub;
 pub mod hub_client;
 pub mod keychain;
@@ -14,6 +17,9 @@ pub mod memory;
 pub mod model;
 pub mod notifications;
 pub mod recovery;
+pub mod settings;
 pub mod storage;
+pub mod sync;
 pub mod topidle;
+pub mod updater;
 pub mod url_policy;

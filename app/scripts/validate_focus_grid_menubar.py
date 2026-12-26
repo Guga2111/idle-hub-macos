@@ -813,7 +813,22 @@ def run_validation(binary: Path) -> dict[str, Any]:
         conn.close()
         assert_true(
             tables
-            == ["account_profiles", "app_state", "catalog_snapshot", "game_groups", "session_events"],
+            == [
+                "account_profiles",
+                "app_state",
+                "catalog_snapshot",
+                "game_groups",
+                "pokeafk_bag_state",
+                "pokeafk_diagnostic_samples",
+                "pokeafk_encounters",
+                "pokeafk_engine_cache",
+                "pokeafk_farm_sessions",
+                "pokeafk_radar_hits",
+                "pokeafk_radar_rules",
+                "pokeafk_trainer_state",
+                "pokeafk_xp_snapshots",
+                "session_events",
+            ],
             f"Tabelas inesperadas: {tables}",
         )
         assert_true(vm_row == ("grid",), f"view_mode não persistido no SQLite: {vm_row}")

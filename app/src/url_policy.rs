@@ -146,6 +146,138 @@ pub fn validate_game_url(raw: &str) -> Result<ValidatedGameUrl, UrlValidationErr
     })
 }
 
+/// Decisão de política para uma navegação disparada dentro de uma aba de jogo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameNavigationDecision {
+    /// Navegação dentro do mesmo domínio/subdomínio do jogo ou subquadro permitido.
+    AllowInTab,
+    /// Fluxo de autenticação OAuth/SSO conhecido, mantido na aba para não quebrar login.
+    AllowOAuthInTab,
+    /// Link HTTPS externo no quadro principal (ou nova janela): abrir no navegador padrão.
+    OpenExternalBrowser,
+    /// Esquema inseguro (`http:`, `file:`, `javascript:` no quadro principal, etc.).
+    Block,
+}
+
+const KNOWN_OAUTH_HOSTS: &[&str] = &[
+    "discord.com",
+    "discordapp.com",
+    "accounts.google.com",
+    "accounts.google.com.br",
+    "accounts.youtube.com",
+    "oauth2.googleapis.com",
+    "consent.google.com",
+    "gds.google.com",
+    "myaccount.google.com",
+    "apis.google.com",
+    "appleid.apple.com",
+    "idmsa.apple.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "github.com",
+    "auth0.com",
+    "id.twitch.tv",
+    "steamcommunity.com",
+    "accounts.epicgames.com",
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+];
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Avalia se uma navegação em uma aba de jogo deve permanecer na aba, seguir um fluxo OAuth,
+/// abrir no navegador padrão ou ser bloqueada.
+pub fn evaluate_game_navigation(
+    game_group_key: &str,
+    target_url: &str,
+    is_main_frame: bool,
+) -> GameNavigationDecision {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() {
+        return GameNavigationDecision::Block;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "about:blank" || lower == "about:srcdoc" {
+        return GameNavigationDecision::AllowInTab;
+    }
+    if lower.starts_with("javascript:") || lower.starts_with("blob:") || lower.starts_with("data:")
+    {
+        return if is_main_frame {
+            GameNavigationDecision::Block
+        } else {
+            GameNavigationDecision::AllowInTab
+        };
+    }
+
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return GameNavigationDecision::Block;
+    };
+
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return GameNavigationDecision::Block;
+    }
+
+    let Some(raw_host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return GameNavigationDecision::Block;
+    };
+    let target_host = normalize_group_host(raw_host);
+    if target_host.is_empty() {
+        return GameNavigationDecision::Block;
+    }
+
+    let (game_host_raw, game_port) = match game_group_key.trim().rsplit_once(':') {
+        Some((h, port_str)) if port_str.parse::<u16>().is_ok() => (h, port_str.parse::<u16>().ok()),
+        _ => (game_group_key.trim(), None),
+    };
+    let game_host = normalize_group_host(game_host_raw);
+
+    if !game_host.is_empty()
+        && host_matches_domain(&target_host, &game_host)
+        && (game_port.is_none() || parsed.port() == game_port)
+    {
+        return GameNavigationDecision::AllowInTab;
+    }
+
+    if KNOWN_OAUTH_HOSTS
+        .iter()
+        .any(|oauth| host_matches_domain(&target_host, oauth))
+    {
+        return GameNavigationDecision::AllowOAuthInTab;
+    }
+
+    if is_main_frame {
+        GameNavigationDecision::OpenExternalBrowser
+    } else {
+        GameNavigationDecision::AllowInTab
+    }
+}
+
+/// Retorna `true` quando uma resposta HTTP/WebKit deve ser bloqueada como download em abas de jogo.
+pub fn is_download_response(can_show_mime_type: bool, content_disposition: Option<&str>) -> bool {
+    if !can_show_mime_type {
+        return true;
+    }
+    if let Some(header) = content_disposition {
+        let lower = header.trim().to_ascii_lowercase();
+        if lower == "attachment"
+            || lower.starts_with("attachment;")
+            || lower.starts_with("attachment ")
+            || lower.contains("; attachment")
+            || lower.contains(";attachment")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Host normalizado (minúsculas, sem ponto final) de um endereço que um painel web
 /// do hub pode carregar: somente `https://`, sem usuário/senha e na porta padrão.
 /// As políticas de navegação dos painéis (lives e TopIdle) comparam este host com
@@ -292,5 +424,98 @@ mod tests {
 
         let ctrl = validate_game_url("https://example.com/\nplay").unwrap_err();
         assert_eq!(ctrl, UrlValidationError::InvalidFormat);
+    }
+
+    #[test]
+    fn evaluates_game_navigation_same_host_oauth_external_and_unsafe() {
+        // Mesmo host e subdomínio permitidos
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://pokeafk.io/game", true),
+            GameNavigationDecision::AllowInTab
+        );
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://play.pokeafk.io/world", true),
+            GameNavigationDecision::AllowInTab
+        );
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://www.pokeafk.io/", true),
+            GameNavigationDecision::AllowInTab
+        );
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "about:blank", true),
+            GameNavigationDecision::AllowInTab
+        );
+
+        // Fluxos OAuth conhecidos permanecem na aba
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://discord.com/oauth2/authorize", true),
+            GameNavigationDecision::AllowOAuthInTab
+        );
+        assert_eq!(
+            evaluate_game_navigation(
+                "pokeafk.io",
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                true
+            ),
+            GameNavigationDecision::AllowOAuthInTab
+        );
+        assert_eq!(
+            evaluate_game_navigation(
+                "pokeafk.io",
+                "https://appleid.apple.com/auth/authorize",
+                true
+            ),
+            GameNavigationDecision::AllowOAuthInTab
+        );
+
+        // Links HTTPS externos: navegador no main frame, permitido em subframes (embeds/CDN)
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://wiki.exemplo.com/guia", true),
+            GameNavigationDecision::OpenExternalBrowser
+        );
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://evil-pokeafk.io/phish", true),
+            GameNavigationDecision::OpenExternalBrowser
+        );
+        assert_eq!(
+            evaluate_game_navigation("pokeafk.io", "https://cdn.exemplo.com/widget", false),
+            GameNavigationDecision::AllowInTab
+        );
+
+        // Esquemas inseguros ou credenciais embutidas bloqueados
+        for bad in [
+            "http://pokeafk.io/play",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "https://user:pass@pokeafk.io/",
+            "",
+        ] {
+            assert_eq!(
+                evaluate_game_navigation("pokeafk.io", bad, true),
+                GameNavigationDecision::Block,
+                "esperava Block para {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_download_responses_accurately() {
+        assert!(is_download_response(false, None));
+        assert!(is_download_response(true, Some("attachment")));
+        assert!(is_download_response(
+            true,
+            Some("Attachment; filename=\"save.zip\"")
+        ));
+        assert!(is_download_response(
+            true,
+            Some("form-data; attachment; name=\"x\"")
+        ));
+        assert!(!is_download_response(true, None));
+        assert!(!is_download_response(true, Some("inline")));
+        assert!(!is_download_response(
+            true,
+            Some("inline; filename=\"sprite.png\"")
+        ));
     }
 }

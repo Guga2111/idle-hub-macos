@@ -1087,9 +1087,24 @@ def run_validation(binary: Path) -> dict[str, Any]:
         ev_count_sql = conn.execute("SELECT COUNT(*) FROM session_events").fetchone()[0]
         conn.close()
         assert_true(
-            # `catalog_snapshot` guarda o catálogo publicado pelo hub (#catálogo), não dados de jogo.
-        tables
-        == ["account_profiles", "app_state", "catalog_snapshot", "game_groups", "session_events"],
+            # `catalog_snapshot` e `pokeafk_*` guardam catálogo e dados locais do módulo pokeAFK.
+            tables
+            == [
+                "account_profiles",
+                "app_state",
+                "catalog_snapshot",
+                "game_groups",
+                "pokeafk_bag_state",
+                "pokeafk_diagnostic_samples",
+                "pokeafk_encounters",
+                "pokeafk_engine_cache",
+                "pokeafk_farm_sessions",
+                "pokeafk_radar_hits",
+                "pokeafk_radar_rules",
+                "pokeafk_trainer_state",
+                "pokeafk_xp_snapshots",
+                "session_events",
+            ],
             f"Tabelas SQLite inesperadas: {tables}",
         )
         assert_true(
