@@ -2761,3 +2761,19 @@ input[type="search"]::-webkit-search-results-decoration {
     grid-template-columns: 1fr;
   }
 }
+
+/* Aba Lives */
+.live-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.live-row-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}

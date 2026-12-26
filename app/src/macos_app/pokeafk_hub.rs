@@ -71,12 +71,14 @@ const HUB_HTML_TEMPLATE: &str = include_str!("../../assets/pokeafk/hub.html");
 pub(super) const HUB_CSS: &str = include_str!("../../assets/pokeafk/hub.css");
 const HUB_JS: &str = include_str!("../../assets/pokeafk/hub.js");
 const ANALYTICS_JS: &str = include_str!("../../assets/pokeafk/analytics.js");
+const LIVES_JS: &str = include_str!("../../assets/pokeafk/lives.js");
 
 fn composed_hub_html() -> String {
     HUB_HTML_TEMPLATE
         .replace("/*__POKEAFK_HUB_CSS__*/", HUB_CSS)
         .replace("/*__POKEAFK_HUB_JS__*/", HUB_JS)
         .replace("/*__POKEAFK_ANALYTICS_JS__*/", ANALYTICS_JS)
+        .replace("/*__POKEAFK_LIVES_JS__*/", LIVES_JS)
 }
 
 pub(super) struct PokeAfkRuntimeState {
@@ -607,7 +609,8 @@ impl AppDelegate {
             "radar_rules": radar_rules,
             "radar_hits": radar_hits,
             "alert_prefs": alert_prefs,
-                        "encounters": encounters,
+            "lives": self.live_queue_ui_json(),
+            "encounters": encounters,
             "encounter_summary": encounter_summary,
             "xp_snapshots": xp_snapshots,
             "diagnostic_samples": diagnostic_samples,
@@ -1168,6 +1171,12 @@ impl AppDelegate {
                     ctrl.web_ready.set(true);
                 }
                 self.sync_pokeafk_theme();
+                self.push_pokeafk_ui_state();
+            }
+            live if live.starts_with("live_") => {
+                if let Err(message) = self.handle_live_queue_action(live, &payload) {
+                    self.push_pokeafk_toast(&message, "error", None);
+                }
                 self.push_pokeafk_ui_state();
             }
             "toggle_dock_mode" => {

@@ -42,6 +42,7 @@ pub enum NotificationKind {
     RadarAlert,
     UpdateAvailable,
     VoteAvailable,
+    LiveOnline,
 }
 
 impl NotificationKind {
@@ -53,6 +54,7 @@ impl NotificationKind {
             Self::RadarAlert => "radar_alert",
             Self::UpdateAvailable => "update_available",
             Self::VoteAvailable => "vote_available",
+            Self::LiveOnline => "live_online",
         }
     }
 
@@ -63,7 +65,8 @@ impl NotificationKind {
             Self::ReconnectExhausted
             | Self::LoginRequired
             | Self::UpdateAvailable
-            | Self::VoteAvailable => AlertSoundKind::Default,
+            | Self::VoteAvailable
+            | Self::LiveOnline => AlertSoundKind::Default,
         }
     }
 }

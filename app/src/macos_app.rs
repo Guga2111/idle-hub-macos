@@ -101,6 +101,8 @@ use crate::url_policy::{
 
 #[path = "macos_app/grid.rs"]
 mod grid;
+#[path = "macos_app/live_queue.rs"]
+mod live_queue;
 #[path = "macos_app/panel_divider.rs"]
 mod panel_divider;
 #[path = "macos_app/pokeafk_engine.rs"]
@@ -627,6 +629,9 @@ enum LinkUiEvent {
     UpdateDownloadFinished {
         result: Result<std::path::PathBuf, String>,
     },
+    LiveStatusChecked {
+        results: Vec<(String, Option<bool>)>,
+    },
 }
 
 struct ActivationControls {
@@ -1138,6 +1143,7 @@ struct AppDelegateIvars {
     last_heartbeat_ok_at: RefCell<HashMap<Uuid, i64>>,
     /// Última checagem dos votos: o fim da espera avisa quando cai entre duas checagens.
     last_vote_check_at: Cell<i64>,
+    live_queue_runtime: RefCell<live_queue::LiveQueueRuntime>,
     /// Conta exibida no cofre de login.
     login_account_id: Cell<Option<Uuid>>,
     login_feedback: RefCell<Option<LoginFeedback>>,
@@ -2575,6 +2581,7 @@ impl AppDelegate {
             heartbeat_timer: RefCell::new(None),
             last_heartbeat_ok_at: RefCell::new(HashMap::new()),
             last_vote_check_at: Cell::new(unix_now()),
+            live_queue_runtime: RefCell::default(),
             login_account_id: Cell::new(None),
             login_feedback: RefCell::new(None),
             login_password_revealed: Cell::new(false),
@@ -4054,7 +4061,8 @@ impl AppDelegate {
 
         // Perfil próprio do painel: cookies e armazenamento ficam fora dos perfis
         // dos jogos e persistem entre aberturas (o login do TopIdle, da Twitch ou da
-        // Kick continua salvo). Nenhum script ou handler do hub é injetado.
+        // Kick continua salvo). Nenhum handler do hub é exposto; na Twitch, um script só grava
+        // as preferências de qualidade e volume do player (modo leve da aba Lives).
         let wk_config = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe {
             wk_config
@@ -4063,6 +4071,18 @@ impl AppDelegate {
             wk_config
                 .preferences()
                 .setJavaScriptCanOpenWindowsAutomatically(true);
+        }
+        if page.live_channel().map(LiveChannel::service) == Some(LiveService::Twitch) {
+            let source = crate::live_queue::twitch_player_prefs_js(self.live_queue().light_mode);
+            unsafe {
+                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(mtm),
+                    &NSString::from_str(&source),
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    true,
+                );
+                wk_config.userContentController().addUserScript(&script);
+            }
         }
         let webview = unsafe {
             WKWebView::initWithFrame_configuration(
@@ -5274,6 +5294,7 @@ impl AppDelegate {
                 self.apply_window_state(WindowState::Visible);
                 let _ = self.select_or_activate_account(account_id);
             }
+            LinkUiEvent::LiveStatusChecked { results } => self.handle_live_status(results),
             LinkUiEvent::UpdateChecked { result, manual } => {
                 self.handle_update_check_result(result, manual);
             }
@@ -11052,6 +11073,7 @@ impl AppDelegate {
         self.execute_recovery_actions(actions);
         self.maybe_auto_optimize_heavy_tabs(now);
         self.check_vote_reminders(now);
+        self.refresh_live_status(false);
 
         let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
         let script = ns_string!("\"ok\"");

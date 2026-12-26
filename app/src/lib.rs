@@ -10,6 +10,7 @@ pub mod hub_client;
 pub mod keychain;
 pub mod layout;
 pub mod live_channel;
+pub mod live_queue;
 pub mod login_vault;
 #[cfg(target_os = "macos")]
 pub mod macos_app;

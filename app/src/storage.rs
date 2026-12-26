@@ -43,6 +43,7 @@ const RAM_ALERT_THRESHOLD_MB_KEY: &str = "ram_alert_threshold_mb";
 const AUTO_OPTIMIZE_RAM_HOURS_KEY: &str = "auto_optimize_ram_hours";
 const VOTE_REMINDER_ENABLED_KEY: &str = "vote_reminder_enabled";
 const POKEAFK_ALERT_PREFS_KEY: &str = "pokeafk_alert_prefs";
+const LIVE_QUEUE_KEY: &str = "live_queue";
 const LAST_UPDATE_CHECK_AT_KEY: &str = "last_update_check_at";
 const DISMISSED_UPDATE_VERSION_KEY: &str = "dismissed_update_version";
 const POKEAFK_DIAGNOSTIC_ENABLED_KEY: &str = "pokeafk_diagnostic_enabled";
@@ -1043,22 +1044,36 @@ impl HubStorage {
     }
 
     pub fn load_pokeafk_alert_prefs_json(&self) -> Result<Option<String>, HubError> {
+        self.load_state_text(POKEAFK_ALERT_PREFS_KEY)
+    }
+
+    pub fn save_pokeafk_alert_prefs_json(&mut self, json: &str) -> Result<(), HubError> {
+        self.save_state_text(POKEAFK_ALERT_PREFS_KEY, json)
+    }
+
+    pub fn load_live_queue_json(&self) -> Result<Option<String>, HubError> {
+        self.load_state_text(LIVE_QUEUE_KEY)
+    }
+
+    pub fn save_live_queue_json(&mut self, json: &str) -> Result<(), HubError> {
+        self.save_state_text(LIVE_QUEUE_KEY, json)
+    }
+
+    fn load_state_text(&self, key: &str) -> Result<Option<String>, HubError> {
         self.conn
-            .query_row(
-                "SELECT value FROM app_state WHERE key = ?1",
-                [POKEAFK_ALERT_PREFS_KEY],
-                |row| row.get(0),
-            )
+            .query_row("SELECT value FROM app_state WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(map_db_err)
     }
 
-    pub fn save_pokeafk_alert_prefs_json(&mut self, json: &str) -> Result<(), HubError> {
+    fn save_state_text(&mut self, key: &str, json: &str) -> Result<(), HubError> {
         self.conn
             .execute(
                 "INSERT INTO app_state (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![POKEAFK_ALERT_PREFS_KEY, json],
+                params![key, json],
             )
             .map_err(map_db_err)?;
         Ok(())

@@ -2,7 +2,7 @@
   "use strict";
 
   var UI_HANDLER = "idleHubPokeAfkUi";
-  var TAB_ORDER = ["hunts", "calculator", "farm_xp", "radar", "bag", "history", "guide", "diagnostic"];
+  var TAB_ORDER = ["hunts", "calculator", "farm_xp", "radar", "bag", "lives", "history", "guide", "diagnostic"];
   var activeTab = "hunts";
   try {
     var savedTab = window.localStorage && window.localStorage.getItem("pokeafk_active_tab");
@@ -1045,7 +1045,9 @@
       renderPhase4Host("farm_xp", "Farm XP & Analisador", "Registro manual, importador do texto do Analisador (H → COPIAR) e Real vs Modelo.", []);
     } else if (tabId === "bag") {
       renderPhase4Host("bag", "Bolsa das contas", "O que cada conta tem, sem precisar abrir uma por uma.", []);
-        } else if (tabId === "guide") {
+    } else if (tabId === "lives") {
+      renderPhase4Host("lives", "Lives", "Fila de canais parceiros e custo dos bônus.", []);
+    } else if (tabId === "guide") {
       renderPhase4Host("guide", "Guia, Tier List, Naturezas e Tipos", "Referência offline completa de mecânicas, 19 tipos e tier list pelo motor.", []);
     }
   }
