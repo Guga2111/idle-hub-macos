@@ -2,6 +2,8 @@
 name = "idle-hub"
 version = "0.3.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Guga2111/idle-hub-macos"
 description = "Idle Hub para macOS — abas nativas com AppKit + WebKit, agrupamento por jogo e perfis isolados persistentes."
 
 [dependencies]

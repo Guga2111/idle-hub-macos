@@ -31,3 +31,7 @@ deploy/.env.*
 *.tmp
 __pycache__/
 *.pyc
+
+# Saídas locais de ferramentas de revisão (contêm caminhos da máquina)
+.taste-skill/
+.impeccable/
