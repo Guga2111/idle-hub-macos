@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-15.2",
+  "version": "2026-12-25.1",
   "games": [
     {
       "id": "evolve-idle",
@@ -36,6 +36,18 @@
         "notes": "Ainda sem teste no hub. Jogo de navegador listado no ranking mensal do TopIdle (ficha verificada)."
       },
       "topidle_slug": "foliary-a-colonia-ganha-vida-ba190b"
+    },
+    {
+      "id": "pokeafk",
+      "name": "pokeAFK",
+      "category": "RPG Idle",
+      "url": "https://pokeafk.io/",
+      "compatibility": {
+        "status": "nao_testado",
+        "tested_at": null,
+        "notes": "MMO idle Pokémon com suporte à Central pokeAFK no Idle Hub (até 4 contas simultâneas)."
+      },
+      "topidle_slug": null
     }
   ]
 }

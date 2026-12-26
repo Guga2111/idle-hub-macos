@@ -2,6 +2,8 @@
 name = "idle-hub"
 version = "0.3.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Guga2111/idle-hub-macos"
 description = "Idle Hub para macOS — abas nativas com AppKit + WebKit, agrupamento por jogo e perfis isolados persistentes."
 
 [dependencies]
@@ -39,6 +41,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSObject",
     "NSProcessInfo",
     "NSRunLoop",
+    "NSSet",
     "NSString",
     "NSTimer",
     "NSURL",
@@ -56,6 +59,7 @@ objc2-foundation = { version = "0.3", features = [
 objc2-app-kit = { version = "0.3", features = [
     "NSAccessibilityConstants",
     "NSAlert",
+    "NSAppearance",
     "NSApplication",
     "NSBox",
     "NSButton",
@@ -72,15 +76,19 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImageView",
     "NSMenu",
     "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
     "NSParagraphStyle",
     "NSPasteboard",
     "NSPopUpButton",
     "NSResponder",
     "NSRunningApplication",
+    "NSSavePanel",
     "NSScrollView",
     "NSScroller",
     "NSSecureTextField",
     "NSShadow",
+    "NSSound",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
@@ -112,7 +120,11 @@ objc2-web-kit = { version = "0.3", features = [
     "WKNavigationDelegate",
     "WKNavigationResponse",
     "WKPreferences",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
     "WKUIDelegate",
+    "WKUserContentController",
+    "WKUserScript",
     "WKWebView",
     "WKWebViewConfiguration",
     "WKWebsiteDataStore",

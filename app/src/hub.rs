@@ -13,6 +13,7 @@ use crate::model::{
     AccountProfile, GameGroup, GameGroupView, HubError, NewSessionEvent, NewTabPrefill,
     SessionEvent, SidebarMode, SidebarState, ViewMode, MAX_CONCURRENT_SESSIONS_PER_GAME,
 };
+use crate::settings::AppSettings;
 use crate::storage::HubStorage;
 use crate::url_policy::validate_game_url;
 
@@ -47,6 +48,8 @@ pub struct HubManager {
     web_panel_data_store_uuid: Uuid,
     /// Largura preferida do painel lateral (divisória), já dentro dos limites.
     live_panel_width: f64,
+    /// Preferências globais persistidas em `app_state`.
+    settings: AppSettings,
 }
 
 impl HubManager {
@@ -71,6 +74,7 @@ impl HubManager {
                 .get_live_panel_width()?
                 .unwrap_or(LIVE_PANEL_DEFAULT_WIDTH),
         );
+        let settings = storage.load_app_settings()?;
 
         let resolved_selected = stored_selected
             .filter(|id| accounts.iter().any(|acc| acc.id == *id && acc.is_active))
@@ -89,6 +93,7 @@ impl HubManager {
             sidebar,
             web_panel_data_store_uuid,
             live_panel_width,
+            settings,
         };
         if let Some(account) =
             resolved_selected.and_then(|id| accounts.into_iter().find(|acc| acc.id == id))
@@ -96,6 +101,16 @@ impl HubManager {
             hub.note_selected(&account);
         }
         Ok(hub)
+    }
+
+    /// Acesso direto ao SQLite subjacente para módulos por jogo (Fases 3 e 4).
+    pub fn storage(&self) -> &HubStorage {
+        &self.storage
+    }
+
+    /// Acesso mutável ao SQLite subjacente para módulos por jogo (Fases 3 e 4).
+    pub fn storage_mut(&mut self) -> &mut HubStorage {
+        &mut self.storage
     }
 
     /// Perfil WebKit persistente do painel lateral, separado de todos os perfis de jogo.
@@ -228,6 +243,117 @@ impl HubManager {
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) -> Result<SidebarState, HubError> {
         self.set_sidebar_state(self.sidebar.with_mode(mode))
+    }
+
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    pub fn update_settings(&mut self, settings: AppSettings) -> Result<AppSettings, HubError> {
+        let sanitized = settings.sanitized();
+        self.storage.save_app_settings(&sanitized)?;
+        self.settings = sanitized.clone();
+        Ok(sanitized)
+    }
+
+    pub fn set_account_zoom(
+        &mut self,
+        account_id: Uuid,
+        zoom_percent: u16,
+    ) -> Result<AccountProfile, HubError> {
+        self.storage.set_account_zoom(account_id, zoom_percent)
+    }
+
+    pub fn set_account_muted(
+        &mut self,
+        account_id: Uuid,
+        is_muted: bool,
+    ) -> Result<AccountProfile, HubError> {
+        self.storage.set_account_muted(account_id, is_muted)
+    }
+
+    pub fn clear_account_session_metadata(
+        &mut self,
+        account_id: Uuid,
+    ) -> Result<AccountProfile, HubError> {
+        self.storage.clear_account_session_metadata(account_id)
+    }
+
+    pub fn set_account_customization(
+        &mut self,
+        account_id: Uuid,
+        custom_tag: Option<&str>,
+        accent_color_idx: Option<u8>,
+    ) -> Result<AccountProfile, HubError> {
+        self.storage
+            .set_account_customization(account_id, custom_tag, accent_color_idx)
+    }
+
+    pub fn mark_account_voted(
+        &mut self,
+        account_id: Uuid,
+        voted_at: i64,
+    ) -> Result<AccountProfile, HubError> {
+        self.storage.mark_account_voted(account_id, voted_at)
+    }
+
+    pub fn rename_group(&mut self, group_id: Uuid, new_name: &str) -> Result<GameGroup, HubError> {
+        self.storage.rename_group(group_id, new_name)
+    }
+
+    pub fn set_group_muted(
+        &mut self,
+        group_id: Uuid,
+        muted: bool,
+    ) -> Result<Vec<AccountProfile>, HubError> {
+        self.storage.set_group_muted(group_id, muted)
+    }
+
+    pub fn move_group_order(&mut self, group_id: Uuid, delta: i32) -> Result<bool, HubError> {
+        self.storage.move_group_order(group_id, delta)
+    }
+
+    pub fn move_account_order(&mut self, account_id: Uuid, delta: i32) -> Result<bool, HubError> {
+        self.storage.move_account_order(account_id, delta)
+    }
+
+    pub fn accounts_in_group(&self, group_id: Uuid) -> Result<Vec<AccountProfile>, HubError> {
+        Ok(self
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|acc| acc.group_id == group_id)
+            .collect())
+    }
+
+    /// Ativa contas fechadas do grupo até `MAX_CONCURRENT_SESSIONS_PER_GAME` e devolve
+    /// todas as contas ativas do grupo (na ordem da barra lateral).
+    pub fn activate_group_accounts_up_to_limit(
+        &mut self,
+        group_id: Uuid,
+    ) -> Result<Vec<AccountProfile>, HubError> {
+        let group_accounts = self.accounts_in_group(group_id)?;
+        let mut active_count = group_accounts.iter().filter(|acc| acc.is_active).count();
+        for acc in &group_accounts {
+            if active_count >= MAX_CONCURRENT_SESSIONS_PER_GAME {
+                break;
+            }
+            if !acc.is_active {
+                self.storage.set_account_active(acc.id, true)?;
+                active_count += 1;
+            }
+        }
+        let updated: Vec<AccountProfile> = self
+            .accounts_in_group(group_id)?
+            .into_iter()
+            .filter(|acc| acc.is_active)
+            .collect();
+        if self.selected_account_id.is_none() {
+            if let Some(first) = updated.first() {
+                self.note_selected(first);
+            }
+        }
+        Ok(updated)
     }
 
     pub fn close_session(&mut self, account_id: Uuid) -> Result<CloseSessionOutcome, HubError> {

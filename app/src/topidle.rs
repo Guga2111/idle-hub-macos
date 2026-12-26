@@ -18,7 +18,9 @@
 use std::fmt;
 
 use url::Url;
+use uuid::Uuid;
 
+use crate::settings::VOTE_REMINDER_COOLDOWN_SECS;
 use crate::url_policy::secure_web_host;
 
 /// Host oficial do TopIdle (sem `www`, como nos links da documentação).
@@ -31,6 +33,51 @@ const RANKING_PATH: &str = "/jogos-idle-lancados";
 const GAME_PATH_PREFIX: &str = "/jogo/";
 const VOTE_QUERY: &str = "votar=1";
 
+/// Situação do voto de uma conta no TopIdle, pela contagem local de 12 h.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteStatus {
+    Ready,
+    Active { remaining_secs: i64 },
+}
+
+impl VoteStatus {
+    pub fn at(last_voted_at: Option<i64>, now: i64) -> Self {
+        // Um relógio atrasado depois do voto não pode esticar a espera além do ciclo.
+        let remaining = last_voted_at.map_or(0, |ts| {
+            (ts + VOTE_REMINDER_COOLDOWN_SECS - now).min(VOTE_REMINDER_COOLDOWN_SECS)
+        });
+        if remaining > 0 {
+            Self::Active {
+                remaining_secs: remaining,
+            }
+        } else {
+            Self::Ready
+        }
+    }
+
+    /// Texto da pill: `Votar`, `Voto ativo · 6 h` ou, na última hora, `Voto ativo · 45 min`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Ready => "Votar".to_string(),
+            Self::Active { remaining_secs } => {
+                let minutes = (remaining_secs + 59) / 60;
+                if minutes >= 60 {
+                    format!("Voto ativo · {} h", (minutes + 59) / 60)
+                } else {
+                    format!("Voto ativo · {minutes} min")
+                }
+            }
+        }
+    }
+}
+
+/// Se a espera do voto terminou depois de `since` e até `now`: avisa uma vez por ciclo.
+pub fn vote_became_ready(last_voted_at: Option<i64>, since: i64, now: i64) -> bool {
+    last_voted_at
+        .map(|ts| ts + VOTE_REMINDER_COOLDOWN_SECS)
+        .is_some_and(|ready_at| since < ready_at && ready_at <= now)
+}
+
 /// Hosts que o quadro principal (e as janelas de login) do painel podem abrir com
 /// uma página do TopIdle. Levantados só com GET públicos, sem logar:
 /// - `discord.com`: **Entrar com Discord** redireciona o quadro principal de
@@ -41,7 +88,17 @@ const VOTE_QUERY: &str = "votar=1";
 ///
 /// Comparação exata (sem subdomínios): `www.discord.com` ou `mail.google.com`, por
 /// exemplo, não fazem parte do login e vão para o navegador padrão.
-pub const TOPIDLE_PANEL_HOSTS: &[&str] = &[TOPIDLE_HOST, "discord.com", "accounts.google.com"];
+pub const TOPIDLE_PANEL_HOSTS: &[&str] = &[
+    TOPIDLE_HOST,
+    "discord.com",
+    "accounts.google.com",
+    "accounts.google.com.br",
+    "accounts.youtube.com",
+    "consent.google.com",
+    "gds.google.com",
+    "myaccount.google.com",
+    "oauth2.googleapis.com",
+];
 
 /// Mesmo limite do servidor (`server/src/catalog.rs`).
 pub const MAX_TOPIDLE_SLUG_CHARS: usize = 100;
@@ -104,6 +161,121 @@ pub fn validate_topidle_slug(slug: &str) -> Result<(), TopIdleLinkError> {
     } else {
         Err(TopIdleLinkError::InvalidSlug(slug.to_string()))
     }
+}
+
+/// Mapeamento verificado de hosts conhecidos para seus slugs oficiais no TopIdle
+/// (consultados na API pública `https://topidle.com/api/games`). Usado como fallback
+/// quando o catálogo remoto do hub ainda não lista o jogo.
+const KNOWN_TOPIDLE_HOSTS: &[(&str, &str, &str)] = &[
+    ("pokeafk.io", "pokeafk-445391", "PokeAFK"),
+    ("pokeafk.com", "pokeafk-com-c66265", "PokeAFK.com"),
+    ("pokeidle.io", "pokeidle-io-5f9969", "PokeIdle.io"),
+    ("pokeidleworld.com", "poke-idle-world", "Poke Idle World"),
+    ("pokeidleworld.net", "poke-idle-world", "Poke Idle World"),
+    ("pokeidle.world", "poke-idle-world", "Poke Idle World"),
+    ("pokeworld.gg", "pokeworld-gg-cde4e9", "PokeWorld.gg"),
+    (
+        "sigmaproject.online",
+        "sigma-project-poke-idle-57a09b",
+        "Sigma Project",
+    ),
+    ("poke.sigmaproject.online", "xeosnar-3a2e9e", "Xeosnar"),
+    (
+        "pokelegacyonline.com.br",
+        "poke-legacy-online-2e35da",
+        "Poke Legacy Online",
+    ),
+    (
+        "idlepokemoon.com.br",
+        "idle-pokemoon-43659f",
+        "Idle Poke Moon",
+    ),
+    ("poketrue.net", "poketrue-5b4a3a", "PokeTrue"),
+    ("idledex.com", "idledex", "idleDEX"),
+    (
+        "foliary.com.br",
+        "foliary-a-colonia-ganha-vida-ba190b",
+        "Foliary",
+    ),
+    ("pokeidlemmo.com", "pokeidlemmo-d0dee1", "PokeIdleMMO"),
+    ("multipoke.io", "multipoke-idle-ab10d8", "MultiPoke Idle"),
+    (
+        "pokeidle.online",
+        "poke-idle-online-832e9d",
+        "Poke Idle Online",
+    ),
+    (
+        "ultimatepokeidle.com",
+        "pokemon-ultimate-def1ec",
+        "Ultimate Poke Idle",
+    ),
+    (
+        "megapokeidle.io",
+        "megapokeidle-io-e506d5",
+        "MegaPokeIdle.io",
+    ),
+    ("poke.idlebr.com", "pokeidle-br-e17e3b", "PokeIdle BR"),
+    (
+        "pokeidlelegends.com",
+        "pokeidle-legends-8dac5e",
+        "PokeIdle Legends",
+    ),
+    (
+        "pokeidlelegends.online",
+        "poke-idle-legends-9e7d01",
+        "Poke Idle Legends",
+    ),
+];
+
+/// Resolve o `(slug, nome_exibicao)` oficial no TopIdle a partir do `group_key` (host)
+/// e opcionalmente do nome do grupo exibido na sidebar.
+pub fn known_topidle_game_for_host(
+    group_key: &str,
+    group_name_hint: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    let norm = group_key.trim().to_ascii_lowercase();
+    let host = norm.strip_prefix("www.").unwrap_or(&norm);
+    if let Some((_, slug, name)) = KNOWN_TOPIDLE_HOSTS
+        .iter()
+        .find(|(known_host, _, _)| *known_host == host)
+    {
+        return Some((*slug, *name));
+    }
+    if let Some(hint) = group_name_hint {
+        let h: String = hint
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if !h.is_empty() {
+            if let Some((_, slug, name)) = KNOWN_TOPIDLE_HOSTS.iter().find(|(_, _, known_name)| {
+                let kn: String = known_name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                kn == h
+            }) {
+                return Some((*slug, *name));
+            }
+        }
+    }
+    None
+}
+
+/// Deriva um UUID determinístico e persistente para o `WKWebsiteDataStore` do
+/// painel de votação TopIdle de uma conta específica (`account_id`), mantendo o
+/// login/cookies do TopIdle isolados por conta e separados da sessão do próprio jogo.
+pub fn topidle_data_store_uuid_for_account(account_id: Uuid) -> Uuid {
+    let mut input = Vec::with_capacity(48);
+    input.extend_from_slice(b"idle-hub:topidle-account-panel:v1:");
+    input.extend_from_slice(account_id.as_bytes());
+    let digest = crate::updater::sha256_bytes(&input);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 /// Link oficial de votação do jogo `slug`: só o identificador do jogo.
@@ -177,6 +349,42 @@ mod tests {
             topidle_vote_url("pokeafk-445391").unwrap(),
             topidle_vote_url("idledex").unwrap()
         );
+    }
+
+    #[test]
+    fn known_topidle_hosts_all_produce_valid_vote_urls() {
+        for (host, slug, _) in KNOWN_TOPIDLE_HOSTS {
+            assert!(
+                topidle_vote_url(slug).is_ok(),
+                "slug inválido para {host}: {slug}"
+            );
+            assert_eq!(
+                known_topidle_game_for_host(host, None).map(|(s, _)| s),
+                Some(*slug)
+            );
+        }
+        assert_eq!(
+            known_topidle_game_for_host("www.pokeafk.io", None).map(|(s, _)| s),
+            Some("pokeafk-445391")
+        );
+        assert_eq!(
+            known_topidle_game_for_host("custom-host.example", Some("poke idle world"))
+                .map(|(s, _)| s),
+            Some("poke-idle-world")
+        );
+    }
+
+    #[test]
+    fn topidle_account_data_store_uuids_are_deterministic_and_isolated() {
+        let acc1 = Uuid::new_v4();
+        let acc2 = Uuid::new_v4();
+        let store1a = topidle_data_store_uuid_for_account(acc1);
+        let store1b = topidle_data_store_uuid_for_account(acc1);
+        let store2 = topidle_data_store_uuid_for_account(acc2);
+        assert_eq!(store1a, store1b);
+        assert_ne!(store1a, store2);
+        assert_ne!(store1a, acc1);
+        assert_ne!(store2, acc2);
     }
 
     #[test]
@@ -365,5 +573,31 @@ mod tests {
         ] {
             assert!(!is_allowed_topidle_panel_navigation(url), "{url}");
         }
+    }
+
+    #[test]
+    fn vote_pill_counts_down_and_becomes_ready() {
+        let label = |now| VoteStatus::at(Some(0), now).label();
+        assert_eq!(VoteStatus::at(None, 5), VoteStatus::Ready);
+        assert_eq!(label(0), "Voto ativo · 12 h");
+        assert_eq!(label(-500), "Voto ativo · 12 h");
+        assert_eq!(label(6 * 3_600), "Voto ativo · 6 h");
+        assert_eq!(label(11 * 3_600), "Voto ativo · 1 h");
+        assert_eq!(label(11 * 3_600 + 900), "Voto ativo · 45 min");
+        assert_eq!(label(12 * 3_600 - 1), "Voto ativo · 1 min");
+        assert_eq!(label(12 * 3_600), "Votar");
+    }
+
+    #[test]
+    fn vote_ready_fires_once_per_cycle() {
+        let end = VOTE_REMINDER_COOLDOWN_SECS;
+        let fired: Vec<i64> = (end - 45..end + 60)
+            .step_by(15)
+            .filter(|now| vote_became_ready(Some(0), now - 15, *now))
+            .collect();
+        assert_eq!(fired, [end]);
+        // Mac em repouso: o primeiro tique depois da pausa ainda avisa.
+        assert!(vote_became_ready(Some(0), end - 100, end + 9_000));
+        assert!(!vote_became_ready(None, 0, end));
     }
 }

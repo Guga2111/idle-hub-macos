@@ -289,7 +289,7 @@ impl AppDelegate {
 
     /// Largura que o painel ocupa agora (0 se não couber ou estiver fechado).
     pub(super) fn live_panel_current_width(&self) -> f64 {
-        if !self.ivars().showing_live_panel.get() {
+        if !self.is_side_panel_open() {
             return 0.0;
         }
         self.live_panel_available_width().map_or(0.0, |available| {

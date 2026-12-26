@@ -8,17 +8,27 @@ use crate::config::DEFAULT_RECONNECT_BACKOFF_MS;
 use crate::model::{
     AccountProfile, AttentionKind, NewSessionEvent, SessionEventKind, SessionHealthState,
 };
-use crate::notifications::{NotificationKind, NotificationRequest};
+use crate::notifications::{AlertSoundKind, NotificationKind, NotificationRequest};
+use crate::settings::{
+    clamp_disconnect_reopen_secs, clamp_freeze_timeout_secs, DEFAULT_DISCONNECT_REOPEN_SECS,
+    DEFAULT_FREEZE_TIMEOUT_SECS,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryConfig {
     pub backoff_schedule_ms: Vec<u64>,
+    pub auto_reopen_enabled: bool,
+    pub freeze_timeout_secs: u64,
+    pub disconnect_reopen_secs: u64,
 }
 
 impl Default for RecoveryConfig {
     fn default() -> Self {
         Self {
             backoff_schedule_ms: DEFAULT_RECONNECT_BACKOFF_MS.to_vec(),
+            auto_reopen_enabled: true,
+            freeze_timeout_secs: DEFAULT_FREEZE_TIMEOUT_SECS,
+            disconnect_reopen_secs: DEFAULT_DISCONNECT_REOPEN_SECS,
         }
     }
 }
@@ -30,6 +40,7 @@ impl RecoveryConfig {
         } else {
             Self {
                 backoff_schedule_ms,
+                ..Self::default()
             }
         }
     }
@@ -82,6 +93,8 @@ pub enum FailureKind {
     WebContentProcessTerminated,
     HttpServerError(u16),
     WakeCheckFailed,
+    FreezeDetected,
+    ProlongedDisconnect,
 }
 
 impl FailureKind {
@@ -92,6 +105,8 @@ impl FailureKind {
             Self::WebContentProcessTerminated => "Processo WebContent encerrado inesperadamente",
             Self::HttpServerError(_) => "Erro HTTP do servidor",
             Self::WakeCheckFailed => "Falha detectada ao acordar da suspensão",
+            Self::FreezeDetected => "Página congelada (sem resposta ao heartbeat)",
+            Self::ProlongedDisconnect => "Desconexão prolongada detectada",
         }
     }
 }
@@ -286,6 +301,10 @@ pub enum RecoveryAction {
         attempt: u32,
         max_attempts: u32,
     },
+    /// Recria a WebView limpa no mesmo perfil (ex.: após desconexão prolongada).
+    ReopenSession {
+        account_id: Uuid,
+    },
     ProbeSessionHealth {
         account_id: Uuid,
     },
@@ -328,6 +347,12 @@ struct SessionRuntime {
     /// Quando a sessão foi aberta nesta execução (segundos Unix); `None` com ela encerrada.
     /// Reconexões automáticas e o despertar do Mac não mexem aqui: é a mesma sessão.
     opened_at: Option<i64>,
+    /// Último heartbeat JS respondido com sucesso (segundos Unix).
+    last_heartbeat_ok_at: Option<i64>,
+    /// Início da falha contínua atual (segundos Unix), para detectar queda prolongada.
+    disconnected_since: Option<i64>,
+    /// Evita disparar reabertura por queda prolongada repetidamente no mesmo incidente.
+    prolonged_reopen_triggered: bool,
 }
 
 impl SessionRuntime {
@@ -395,6 +420,17 @@ impl RecoveryManager {
         &self.config
     }
 
+    pub fn update_policy(
+        &mut self,
+        auto_reopen_enabled: bool,
+        freeze_timeout_secs: u64,
+        disconnect_reopen_secs: u64,
+    ) {
+        self.config.auto_reopen_enabled = auto_reopen_enabled;
+        self.config.freeze_timeout_secs = clamp_freeze_timeout_secs(freeze_timeout_secs);
+        self.config.disconnect_reopen_secs = clamp_disconnect_reopen_secs(disconnect_reopen_secs);
+    }
+
     pub fn cancelled_retries_count(&self) -> u64 {
         self.cancelled_retries_count
     }
@@ -425,6 +461,9 @@ impl RecoveryManager {
                 existing.last_error = None;
                 existing.last_http_status = None;
                 existing.next_retry_delay_ms = None;
+                existing.last_heartbeat_ok_at = Some(now);
+                existing.disconnected_since = None;
+                existing.prolonged_reopen_triggered = false;
                 existing.timer_token = existing.timer_token.wrapping_add(1);
             }
             return;
@@ -448,6 +487,9 @@ impl RecoveryManager {
                 last_http_status: None,
                 next_retry_delay_ms: None,
                 opened_at: Some(now),
+                last_heartbeat_ok_at: Some(now),
+                disconnected_since: None,
+                prolonged_reopen_triggered: false,
             },
         );
     }
@@ -567,6 +609,9 @@ impl RecoveryManager {
         rt.in_flight_attempt = false;
         rt.next_retry_delay_ms = None;
         rt.last_error = None;
+        rt.last_heartbeat_ok_at = Some(now);
+        rt.disconnected_since = None;
+        rt.prolonged_reopen_triggered = false;
         if let Some(status) = snapshot.http_status {
             rt.last_http_status = Some(status);
         }
@@ -661,6 +706,10 @@ impl RecoveryManager {
         let is_initial_drop = !rt.in_flight_attempt && rt.attempt_count == 0;
         rt.in_flight_attempt = false;
         rt.last_error = Some(reason.clone());
+        if rt.disconnected_since.is_none() {
+            rt.disconnected_since = Some(now);
+            rt.prolonged_reopen_triggered = false;
+        }
 
         if is_initial_drop {
             actions.push(RecoveryAction::RecordEvent(rt.make_event(
@@ -713,11 +762,12 @@ impl RecoveryManager {
                 now,
             )));
             actions.push(RecoveryAction::EmitNotification(NotificationRequest {
-                account_id: rt.account_id,
+                account_id: Some(rt.account_id),
                 game_name: rt.game_name.clone(),
                 account_name: rt.account_name.clone(),
-                data_store_uuid: rt.data_store_uuid,
+                data_store_uuid: Some(rt.data_store_uuid),
                 kind: NotificationKind::ReconnectExhausted,
+                sound_kind: AlertSoundKind::Default,
                 title: "Idle Hub — Atenção necessária".to_string(),
                 subtitle: format!("{} · {}", rt.game_name, rt.account_name),
                 body: format!(
@@ -831,11 +881,12 @@ impl RecoveryManager {
                 now,
             )));
             actions.push(RecoveryAction::EmitNotification(NotificationRequest {
-                account_id: rt.account_id,
+                account_id: Some(rt.account_id),
                 game_name: rt.game_name.clone(),
                 account_name: rt.account_name.clone(),
-                data_store_uuid: rt.data_store_uuid,
+                data_store_uuid: Some(rt.data_store_uuid),
                 kind: NotificationKind::LoginRequired,
+                sound_kind: AlertSoundKind::Default,
                 title: "Idle Hub — Login necessário".to_string(),
                 subtitle: format!("{} · {}", rt.game_name, rt.account_name),
                 body: format!("É preciso entrar novamente nesta conta. {reason_text}"),
@@ -895,6 +946,9 @@ impl RecoveryManager {
 
         rt.state = SessionHealthState::Closed;
         rt.opened_at = None;
+        rt.last_heartbeat_ok_at = None;
+        rt.disconnected_since = None;
+        rt.prolonged_reopen_triggered = false;
         rt.waiting_for_timer = false;
         rt.in_flight_attempt = false;
         rt.attempt_count = 0;
@@ -1084,6 +1138,158 @@ impl RecoveryManager {
             }
         }
     }
+
+    /// Registra resposta bem-sucedida do heartbeat JS de uma aba ativa.
+    pub fn on_heartbeat_ok(&mut self, account_id: Uuid, now: i64) {
+        if let Some(rt) = self.sessions.get_mut(&account_id) {
+            if rt.state != SessionHealthState::Closed {
+                rt.last_heartbeat_ok_at = Some(now);
+            }
+        }
+    }
+
+    /// Trata detecção de página congelada (sem resposta ao heartbeat por `stalled_secs`).
+    pub fn on_freeze_detected(
+        &mut self,
+        account_id: Uuid,
+        stalled_secs: u64,
+        now: i64,
+    ) -> Vec<RecoveryAction> {
+        let Some(rt) = self.sessions.get_mut(&account_id) else {
+            return Vec::new();
+        };
+        if rt.state == SessionHealthState::Closed
+            || matches!(
+                rt.state,
+                SessionHealthState::AttentionRequired {
+                    kind: AttentionKind::LoginRequired,
+                    ..
+                }
+            )
+        {
+            return Vec::new();
+        }
+
+        let max_attempts = self.config.max_attempts();
+        let detail = format!(
+            "Página sem resposta ao heartbeat por {stalled_secs}s (limiar configurado: {}s).",
+            self.config.freeze_timeout_secs
+        );
+        rt.last_heartbeat_ok_at = Some(now);
+        rt.last_error = Some(detail.clone());
+
+        let mut actions = vec![RecoveryAction::RecordEvent(rt.make_event(
+            SessionEventKind::FreezeDetected,
+            detail,
+            None,
+            Some(max_attempts),
+            None,
+            now,
+        ))];
+
+        if self.config.auto_reopen_enabled {
+            let had_timer = rt.waiting_for_timer;
+            rt.waiting_for_timer = false;
+            rt.in_flight_attempt = true;
+            rt.attempt_count = 0;
+            rt.next_retry_delay_ms = None;
+            rt.timer_token = rt.timer_token.wrapping_add(1);
+            rt.state = SessionHealthState::Connecting;
+            if had_timer {
+                actions.push(RecoveryAction::CancelTimer { account_id });
+            }
+            actions.push(RecoveryAction::ReloadSession {
+                account_id,
+                attempt: 1,
+                max_attempts,
+            });
+        }
+
+        actions
+    }
+
+    /// Verifica periodicamente congelamento (heartbeat) e queda prolongada em todas as sessões ativas.
+    pub fn check_heartbeat_and_disconnect_timeouts(
+        &mut self,
+        now: i64,
+        heartbeat_ok_at: &HashMap<Uuid, i64>,
+    ) -> Vec<RecoveryAction> {
+        let freeze_limit = self.config.freeze_timeout_secs as i64;
+        let disconnect_limit = self.config.disconnect_reopen_secs as i64;
+        let auto_reopen = self.config.auto_reopen_enabled;
+
+        let mut account_ids: Vec<Uuid> = self.sessions.keys().copied().collect();
+        account_ids.sort();
+
+        let mut actions = Vec::new();
+        for account_id in account_ids {
+            let Some(rt) = self.sessions.get_mut(&account_id) else {
+                continue;
+            };
+            if rt.state == SessionHealthState::Closed {
+                continue;
+            }
+
+            // 1. Freeze por falta de resposta ao heartbeat em sessões ativas.
+            if rt.state == SessionHealthState::Active {
+                let last_ok = heartbeat_ok_at
+                    .get(&account_id)
+                    .copied()
+                    .or(rt.last_heartbeat_ok_at)
+                    .or(rt.opened_at)
+                    .unwrap_or(now);
+                let elapsed = now.saturating_sub(last_ok);
+                if elapsed >= freeze_limit {
+                    actions.extend(self.on_freeze_detected(account_id, elapsed as u64, now));
+                    continue;
+                }
+            }
+
+            // 2. Desconexão prolongada: reabertura limpa da WebView quando habilitada.
+            let is_disconnected = matches!(
+                rt.state,
+                SessionHealthState::Reconnecting { .. }
+                    | SessionHealthState::AttentionRequired {
+                        kind: AttentionKind::ReconnectExhausted,
+                        ..
+                    }
+            );
+            if is_disconnected && auto_reopen && !rt.prolonged_reopen_triggered {
+                if let Some(since) = rt.disconnected_since {
+                    let down_secs = now.saturating_sub(since);
+                    if down_secs >= disconnect_limit {
+                        let had_timer = rt.waiting_for_timer;
+                        rt.prolonged_reopen_triggered = true;
+                        rt.waiting_for_timer = false;
+                        rt.in_flight_attempt = true;
+                        rt.attempt_count = 0;
+                        rt.next_retry_delay_ms = None;
+                        rt.timer_token = rt.timer_token.wrapping_add(1);
+                        rt.disconnected_since = Some(now);
+                        rt.last_heartbeat_ok_at = Some(now);
+                        rt.state = SessionHealthState::Connecting;
+                        if had_timer {
+                            actions.push(RecoveryAction::CancelTimer { account_id });
+                        }
+                        actions.push(RecoveryAction::RecordEvent(rt.make_event(
+                            SessionEventKind::ProlongedDisconnect,
+                            format!(
+                                "Sessão desconectada por {down_secs}s (limiar {}s) — reabrindo sessão limpa no mesmo perfil.",
+                                self.config.disconnect_reopen_secs
+                            ),
+                            None,
+                            None,
+                            None,
+                            now,
+                        )));
+                        actions.push(RecoveryAction::ReopenSession { account_id });
+                    }
+                }
+            }
+        }
+
+        actions
+    }
 }
 
 pub fn format_backoff_duration(ms: u64) -> String {
@@ -1155,6 +1361,11 @@ mod tests {
             data_store_uuid: Uuid::new_v4(),
             is_active: true,
             sort_order: 0,
+            zoom_percent: crate::settings::DEFAULT_ZOOM_PERCENT,
+            is_muted: false,
+            custom_tag: None,
+            accent_color_idx: None,
+            last_voted_at: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
         }
@@ -1652,5 +1863,109 @@ mod tests {
             assert_eq!(format_session_elapsed(secs), short, "{secs} s");
             assert_eq!(spoken_session_elapsed(secs), spoken, "{secs} s");
         }
+    }
+
+    #[test]
+    fn freeze_detected_reloads_when_auto_reopen_enabled_and_resets_on_heartbeat_ok() {
+        let mut cfg = RecoveryConfig::new(vec![2_000, 5_000]);
+        cfg.freeze_timeout_secs = 45;
+        cfg.auto_reopen_enabled = true;
+        let mut mgr = RecoveryManager::new(cfg);
+        let acc = make_test_account("https://pokeafk.io/", "Conta Freeze");
+        mgr.register_active_session(&acc, "pokeAFK", 1_000);
+        mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 1_000);
+
+        // Heartbeat OK em 1_040 mantém sessão saudável em 1_080 (elapsed = 40s < 45s)
+        mgr.on_heartbeat_ok(acc.id, 1_040);
+        let hb_empty = HashMap::new();
+        assert!(mgr
+            .check_heartbeat_and_disconnect_timeouts(1_080, &hb_empty)
+            .is_empty());
+
+        // Sem heartbeat até 1_086 (elapsed = 46s >= 45s) -> FreezeDetected + ReloadSession
+        let actions = mgr.check_heartbeat_and_disconnect_timeouts(1_086, &hb_empty);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::FreezeDetected
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::ReloadSession { account_id, .. } if *account_id == acc.id
+        )));
+
+        // Com auto_reopen_enabled = false, registra FreezeDetected mas NÃO recarrega
+        let mut cfg_off = RecoveryConfig::new(vec![2_000]);
+        cfg_off.freeze_timeout_secs = 45;
+        cfg_off.auto_reopen_enabled = false;
+        let mut mgr_off = RecoveryManager::new(cfg_off);
+        mgr_off.register_active_session(&acc, "pokeAFK", 2_000);
+        mgr_off.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 2_000);
+        let actions_off = mgr_off.check_heartbeat_and_disconnect_timeouts(2_060, &hb_empty);
+        assert!(actions_off.iter().any(|a| matches!(
+            a,
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::FreezeDetected
+        )));
+        assert!(!actions_off
+            .iter()
+            .any(|a| matches!(a, RecoveryAction::ReloadSession { .. })));
+    }
+
+    #[test]
+    fn prolonged_disconnect_triggers_reopen_only_when_auto_reopen_enabled() {
+        let mut cfg = RecoveryConfig::new(vec![2_000, 5_000]);
+        cfg.disconnect_reopen_secs = 120;
+        cfg.auto_reopen_enabled = true;
+        let mut mgr = RecoveryManager::new(cfg);
+        let acc = make_test_account("https://pokeafk.io/", "Conta Queda");
+        mgr.register_active_session(&acc, "pokeAFK", 1_000);
+        mgr.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 1_000);
+
+        // Falha coloca a sessão em Reconnecting desde t=1_010
+        let _ = mgr.on_recoverable_failure(
+            acc.id,
+            FailureKind::ProvisionalNavigation,
+            "rede caiu",
+            1_010,
+        );
+
+        let hb_empty = HashMap::new();
+        // Antes de 120s (t=1_100 -> 90s) não reabre
+        assert!(mgr
+            .check_heartbeat_and_disconnect_timeouts(1_100, &hb_empty)
+            .is_empty());
+
+        // Após 120s (t=1_135 -> 125s) emite ProlongedDisconnect + CancelTimer + ReopenSession
+        let actions = mgr.check_heartbeat_and_disconnect_timeouts(1_135, &hb_empty);
+        assert!(actions.iter().any(
+            |a| matches!(a, RecoveryAction::CancelTimer { account_id } if *account_id == acc.id)
+        ));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::RecordEvent(ev)
+                if ev.event_kind == SessionEventKind::ProlongedDisconnect
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RecoveryAction::ReopenSession { account_id } if *account_id == acc.id
+        )));
+
+        // Com auto_reopen_enabled = false, nunca dispara ReopenSession
+        let mut cfg_off = RecoveryConfig::new(vec![2_000]);
+        cfg_off.disconnect_reopen_secs = 120;
+        cfg_off.auto_reopen_enabled = false;
+        let mut mgr_off = RecoveryManager::new(cfg_off);
+        mgr_off.register_active_session(&acc, "pokeAFK", 2_000);
+        mgr_off.on_navigation_finished(acc.id, &healthy_snapshot(&acc.url), 2_000);
+        let _ = mgr_off.on_recoverable_failure(
+            acc.id,
+            FailureKind::ProvisionalNavigation,
+            "rede caiu",
+            2_010,
+        );
+        assert!(mgr_off
+            .check_heartbeat_and_disconnect_timeouts(2_500, &hb_empty)
+            .is_empty());
     }
 }

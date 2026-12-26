@@ -1,12 +1,16 @@
+#![recursion_limit = "256"]
+
 pub mod catalog;
 pub mod config;
 pub mod control;
 pub mod device_link;
+pub mod game_modules;
 pub mod hub;
 pub mod hub_client;
 pub mod keychain;
 pub mod layout;
 pub mod live_channel;
+pub mod live_queue;
 pub mod login_vault;
 #[cfg(target_os = "macos")]
 pub mod macos_app;
@@ -14,6 +18,9 @@ pub mod memory;
 pub mod model;
 pub mod notifications;
 pub mod recovery;
+pub mod settings;
 pub mod storage;
+pub mod sync;
 pub mod topidle;
+pub mod updater;
 pub mod url_policy;

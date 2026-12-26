@@ -14,19 +14,21 @@
 
 use std::cell::Cell;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::model::SessionHealthState;
+use crate::settings::DesignTheme;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath,
-    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont,
-    NSFontAttributeName, NSFontWeight, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
-    NSImageSymbolConfiguration, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedCell,
+    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSCompositingOperation,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFocusRingType,
+    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightBold, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSImage, NSImageSymbolConfiguration, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedCell,
     NSSegmentedControl, NSShadow, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSWorkspace,
 };
@@ -36,6 +38,44 @@ use objc2_foundation::{
     NSRect, NSSize, NSString,
 };
 use objc2_web_kit::WKWebView;
+
+// ---------------------------------------------------------------------------
+// 0. Tema ativo de design (Linear Craft / Supabase Emerald / Claude Warm)
+
+static ACTIVE_DESIGN_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub(super) fn active_design_theme() -> DesignTheme {
+    DesignTheme::from_index(ACTIVE_DESIGN_THEME.load(Ordering::Relaxed) as usize)
+}
+
+pub(super) fn set_active_design_theme(theme: DesignTheme) {
+    ACTIVE_DESIGN_THEME.store(theme.index() as u8, Ordering::Relaxed);
+}
+
+/// Amostras de cor `(canvas, surface, accent)` para os cartões de prévia em Ajustes.
+pub(super) fn preview_swatches(theme: DesignTheme, dark: bool) -> (u32, u32, u32) {
+    let i = theme.index();
+    let bg = if dark {
+        BACKGROUND.dark[i].0
+    } else {
+        BACKGROUND.light[i].0
+    };
+    let surface = if dark {
+        SURFACE_RAISED.dark[i].0
+    } else {
+        SURFACE.light[i].0
+    };
+    let accent = if dark {
+        ACCENT_FILL.dark[i].0
+    } else {
+        ACCENT_FILL.light[i].0
+    };
+    (bg, surface, accent)
+}
+
+pub(super) fn swatch_color(rgb: u32) -> Retained<NSColor> {
+    srgb((rgb, 1.0))
+}
 
 // ---------------------------------------------------------------------------
 // 1. Paleta
@@ -66,14 +106,72 @@ impl Scale {
 }
 
 const WHITE: u32 = 0xffffff;
+#[allow(dead_code)]
 const ZINC: Scale = Scale([
     0xfafafa, 0xf4f4f5, 0xe4e4e7, 0xd4d4d8, 0xa1a1aa, 0x71717a, 0x52525b, 0x3f3f46, 0x27272a,
     0x18181b, 0x09090b,
 ]);
-const BLUE: Scale = Scale([
-    0xeff6ff, 0xdbeafe, 0xbfdbfe, 0x93c5fd, 0x60a5fa, 0x3b82f6, 0x2563eb, 0x1d4ed8, 0x1e40af,
+
+// Tema 0: Obsidiana (neutro escuro + cobalto técnico, sem fundo azulado)
+const LINEAR_NEUTRAL: Scale = Scale([
+    0xf8f9fa, 0xf1f2f4, 0xe4e6ea, 0xcfd3db, 0xa2a7b2, 0x717682, 0x4d525c, 0x353942, 0x1c1e24,
+    0x121317, 0x0a0b0e,
+]);
+const LINEAR_INDIGO: Scale = Scale([
+    0xeff6ff, 0xdbeafe, 0xbfdbfe, 0x93c5fd, 0x6ea8fe, 0x3b82f6, 0x2563eb, 0x1d4ed8, 0x1e40af,
     0x1e3a8a, 0x172554,
 ]);
+
+// Tema 1: Supabase Emerald (ref. Supabase · shadcn.io/design)
+const CARBON: Scale = Scale([
+    0xf7f9f8, 0xeff2f1, 0xe2e7e5, 0xcad2cf, 0xa3a8a6, 0x717674, 0x4b524f, 0x343937, 0x222222,
+    0x171717, 0x0f0f0f,
+]);
+const EMERALD: Scale = Scale([
+    0xecfdf5, 0xd1fae5, 0xa7f3d0, 0x6ee7b7, 0x4ee09e, 0x34c785, 0x0e7c4d, 0x0a663f, 0x085233,
+    0x064028, 0x032618,
+]);
+
+// Tema 2: Âmbar (Carvão quente + Cobre)
+const WARM_STONE: Scale = Scale([
+    0xfaf8f3, 0xf3efe6, 0xe8e2d5, 0xd4cbb9, 0xb5ada1, 0x7d756b, 0x575047, 0x3e3932, 0x2b2723,
+    0x1f1c19, 0x151311,
+]);
+const TERRACOTTA: Scale = Scale([
+    0xfef5f2, 0xfde7df, 0xfbd0c2, 0xf7b29c, 0xf09d7f, 0xd97757, 0xb04e2f, 0x963e22, 0x7c331c,
+    0x632917, 0x3d170c,
+]);
+
+// Tema 3: GBA Clássico (Cartucho cinza-índigo no claro + Gabinete azul-marinho no escuro)
+const GBA_SLATE: Scale = Scale([
+    0xf6f7fb, 0xf0f1f6, 0xe3e5ef, 0xcbd0e2, 0xa6aec9, 0x5c637e, 0x495069, 0x333a54, 0x20253a,
+    0x161928, 0x0e101a,
+]);
+const GBA_INDIGO: Scale = Scale([
+    0xeef2ff, 0xe0e7ff, 0xc7d2fe, 0xa5b4fc, 0x8da0ff, 0x5c6ef8, 0x3b4cca, 0x2c3ab0, 0x243091,
+    0x1d2675, 0x13194d,
+]);
+
+// Tema 4: Pokébola Arcade (Prata limpa no claro + Gabinete grafite puro + Vermelho Pokébola)
+const POKERED_SLATE: Scale = Scale([
+    0xf9f8f9, 0xf3f2f3, 0xe6e5e8, 0xd1d0d6, 0xabaab5, 0x676770, 0x505058, 0x373740, 0x222229,
+    0x16161b, 0x0d0d10,
+]);
+const POKERED: Scale = Scale([
+    0xfff1f2, 0xffe4e6, 0xfecdd3, 0xfda4af, 0xff7b89, 0xf43f5e, 0xc81e2b, 0xa81622, 0x8c131d,
+    0x731018, 0x47090e,
+]);
+
+// Tema 5: Fliperama Neon (Branco técnico no claro + Gabinete escuro + Ciano elétrico)
+const CYBER_SLATE: Scale = Scale([
+    0xf6f9fc, 0xeef3f7, 0xdfe8f0, 0xc4d3e0, 0x9fb3c8, 0x5c6d82, 0x455468, 0x2f3c4f, 0x1c2333,
+    0x121722, 0x0a0d14,
+]);
+const CYBER_CYAN: Scale = Scale([
+    0xf0f9ff, 0xe0f2fe, 0xbae6fd, 0x7dd3fc, 0x56ccf2, 0x0ea5e9, 0x0369a1, 0x075985, 0x0c4a6e,
+    0x0a3954, 0x062436,
+]);
+
 const GREEN: Scale = Scale([
     0xf0fdf4, 0xdcfce7, 0xbbf7d0, 0x86efac, 0x4ade80, 0x22c55e, 0x16a34a, 0x15803d, 0x166534,
     0x14532d, 0x052e16,
@@ -85,6 +183,10 @@ const AMBER: Scale = Scale([
 const RED: Scale = Scale([
     0xfef2f2, 0xfee2e2, 0xfecaca, 0xfca5a5, 0xf87171, 0xef4444, 0xdc2626, 0xb91c1c, 0x991b1b,
     0x7f1d1d, 0x450a0a,
+]);
+const CYAN: Scale = Scale([
+    0xecfeff, 0xcffafe, 0xa5f3fc, 0x67e8f9, 0x22d3ee, 0x06b6d4, 0x0891b2, 0x0e7490, 0x155e75,
+    0x164e63, 0x083344,
 ]);
 
 /// `over` a `alpha` sobre `base`, já composto (para fundos que não podem ser translúcidos).
@@ -102,75 +204,406 @@ const fn mix(base: u32, over: u32, alpha: f64) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Papéis semânticos (claro, escuro)
+// 2. Papéis semânticos (claro, escuro) para os 6 temas
+// [Obsidiana, Esmeralda, Âmbar, GBA Clássico, Pokébola Arcade, Fliperama Neon]
+
+const THEME_COUNT: usize = 6;
 
 #[derive(Clone, Copy)]
 pub(super) struct Color {
-    light: (u32, f64),
-    dark: (u32, f64),
+    light: [(u32, f64); THEME_COUNT],
+    dark: [(u32, f64); THEME_COUNT],
 }
 
-/// Papel opaco: o mesmo papel com um passo da paleta em cada aparência.
+/// Papel opaco igual nos 6 temas (ex.: semânticas de estado).
 const fn solid(light: u32, dark: u32) -> Color {
     Color {
-        light: (light, 1.0),
-        dark: (dark, 1.0),
+        light: [(light, 1.0); THEME_COUNT],
+        dark: [(dark, 1.0); THEME_COUNT],
     }
 }
 
-/// Papel translúcido, como `bg-zinc-950/5` no Tailwind: acompanha o fundo por baixo.
+/// Papel translúcido igual nos 6 temas.
 const fn tint(light: (u32, f64), dark: (u32, f64)) -> Color {
+    Color {
+        light: [light; THEME_COUNT],
+        dark: [dark; THEME_COUNT],
+    }
+}
+
+/// Papel opaco específico por tema `[Obsidiana, Esmeralda, Âmbar, GBA, Pokébola, Neon]`.
+const fn themed_solid(light: [u32; THEME_COUNT], dark: [u32; THEME_COUNT]) -> Color {
+    Color {
+        light: [
+            (light[0], 1.0),
+            (light[1], 1.0),
+            (light[2], 1.0),
+            (light[3], 1.0),
+            (light[4], 1.0),
+            (light[5], 1.0),
+        ],
+        dark: [
+            (dark[0], 1.0),
+            (dark[1], 1.0),
+            (dark[2], 1.0),
+            (dark[3], 1.0),
+            (dark[4], 1.0),
+            (dark[5], 1.0),
+        ],
+    }
+}
+
+/// Papel translúcido específico por tema `[Obsidiana, Esmeralda, Âmbar, GBA, Pokébola, Neon]`.
+const fn themed_tint(light: [(u32, f64); THEME_COUNT], dark: [(u32, f64); THEME_COUNT]) -> Color {
     Color { light, dark }
 }
 
 // Superfícies
 /// Fundo da janela e da Grade (atrás dos quadros).
-pub(super) const BACKGROUND: Color = solid(ZINC.at(100), ZINC.at(950));
+pub(super) const BACKGROUND: Color = themed_solid(
+    [
+        LINEAR_NEUTRAL.at(100),
+        CARBON.at(100),
+        WARM_STONE.at(100),
+        GBA_SLATE.at(100),
+        POKERED_SLATE.at(100),
+        CYBER_SLATE.at(100),
+    ],
+    [
+        LINEAR_NEUTRAL.at(950),
+        CARBON.at(950),
+        WARM_STONE.at(950),
+        GBA_SLATE.at(950),
+        POKERED_SLATE.at(950),
+        CYBER_SLATE.at(950),
+    ],
+);
 /// Barra superior, cabeçalho dos quadros e controles com contorno.
-pub(super) const SURFACE: Color = solid(WHITE, ZINC.at(900));
+pub(super) const SURFACE: Color = themed_solid(
+    [WHITE, WHITE, 0xfcfbf7, WHITE, WHITE, WHITE],
+    [
+        LINEAR_NEUTRAL.at(900),
+        CARBON.at(900),
+        WARM_STONE.at(900),
+        GBA_SLATE.at(900),
+        POKERED_SLATE.at(900),
+        CYBER_SLATE.at(900),
+    ],
+);
 /// Fundo da barra lateral.
-pub(super) const SURFACE_SIDEBAR: Color = solid(ZINC.at(50), ZINC.at(900));
+pub(super) const SURFACE_SIDEBAR: Color = themed_solid(
+    [
+        LINEAR_NEUTRAL.at(50),
+        CARBON.at(50),
+        WARM_STONE.at(50),
+        GBA_SLATE.at(50),
+        POKERED_SLATE.at(50),
+        CYBER_SLATE.at(50),
+    ],
+    [
+        LINEAR_NEUTRAL.at(900),
+        CARBON.at(900),
+        WARM_STONE.at(900),
+        GBA_SLATE.at(900),
+        POKERED_SLATE.at(900),
+        CYBER_SLATE.at(900),
+    ],
+);
 /// Placa elevada: conta selecionada e segmento ativo.
-pub(super) const SURFACE_RAISED: Color = solid(WHITE, ZINC.at(800));
-/// Cabeçalho do quadro selecionado: `surface` + `accent` a 8%/12%, já composto, para o véu
-/// não vazar pelos cantos arredondados.
-pub(super) const SURFACE_SELECTED: Color = solid(
-    mix(WHITE, BLUE.at(600), 0.08),
-    mix(ZINC.at(900), BLUE.at(500), 0.12),
+pub(super) const SURFACE_RAISED: Color = themed_solid(
+    [WHITE, WHITE, 0xfcfbf7, WHITE, WHITE, WHITE],
+    [
+        LINEAR_NEUTRAL.at(800),
+        CARBON.at(800),
+        WARM_STONE.at(800),
+        GBA_SLATE.at(800),
+        POKERED_SLATE.at(800),
+        CYBER_SLATE.at(800),
+    ],
+);
+/// Cabeçalho do quadro selecionado: `surface` + `accent`, já composto.
+pub(super) const SURFACE_SELECTED: Color = themed_solid(
+    [
+        mix(WHITE, LINEAR_INDIGO.at(600), 0.08),
+        mix(WHITE, EMERALD.at(600), 0.08),
+        mix(0xfcfbf7, TERRACOTTA.at(600), 0.08),
+        mix(WHITE, GBA_INDIGO.at(600), 0.08),
+        mix(WHITE, POKERED.at(600), 0.07),
+        mix(WHITE, CYBER_CYAN.at(600), 0.08),
+    ],
+    [
+        mix(LINEAR_NEUTRAL.at(900), LINEAR_INDIGO.at(500), 0.14),
+        mix(CARBON.at(900), EMERALD.at(500), 0.12),
+        mix(WARM_STONE.at(900), TERRACOTTA.at(500), 0.14),
+        mix(GBA_SLATE.at(900), GBA_INDIGO.at(500), 0.15),
+        mix(POKERED_SLATE.at(900), POKERED.at(500), 0.14),
+        mix(CYBER_SLATE.at(900), CYBER_CYAN.at(500), 0.14),
+    ],
 );
 
 // Bordas (1 pt; o contraste aumentado dobra a opacidade)
 /// Divisórias, contorno dos quadros e das placas.
-pub(super) const BORDER: Color = tint((ZINC.at(950), 0.10), (WHITE, 0.10));
+pub(super) const BORDER: Color = themed_tint(
+    [
+        (LINEAR_NEUTRAL.at(950), 0.10),
+        (CARBON.at(950), 0.10),
+        (WARM_STONE.at(950), 0.11),
+        (GBA_SLATE.at(950), 0.16),
+        (POKERED_SLATE.at(950), 0.15),
+        (CYBER_SLATE.at(950), 0.16),
+    ],
+    [
+        (0xc8d0ff, 0.11),
+        (WHITE, 0.11),
+        (0xf5e9da, 0.11),
+        (0x8da0ff, 0.22),
+        (0xf4f4f6, 0.18),
+        (0x56ccf2, 0.22),
+    ],
+);
 /// Contorno de controles (botão com borda, segmento ativo, campo de texto).
-pub(super) const BORDER_STRONG: Color = tint((ZINC.at(950), 0.15), (WHITE, 0.15));
+pub(super) const BORDER_STRONG: Color = themed_tint(
+    [
+        (LINEAR_NEUTRAL.at(950), 0.16),
+        (CARBON.at(950), 0.16),
+        (WARM_STONE.at(950), 0.17),
+        (GBA_SLATE.at(950), 0.28),
+        (POKERED_SLATE.at(950), 0.26),
+        (CYBER_SLATE.at(950), 0.28),
+    ],
+    [
+        (0xc8d0ff, 0.18),
+        (WHITE, 0.17),
+        (0xf5e9da, 0.18),
+        (0x8da0ff, 0.36),
+        (0xff7b89, 0.34),
+        (0x56ccf2, 0.36),
+    ],
+);
 
 // Estados interativos (véus sobre qualquer superfície)
-const HOVER: Color = tint((ZINC.at(950), 0.05), (WHITE, 0.06));
-const PRESSED: Color = tint((ZINC.at(950), 0.10), (WHITE, 0.12));
+const HOVER: Color = themed_tint(
+    [
+        (LINEAR_NEUTRAL.at(950), 0.05),
+        (CARBON.at(950), 0.05),
+        (WARM_STONE.at(950), 0.05),
+        (GBA_INDIGO.at(700), 0.06),
+        (POKERED.at(700), 0.06),
+        (CYBER_CYAN.at(700), 0.06),
+    ],
+    [
+        (0xdbe2ff, 0.07),
+        (WHITE, 0.06),
+        (0xf5e9da, 0.07),
+        (0x8da0ff, 0.09),
+        (0xff7b89, 0.09),
+        (0x56ccf2, 0.09),
+    ],
+);
+const PRESSED: Color = themed_tint(
+    [
+        (LINEAR_NEUTRAL.at(950), 0.10),
+        (CARBON.at(950), 0.10),
+        (WARM_STONE.at(950), 0.10),
+        (GBA_INDIGO.at(700), 0.12),
+        (POKERED.at(700), 0.12),
+        (CYBER_CYAN.at(700), 0.12),
+    ],
+    [
+        (0xdbe2ff, 0.13),
+        (WHITE, 0.12),
+        (0xf5e9da, 0.13),
+        (0x8da0ff, 0.16),
+        (0xff7b89, 0.16),
+        (0x56ccf2, 0.16),
+    ],
+);
 /// Grupo atual na barra lateral.
-pub(super) const SELECTED: Color = tint((ZINC.at(950), 0.05), (WHITE, 0.06));
+pub(super) const SELECTED: Color = themed_tint(
+    [
+        (LINEAR_INDIGO.at(600), 0.07),
+        (EMERALD.at(600), 0.08),
+        (TERRACOTTA.at(600), 0.08),
+        (GBA_INDIGO.at(600), 0.09),
+        (POKERED.at(600), 0.09),
+        (CYBER_CYAN.at(600), 0.09),
+    ],
+    [
+        (LINEAR_INDIGO.at(500), 0.12),
+        (EMERALD.at(500), 0.12),
+        (TERRACOTTA.at(500), 0.13),
+        (GBA_INDIGO.at(500), 0.15),
+        (POKERED.at(500), 0.15),
+        (CYBER_CYAN.at(500), 0.15),
+    ],
+);
 /// Preenchimento discreto: tecla ⌘N e trilho do controle Foco/Grade.
-pub(super) const MUTED: Color = tint((ZINC.at(950), 0.06), (WHITE, 0.08));
+pub(super) const MUTED: Color = themed_tint(
+    [
+        (LINEAR_NEUTRAL.at(950), 0.06),
+        (CARBON.at(950), 0.06),
+        (WARM_STONE.at(950), 0.06),
+        (GBA_SLATE.at(950), 0.07),
+        (POKERED_SLATE.at(950), 0.07),
+        (CYBER_SLATE.at(950), 0.07),
+    ],
+    [
+        (0xc8d0ff, 0.08),
+        (WHITE, 0.08),
+        (0xf5e9da, 0.08),
+        (0x8da0ff, 0.10),
+        (0xf4f4f6, 0.09),
+        (0x56ccf2, 0.10),
+    ],
+);
 
 // Texto e ícones
-pub(super) const TEXT_PRIMARY: Color = solid(ZINC.at(900), ZINC.at(50));
-pub(super) const TEXT_SECONDARY: Color = solid(ZINC.at(600), ZINC.at(400));
+pub(super) const TEXT_PRIMARY: Color = themed_solid(
+    [
+        LINEAR_NEUTRAL.at(900),
+        CARBON.at(900),
+        WARM_STONE.at(900),
+        GBA_SLATE.at(900),
+        POKERED_SLATE.at(900),
+        CYBER_SLATE.at(900),
+    ],
+    [
+        LINEAR_NEUTRAL.at(50),
+        CARBON.at(50),
+        WARM_STONE.at(50),
+        GBA_SLATE.at(50),
+        POKERED_SLATE.at(50),
+        CYBER_SLATE.at(50),
+    ],
+);
+pub(super) const TEXT_SECONDARY: Color = themed_solid(
+    [
+        LINEAR_NEUTRAL.at(600),
+        CARBON.at(600),
+        WARM_STONE.at(600),
+        GBA_SLATE.at(600),
+        POKERED_SLATE.at(600),
+        CYBER_SLATE.at(600),
+    ],
+    [
+        LINEAR_NEUTRAL.at(400),
+        CARBON.at(400),
+        WARM_STONE.at(400),
+        GBA_SLATE.at(400),
+        POKERED_SLATE.at(400),
+        CYBER_SLATE.at(400),
+    ],
+);
 /// Só ícones e indicadores (≥ 3:1), nunca texto.
-pub(super) const TEXT_TERTIARY: Color = solid(ZINC.at(500), ZINC.at(500));
-const TEXT_DISABLED: Color = tint((ZINC.at(950), 0.25), (WHITE, 0.25));
+pub(super) const TEXT_TERTIARY: Color = themed_solid(
+    [
+        LINEAR_NEUTRAL.at(500),
+        CARBON.at(500),
+        WARM_STONE.at(500),
+        GBA_SLATE.at(500),
+        POKERED_SLATE.at(500),
+        CYBER_SLATE.at(500),
+    ],
+    [
+        LINEAR_NEUTRAL.at(500),
+        CARBON.at(500),
+        WARM_STONE.at(500),
+        0x7b84a3,
+        0x80808c,
+        0x768ba3,
+    ],
+);
+const TEXT_DISABLED: Color = themed_tint(
+    [
+        (LINEAR_NEUTRAL.at(950), 0.25),
+        (CARBON.at(950), 0.25),
+        (WARM_STONE.at(950), 0.25),
+        (GBA_SLATE.at(950), 0.28),
+        (POKERED_SLATE.at(950), 0.28),
+        (CYBER_SLATE.at(950), 0.28),
+    ],
+    [(WHITE, 0.25); THEME_COUNT],
+);
 
 // Acento
 /// Anel de foco, anel do quadro selecionado.
-pub(super) const ACCENT: Color = solid(BLUE.at(600), BLUE.at(500));
+pub(super) const ACCENT: Color = themed_solid(
+    [
+        LINEAR_INDIGO.at(600),
+        EMERALD.at(600),
+        TERRACOTTA.at(600),
+        GBA_INDIGO.at(600),
+        POKERED.at(600),
+        CYBER_CYAN.at(600),
+    ],
+    [
+        LINEAR_INDIGO.at(500),
+        EMERALD.at(500),
+        TERRACOTTA.at(500),
+        GBA_INDIGO.at(500),
+        POKERED.at(500),
+        CYBER_CYAN.at(500),
+    ],
+);
 /// Texto e ✓ de seleção sobre superfícies e sobre `accent-soft`.
-pub(super) const ACCENT_TEXT: Color = solid(BLUE.at(700), BLUE.at(400));
-/// Fundo do botão primário.
-const ACCENT_FILL: Color = solid(BLUE.at(600), BLUE.at(600));
+pub(super) const ACCENT_TEXT: Color = themed_solid(
+    [
+        LINEAR_INDIGO.at(700),
+        EMERALD.at(700),
+        TERRACOTTA.at(700),
+        GBA_INDIGO.at(700),
+        POKERED.at(700),
+        CYBER_CYAN.at(700),
+    ],
+    [
+        LINEAR_INDIGO.at(400),
+        EMERALD.at(400),
+        TERRACOTTA.at(400),
+        GBA_INDIGO.at(400),
+        POKERED.at(400),
+        CYBER_CYAN.at(400),
+    ],
+);
+/// Fundo do botão primário (sempre contraste ≥ 4,5:1 com `ON_ACCENT` branco).
+const ACCENT_FILL: Color = themed_solid(
+    [
+        LINEAR_INDIGO.at(600),
+        EMERALD.at(600),
+        TERRACOTTA.at(600),
+        GBA_INDIGO.at(600),
+        POKERED.at(600),
+        CYBER_CYAN.at(600),
+    ],
+    [
+        LINEAR_INDIGO.at(600),
+        EMERALD.at(600),
+        TERRACOTTA.at(600),
+        GBA_INDIGO.at(600),
+        POKERED.at(600),
+        CYBER_CYAN.at(600),
+    ],
+);
 /// Fundo do botão destrutivo (texto `on-accent`).
 const DANGER_FILL: Color = solid(RED.at(600), RED.at(600));
 /// Tecla ⌘N da seleção.
-pub(super) const ACCENT_SOFT: Color = tint((BLUE.at(600), 0.10), (BLUE.at(500), 0.15));
+pub(super) const ACCENT_SOFT: Color = themed_tint(
+    [
+        (LINEAR_INDIGO.at(600), 0.10),
+        (EMERALD.at(600), 0.11),
+        (TERRACOTTA.at(600), 0.11),
+        (GBA_INDIGO.at(600), 0.11),
+        (POKERED.at(600), 0.11),
+        (CYBER_CYAN.at(600), 0.11),
+    ],
+    [
+        (LINEAR_INDIGO.at(500), 0.17),
+        (EMERALD.at(500), 0.16),
+        (TERRACOTTA.at(500), 0.18),
+        (GBA_INDIGO.at(500), 0.18),
+        (POKERED.at(500), 0.18),
+        (CYBER_CYAN.at(500), 0.18),
+    ],
+);
 pub(super) const ON_ACCENT: Color = solid(WHITE, WHITE);
 
 // Estado da sessão
@@ -183,8 +616,62 @@ pub(super) const WARNING_SOFT: Color = tint((AMBER.at(500), 0.15), (AMBER.at(400
 pub(super) const DANGER_SOFT: Color = tint((RED.at(500), 0.12), (RED.at(400), 0.15));
 pub(super) const SUCCESS_TEXT: Color = solid(GREEN.at(800), GREEN.at(400));
 pub(super) const SUCCESS_SOFT: Color = tint((GREEN.at(500), 0.12), (GREEN.at(400), 0.15));
+
+// Sincronização de controles (Líder em âmbar/dourado e Seguidoras em ciano/teal)
+pub(super) const SYNC_LEADER_BORDER: Color = solid(AMBER.at(500), AMBER.at(400));
+pub(super) const SYNC_LEADER_SOFT: Color = tint((AMBER.at(500), 0.18), (AMBER.at(400), 0.20));
+pub(super) const SYNC_LEADER_TEXT: Color = solid(AMBER.at(800), AMBER.at(200));
+pub(super) const SYNC_LEADER_SURFACE: Color = themed_solid(
+    [
+        mix(WHITE, AMBER.at(500), 0.10),
+        mix(WHITE, AMBER.at(500), 0.10),
+        mix(0xfcfbf7, AMBER.at(500), 0.10),
+        mix(WHITE, AMBER.at(500), 0.10),
+        mix(WHITE, AMBER.at(500), 0.10),
+        mix(WHITE, AMBER.at(500), 0.10),
+    ],
+    [
+        mix(LINEAR_NEUTRAL.at(900), AMBER.at(400), 0.14),
+        mix(CARBON.at(900), AMBER.at(400), 0.14),
+        mix(WARM_STONE.at(900), AMBER.at(400), 0.14),
+        mix(GBA_SLATE.at(900), AMBER.at(400), 0.14),
+        mix(POKERED_SLATE.at(900), AMBER.at(400), 0.14),
+        mix(CYBER_SLATE.at(900), AMBER.at(400), 0.14),
+    ],
+);
+pub(super) const SYNC_FOLLOWER_BORDER: Color = solid(CYAN.at(600), CYAN.at(400));
+pub(super) const SYNC_FOLLOWER_SOFT: Color = tint((CYAN.at(500), 0.16), (CYAN.at(400), 0.18));
+pub(super) const SYNC_FOLLOWER_TEXT: Color = solid(CYAN.at(800), CYAN.at(200));
+pub(super) const SYNC_FOLLOWER_SURFACE: Color = themed_solid(
+    [
+        mix(WHITE, CYAN.at(500), 0.08),
+        mix(WHITE, CYAN.at(500), 0.08),
+        mix(0xfcfbf7, CYAN.at(500), 0.08),
+        mix(WHITE, CYAN.at(500), 0.08),
+        mix(WHITE, CYAN.at(500), 0.08),
+        mix(WHITE, CYAN.at(500), 0.08),
+    ],
+    [
+        mix(LINEAR_NEUTRAL.at(900), CYAN.at(400), 0.12),
+        mix(CARBON.at(900), CYAN.at(400), 0.12),
+        mix(WARM_STONE.at(900), CYAN.at(400), 0.12),
+        mix(GBA_SLATE.at(900), CYAN.at(400), 0.12),
+        mix(POKERED_SLATE.at(900), CYAN.at(400), 0.12),
+        mix(CYBER_SLATE.at(900), CYAN.at(400), 0.12),
+    ],
+);
 /// Texto sobre `danger` (contador de atenção).
-const ON_DANGER: Color = solid(WHITE, ZINC.at(950));
+pub(super) const ON_DANGER: Color = themed_solid(
+    [WHITE; THEME_COUNT],
+    [
+        LINEAR_NEUTRAL.at(950),
+        CARBON.at(950),
+        WARM_STONE.at(950),
+        GBA_SLATE.at(950),
+        POKERED_SLATE.at(950),
+        CYBER_SLATE.at(950),
+    ],
+);
 
 /// Fundo dos monogramas dos jogos (texto sempre branco): passos 600/700 de oito matizes do
 /// Tailwind (blue, violet, pink, green, red, slate, teal, amber), na ordem de `tokens.json`.
@@ -253,12 +740,44 @@ impl Weight {
 }
 
 pub(super) fn font(size: f64, weight: Weight) -> Retained<NSFont> {
-    NSFont::systemFontOfSize_weight(size, weight.value())
+    if active_design_theme().is_arcade() {
+        NSFont::monospacedSystemFontOfSize_weight(size, weight.value())
+    } else {
+        NSFont::systemFontOfSize_weight(size, weight.value())
+    }
 }
 
 /// Algarismos de largura fixa (`tabular-nums`): contadores, RAM e ⌘N.
 pub(super) fn font_tabular(size: f64, weight: Weight) -> Retained<NSFont> {
-    NSFont::monospacedDigitSystemFontOfSize_weight(size, weight.value())
+    if active_design_theme().is_arcade() {
+        NSFont::monospacedSystemFontOfSize_weight(size, weight.value())
+    } else {
+        NSFont::monospacedDigitSystemFontOfSize_weight(size, weight.value())
+    }
+}
+
+/// Raio adaptado ao tema ativo: cantos retos pixelados (`2–3 pt`) nos temas Arcade.
+pub(super) fn radius(base: f64) -> f64 {
+    if active_design_theme().is_arcade() {
+        if base >= RADIUS_XL {
+            3.0
+        } else if base > 0.0 {
+            2.0
+        } else {
+            0.0
+        }
+    } else {
+        base
+    }
+}
+
+/// Largura de borda adaptada ao tema ativo (`2 pt` nos temas Arcade, `1 pt` nos modernos).
+pub(super) fn border_width() -> f64 {
+    if active_design_theme().is_arcade() {
+        2.0
+    } else {
+        BORDER_WIDTH
+    }
 }
 
 /// Escala tipográfica das telas: cada papel é um tamanho e um peso da escala acima.
@@ -362,20 +881,32 @@ impl Tone {
 }
 
 /// Cartão (`bg-white border rounded-xl` / `rounded-lg`): telas sobrepostas, fichas do catálogo
-/// e linhas do Histórico. Refeito quando o contraste aumentado muda.
-pub(super) fn style_card(card: &NSBox, radius: f64) {
+/// e linhas do Histórico. Refeito quando o tema ou contraste aumentado muda.
+pub(super) fn style_card(card: &NSBox, base_radius: f64) {
+    let arcade = active_design_theme().is_arcade();
     card.setFillColor(&SURFACE.color());
-    card.setBorderWidth(BORDER_WIDTH);
-    card.setBorderColor(&BORDER.border());
-    card.setCornerRadius(radius);
+    card.setBorderWidth(if arcade { 2.0 } else { BORDER_WIDTH });
+    let border_color = if arcade {
+        BORDER_STRONG.border()
+    } else {
+        BORDER.border()
+    };
+    card.setBorderColor(&border_color);
+    card.setCornerRadius(radius(base_radius));
+    if arcade {
+        card.setWantsLayer(true);
+        card.setShadow(Some(&pixel_shadow(3.0)));
+    } else {
+        card.setShadow(None);
+    }
 }
 
 /// Aviso com o tom dado: fundo e contorno no `box`, texto no rótulo.
 pub(super) fn style_notice(notice: &NSBox, label: &NSTextField, tone: Tone) {
     notice.setFillColor(&tone.fill().color());
-    notice.setBorderWidth(BORDER_WIDTH);
-    notice.setBorderColor(&tone.border().with_alpha(0.45, 0.45).border());
-    notice.setCornerRadius(RADIUS_LG);
+    notice.setBorderWidth(border_width());
+    notice.setBorderColor(&tone.border().with_alpha(0.48, 0.48).border());
+    notice.setCornerRadius(radius(RADIUS_LG));
     label.setTextColor(Some(&tone.text().color()));
 }
 
@@ -387,7 +918,7 @@ pub(super) fn style_text_field(field: &NSTextField) {
     field.setBezeled(true);
     field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
     field.setDrawsBackground(true);
-    field.setBackgroundColor(Some(&SURFACE.color()));
+    field.setBackgroundColor(Some(&SURFACE_RAISED.color()));
     field.setTextColor(Some(&TEXT_PRIMARY.color()));
     field.setFont(Some(&font(TEXT_BASE, Weight::Regular)));
 }
@@ -399,8 +930,20 @@ pub(super) const FOCUS_WIDTH: f64 = 2.0;
 /// Sombra sutil das placas elevadas (`shadow-sm`): 1 pt para baixo, desfoque de 2 pt.
 const SHADOW_SM: Color = tint((ZINC.at(950), 0.08), (0x000000, 0.40));
 const SHADOW_SM_BLUR: f64 = 2.0;
+const PIXEL_SHADOW: Color = tint((0x000000, 0.30), (0x000000, 0.78));
+
+fn pixel_shadow(offset: f64) -> Retained<NSShadow> {
+    let shadow = NSShadow::new();
+    shadow.setShadowOffset(NSSize::new(offset, -offset));
+    shadow.setShadowBlurRadius(0.0);
+    shadow.setShadowColor(Some(&PIXEL_SHADOW.color()));
+    shadow
+}
 
 fn shadow_sm() -> Retained<NSShadow> {
+    if active_design_theme().is_arcade() {
+        return pixel_shadow(2.0);
+    }
     let shadow = NSShadow::new();
     // O deslocamento fica no sistema base (não invertido): y negativo é para baixo.
     shadow.setShadowOffset(NSSize::new(0.0, -1.0));
@@ -418,17 +961,28 @@ pub(super) enum Plate {
     Raised,
 }
 
-/// Borda, sombra e contraste aumentado de uma placa; refeito quando a acessibilidade muda.
+/// Borda, sombra e contraste aumentado de uma placa; refeito quando o tema ou acessibilidade muda.
 pub(super) fn style_plate(plate: &NSBox, kind: Plate) {
+    let arcade = active_design_theme().is_arcade();
     let increased = increased_contrast();
-    let bordered = increased || kind == Plate::Raised;
-    plate.setBorderWidth(if bordered { BORDER_WIDTH } else { 0.0 });
+    let bordered = increased || arcade || kind == Plate::Raised;
+    plate.setCornerRadius(radius(RADIUS_MD));
+    plate.setBorderWidth(if bordered { border_width() } else { 0.0 });
     if bordered {
-        plate.setBorderColor(&if increased { TEXT_TERTIARY } else { BORDER }.color());
+        let color = if increased {
+            TEXT_TERTIARY.color()
+        } else if arcade {
+            BORDER_STRONG.border()
+        } else {
+            BORDER.border()
+        };
+        plate.setBorderColor(&color);
     }
     if kind == Plate::Raised {
         plate.setWantsLayer(true);
         plate.setShadow(Some(&shadow_sm()));
+    } else {
+        plate.setShadow(None);
     }
 }
 
@@ -466,35 +1020,42 @@ fn srgb((rgb, alpha): (u32, f64)) -> Retained<NSColor> {
 
 impl Color {
     pub(super) fn with_alpha(self, light: f64, dark: f64) -> Self {
-        tint((self.light.0, light), (self.dark.0, dark))
+        Self {
+            light: self.light.map(|(rgb, _)| (rgb, light)),
+            dark: self.dark.map(|(rgb, _)| (rgb, dark)),
+        }
     }
 
     /// Para bordas e divisórias: com contraste aumentado, a opacidade dobra.
     pub(super) fn border(self) -> Retained<NSColor> {
         if increased_contrast() {
-            self.with_alpha((self.light.1 * 2.0).min(1.0), (self.dark.1 * 2.0).min(1.0))
-                .color()
+            Self {
+                light: self.light.map(|(rgb, a)| (rgb, (a * 2.0).min(1.0))),
+                dark: self.dark.map(|(rgb, a)| (rgb, (a * 2.0).min(1.0))),
+            }
+            .color()
         } else {
             self.color()
         }
     }
 
     pub(super) fn color(self) -> Retained<NSColor> {
-        let light = srgb(self.light);
-        let dark = srgb(self.dark);
+        let lights = self.light.map(srgb);
+        let darks = self.dark.map(srgb);
         let names =
             unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
         let provider = RcBlock::new(move |appearance: NonNull<NSAppearance>| {
             let best_match =
                 unsafe { appearance.as_ref() }.bestMatchFromAppearancesWithNames(&names);
+            let idx = active_design_theme().index();
             let resolved = if best_match.as_deref() == Some(unsafe { NSAppearanceNameDarkAqua }) {
-                &dark
+                &darks[idx]
             } else {
-                &light
+                &lights[idx]
             };
             NonNull::from(&**resolved)
         });
-        // As duas cores ficam retidas pelo bloco, que o NSColor copia.
+        // As cores dos temas ficam retidas pelo bloco, que o NSColor copia.
         unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
     }
 }
@@ -530,6 +1091,45 @@ fn draw_symbol(image: &NSImage, color: Color, x: f64, mid_y: f64) {
     }
 }
 
+/// Desenha um SF Symbol centralizado diretamente no retângulo do botão sem depender do
+/// recorte interno do `NSButtonCell` sem borda (que cortava topo/base de símbolos altos
+/// como `macwindow.on.rectangle`, `books.vertical`, `gearshape` e `arrow.triangle.2.circlepath`).
+fn draw_tinted_symbol(image: &NSImage, tint: &NSColor, container: NSRect, alpha: f64) {
+    let config =
+        NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[tint]));
+    let config = image
+        .symbolConfiguration()
+        .configurationByApplyingConfiguration(&config);
+    let rendered = image.imageWithSymbolConfiguration(&config);
+    let img: &NSImage = rendered.as_deref().unwrap_or(image);
+    let size = img.size();
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return;
+    }
+    let inset = if container.size.width >= 24.0 && container.size.height >= 24.0 {
+        6.0
+    } else {
+        2.0
+    };
+    let max_w = (container.size.width - inset).max(1.0);
+    let max_h = (container.size.height - inset).max(1.0);
+    let scale = (max_w / size.width).min(max_h / size.height).min(1.0);
+    let draw_w = size.width * scale;
+    let draw_h = size.height * scale;
+    let x = (container.mid().x - draw_w / 2.0).round();
+    let y = (container.mid().y - draw_h / 2.0).round();
+    unsafe {
+        img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+            NSRect::new(NSPoint::new(x, y), NSSize::new(draw_w, draw_h)),
+            NSRect::ZERO,
+            NSCompositingOperation::SourceOver,
+            alpha,
+            true,
+            None,
+        );
+    }
+}
+
 fn draw_mark(x: f64, mid_y: f64) {
     if let Some(mark) = symbol("checkmark", "", MARK_SIZE, unsafe { NSFontWeightSemibold }) {
         draw_symbol(&mark, ACCENT_TEXT, x, mid_y);
@@ -543,19 +1143,22 @@ fn draw_pill(rect: NSRect, radius: f64, color: &NSColor) {
 }
 
 /// Placa elevada (`bg-white shadow-sm border`): fundo `surface-raised`, sombra e contorno.
-fn draw_raised(rect: NSRect, radius: f64) {
+fn draw_raised(rect: NSRect, base_radius: f64) {
+    let r = radius(base_radius);
+    let bw = border_width();
     NSGraphicsContext::saveGraphicsState_class();
     shadow_sm().set();
-    draw_pill(rect, radius, &SURFACE_RAISED.color());
+    draw_pill(rect, r, &SURFACE_RAISED.color());
     NSGraphicsContext::restoreGraphicsState_class();
-    draw_border(rect, radius, BORDER_WIDTH, &BORDER_STRONG.border());
+    draw_border(rect, r, bw, &BORDER_STRONG.border());
 }
 
 fn draw_border(rect: NSRect, radius: f64, width: f64, color: &NSColor) {
+    let r = (radius - width / 2.0).max(0.0);
     let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
         NSInsetRect(rect, width / 2.0, width / 2.0),
-        radius - width / 2.0,
-        radius - width / 2.0,
+        r,
+        r,
     );
     path.setLineWidth(width);
     color.setStroke();
@@ -666,8 +1269,12 @@ const DISABLED_OPACITY: f64 = 0.5;
 pub(super) struct ButtonIvars {
     style: Cell<ButtonStyle>,
     attention: Cell<usize>,
-    /// Cor do título, reaplicada quando o título muda.
+    /// Cor do título, reaplicada quando o título ou o tema muda.
     title_color: Cell<Option<Color>>,
+    /// Papel semântico do ícone (recalculado ao vivo a cada drawRect, evitando cache de tema).
+    icon_color: Cell<Option<Color>>,
+    /// Especificação da fonte para alternar SF Pro <-> SF Mono ao trocar de tema.
+    font_spec: Cell<Option<(f64, Weight)>>,
 }
 
 define_class!(
@@ -681,35 +1288,95 @@ define_class!(
         fn draw_rect(&self, dirty: NSRect) {
             let rect = self.bounds();
             let style = self.ivars().style.get();
+            let arcade = active_design_theme().is_arcade();
+            let r = radius(RADIUS_MD);
+            let bw = border_width();
             let selected = style == ButtonStyle::Toggle && self.state() == NSControlStateValueOn;
             let pressed = self.isEnabled() && self.cell().is_some_and(|cell| cell.isHighlighted());
+            let mut content_rect = rect;
             if style == ButtonStyle::Primary {
-                draw_pill(rect, RADIUS_MD, &ACCENT_FILL.color());
-            } else if style == ButtonStyle::Destructive {
-                draw_pill(rect, RADIUS_MD, &DANGER_FILL.color());
-            } else if style == ButtonStyle::Bordered {
-                // A sombra fica dentro dos limites: a placa encolhe 1 pt embaixo.
                 let mut plate = rect;
-                plate.size.height -= BORDER_WIDTH;
-                if self.isFlipped() {
-                    draw_raised(plate, RADIUS_MD);
+                if arcade && !pressed {
+                    plate.size.width = (plate.size.width - 2.0).max(1.0);
+                    plate.size.height = (plate.size.height - 2.0).max(1.0);
+                    if !self.isFlipped() {
+                        plate.origin.y += 2.0;
+                    }
+                    NSGraphicsContext::saveGraphicsState_class();
+                    pixel_shadow(2.0).set();
+                    draw_pill(plate, r, &ACCENT_FILL.color());
+                    NSGraphicsContext::restoreGraphicsState_class();
+                    draw_border(plate, r, bw, &ACCENT_TEXT.color());
+                    content_rect = plate;
                 } else {
-                    plate.origin.y += BORDER_WIDTH;
-                    draw_raised(plate, RADIUS_MD);
+                    draw_pill(plate, r, &ACCENT_FILL.color());
+                    if arcade {
+                        draw_border(plate, r, bw, &ACCENT_TEXT.color());
+                    }
                 }
+            } else if style == ButtonStyle::Destructive {
+                draw_pill(rect, r, &DANGER_FILL.color());
+                if arcade {
+                    draw_border(rect, r, bw, &DANGER_TEXT.color());
+                }
+            } else if style == ButtonStyle::Bordered {
+                // A sombra fica dentro dos limites: a placa encolhe embaixo (e à direita no Arcade).
+                let mut plate = rect;
+                let shrink = if arcade { 2.0 } else { BORDER_WIDTH };
+                plate.size.height = (plate.size.height - shrink).max(1.0);
+                if arcade {
+                    plate.size.width = (plate.size.width - shrink).max(1.0);
+                }
+                if !self.isFlipped() {
+                    plate.origin.y += shrink;
+                }
+                draw_raised(plate, RADIUS_MD);
+                content_rect = plate;
             }
-            if selected || pressed {
-                draw_pill(rect, RADIUS_MD, &PRESSED.color());
+            let icon_only =
+                self.imagePosition() == NSCellImagePosition::ImageOnly && self.image().is_some();
+            if selected && icon_only {
+                draw_pill(rect, r, &ACCENT_SOFT.color());
+                draw_border(
+                    rect,
+                    r,
+                    bw,
+                    &ACCENT.with_alpha(0.55, 0.55).border(),
+                );
+            } else if selected || pressed {
+                draw_pill(rect, r, &PRESSED.color());
+                if selected && arcade {
+                    draw_border(rect, r, bw, &ACCENT.color());
+                }
             } else if self.isEnabled()
                 && matches!(style, ButtonStyle::Toggle | ButtonStyle::Borderless)
                 && NSEvent::pressedMouseButtons() == 0
                 && hovered_point(self).is_some()
             {
-                draw_pill(rect, RADIUS_MD, &HOVER.color());
+                draw_pill(rect, r, &HOVER.color());
             }
-            unsafe { let _: () = msg_send![super(self), drawRect: dirty]; }
-            if selected {
-                draw_mark(rect.origin.x + 6.0, rect.mid().y);
+            if icon_only {
+                if let Some(image) = self.image() {
+                    let tint = if selected {
+                        ACCENT_TEXT.color()
+                    } else if let Some(role) = self.ivars().icon_color.get() {
+                        role.color()
+                    } else {
+                        self.contentTintColor()
+                            .unwrap_or_else(|| TEXT_SECONDARY.color())
+                    };
+                    let alpha = if self.isEnabled() {
+                        1.0
+                    } else {
+                        DISABLED_OPACITY
+                    };
+                    draw_tinted_symbol(&image, &tint, content_rect, alpha);
+                }
+            } else {
+                unsafe { let _: () = msg_send![super(self), drawRect: dirty]; }
+                if selected {
+                    draw_mark(rect.origin.x + 6.0, rect.mid().y);
+                }
             }
             let attention = self.ivars().attention.get();
             if attention > 0 {
@@ -720,10 +1387,11 @@ define_class!(
                     NSPoint::new(rect.max().x - width - SPACE_1, rect.mid().y - BADGE_HEIGHT / 2.0),
                     NSSize::new(width, BADGE_HEIGHT),
                 );
-                draw_pill(badge, radius_full(BADGE_HEIGHT), &DANGER.color());
+                let badge_r = if arcade { 2.0 } else { radius_full(BADGE_HEIGHT) };
+                draw_pill(badge, badge_r, &DANGER.color());
                 text.draw(badge.mid().x - text.size.width / 2.0, badge.mid().y);
             }
-            draw_focus(self, RADIUS_MD);
+            draw_focus(self, r);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -764,6 +1432,7 @@ define_class!(
             if self.ivars().title_color.get().is_some() {
                 self.setAlphaValue(if enabled { 1.0 } else { DISABLED_OPACITY });
             }
+            NSView::setNeedsDisplay(self, true);
         }
     }
 );
@@ -774,6 +1443,8 @@ impl Button {
             style: Cell::new(style),
             attention: Cell::new(0),
             title_color: Cell::new(None),
+            icon_color: Cell::new(None),
+            font_spec: Cell::new(None),
         });
         let button: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         button.setBordered(false);
@@ -794,8 +1465,37 @@ impl Button {
             } else {
                 NSCellImagePosition::ImageLeft
             });
+            NSView::setNeedsDisplay(self, true);
         }
         self.setAccessibilityLabel(Some(&NSString::from_str(label)));
+    }
+
+    pub(super) fn set_icon_color(&self, color: Color) {
+        self.ivars().icon_color.set(Some(color));
+        self.setContentTintColor(Some(&color.color()));
+        NSView::setNeedsDisplay(self, true);
+    }
+
+    pub(super) fn set_themed_font(&self, size: f64, weight: Weight) {
+        self.ivars().font_spec.set(Some((size, weight)));
+        self.setFont(Some(&font(size, weight)));
+        if let Some(color) = self.ivars().title_color.get() {
+            title_color(self, color);
+        }
+        NSView::setNeedsDisplay(self, true);
+    }
+
+    pub(super) fn refresh_theme(&self) {
+        if let Some((size, weight)) = self.ivars().font_spec.get() {
+            self.setFont(Some(&font(size, weight)));
+        }
+        if let Some(color) = self.ivars().title_color.get() {
+            title_color(self, color);
+        }
+        if let Some(color) = self.ivars().icon_color.get() {
+            self.setContentTintColor(Some(&color.color()));
+        }
+        NSView::setNeedsDisplay(self, true);
     }
 
     pub(super) fn set_panel_state(&self, open: bool, attention: usize) {
@@ -813,9 +1513,10 @@ impl Button {
         };
         let description = description.map(|text| NSString::from_str(&text));
         self.setAccessibilityValueDescription(description.as_deref());
-        self.setContentTintColor(Some(
-            &if open { TEXT_PRIMARY } else { TEXT_SECONDARY }.color(),
-        ));
+        self.set_icon_color(if open { TEXT_PRIMARY } else { TEXT_SECONDARY });
+        if self.title().length() > 0 {
+            self.set_title_color(if open { ACCENT_TEXT } else { TEXT_SECONDARY });
+        }
         NSView::setNeedsDisplay(self, true);
     }
 
@@ -827,7 +1528,7 @@ impl Button {
         style: ButtonStyle,
     ) -> Retained<Self> {
         let button = Self::new(mtm, frame, style);
-        button.setFont(Some(&font(TEXT_SM, Weight::Medium)));
+        button.set_themed_font(TEXT_SM, Weight::Medium);
         button.set_title_color(style.title_color());
         button.setTitle(&NSString::from_str(title));
         button
@@ -900,6 +1601,223 @@ pub(super) fn invalidate_controls(view: &NSView) {
     }
 }
 
+/// Checkbox/interruptor customizado e temático (zero azul Aqua da Apple).
+/// Adapta automaticamente cor do acento, cantos, bordas e fonte aos 6 temas.
+pub(super) struct ToggleSwitchIvars {}
+
+define_class!(
+    #[unsafe(super = NSButton)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ToggleSwitchIvars]
+    pub(super) struct ToggleSwitch;
+
+    impl ToggleSwitch {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            let checked = self.state() == NSControlStateValueOn;
+            let arcade = active_design_theme().is_arcade();
+            let hovered = self.isEnabled() && hovered_point(self).is_some();
+            let box_size = 18.0;
+            let box_y = ((bounds.size.height - box_size) / 2.0).round();
+            let box_rect = NSRect::new(NSPoint::new(1.0, box_y), NSSize::new(box_size, box_size));
+            let box_r = if arcade { 2.0 } else { 5.0 };
+            let bw = border_width();
+
+            if checked {
+                if arcade {
+                    NSGraphicsContext::saveGraphicsState_class();
+                    pixel_shadow(1.5).set();
+                    draw_pill(box_rect, box_r, &ACCENT_FILL.color());
+                    NSGraphicsContext::restoreGraphicsState_class();
+                    draw_border(box_rect, box_r, bw, &ACCENT_TEXT.color());
+                } else {
+                    draw_pill(box_rect, box_r, &ACCENT_FILL.color());
+                }
+                if let Some(mark) =
+                    symbol("checkmark", "", 11.0, unsafe { NSFontWeightBold })
+                {
+                    draw_tinted_symbol(&mark, &ON_ACCENT.color(), box_rect, 1.0);
+                }
+            } else {
+                draw_pill(box_rect, box_r, &SURFACE_RAISED.color());
+                if hovered {
+                    draw_pill(box_rect, box_r, &HOVER.color());
+                }
+                let stroke = if hovered {
+                    ACCENT.color()
+                } else {
+                    BORDER_STRONG.border()
+                };
+                draw_border(box_rect, box_r, bw, &stroke);
+            }
+
+            let label_font = font(TEXT_SM, Weight::Medium);
+            let text = Text::new(
+                self.title(),
+                &label_font,
+                if self.isEnabled() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_DISABLED
+                },
+            );
+            text.draw(box_rect.max().x + SPACE_2, bounds.mid().y);
+            draw_focus(self, box_r);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+);
+
+impl ToggleSwitch {
+    pub(super) fn new(
+        mtm: MainThreadMarker,
+        title: &str,
+        frame: NSRect,
+        checked: bool,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ToggleSwitchIvars {});
+        let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        btn.setButtonType(NSButtonType::Switch);
+        btn.setBordered(false);
+        btn.setFocusRingType(NSFocusRingType::None);
+        btn.setTitle(&NSString::from_str(title));
+        btn.setState(if checked {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        add_tracking(&btn, false);
+        btn
+    }
+}
+
+/// Botão tracejado estilo shadcn/21st.dev ("+ Nova conta") no rodapé de cada card de jogo.
+pub(super) struct DashedAddButtonIvars {}
+
+define_class!(
+    #[unsafe(super = NSButton)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DashedAddButtonIvars]
+    pub(super) struct DashedAddButton;
+
+    impl DashedAddButton {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            let arcade = active_design_theme().is_arcade();
+            let hovered = self.isEnabled() && hovered_point(self).is_some();
+            let pressed = self.isEnabled() && self.cell().is_some_and(|c| c.isHighlighted());
+            let r = radius(RADIUS_MD);
+            let bw = if arcade { 1.5 } else { BORDER_WIDTH };
+
+            if pressed {
+                draw_pill(bounds, r, &PRESSED.color());
+            } else if hovered {
+                draw_pill(bounds, r, &HOVER.color());
+            }
+
+            let inset = NSInsetRect(bounds, bw / 2.0 + 0.5, bw / 2.0 + 0.5);
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                inset,
+                (r - bw / 2.0).max(0.0),
+                (r - bw / 2.0).max(0.0),
+            );
+            path.setLineWidth(bw);
+            let pattern: [f64; 2] = if arcade { [4.0, 2.0] } else { [4.0, 3.0] };
+            unsafe {
+                path.setLineDash_count_phase(pattern.as_ptr(), 2, 0.0);
+            }
+            let stroke = if hovered {
+                ACCENT.color()
+            } else {
+                BORDER_STRONG.border()
+            };
+            stroke.setStroke();
+            path.stroke();
+
+            // Mini caixa do ícone "+" à esquerda
+            let icon_box_size = 18.0;
+            let icon_box = NSRect::new(
+                NSPoint::new(
+                    bounds.origin.x + SPACE_2,
+                    ((bounds.size.height - icon_box_size) / 2.0).round(),
+                ),
+                NSSize::new(icon_box_size, icon_box_size),
+            );
+            let icon_r = if arcade { 2.0 } else { 4.0 };
+            draw_pill(icon_box, icon_r, &MUTED.color());
+            let icon_tint = if hovered {
+                ACCENT_TEXT.color()
+            } else {
+                TEXT_SECONDARY.color()
+            };
+            if let Some(plus) = symbol("plus", "", 10.0, unsafe { NSFontWeightSemibold }) {
+                draw_tinted_symbol(&plus, &icon_tint, icon_box, 1.0);
+            }
+
+            let label_font = font(TEXT_XS, Weight::Medium);
+            let text = Text::new(
+                self.title(),
+                &label_font,
+                if hovered {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            text.draw(icon_box.max().x + SPACE_2, bounds.mid().y);
+            draw_focus(self, r);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+);
+
+impl DashedAddButton {
+    pub(super) fn new(mtm: MainThreadMarker, title: &str, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DashedAddButtonIvars {});
+        let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        btn.setBordered(false);
+        btn.setFocusRingType(NSFocusRingType::None);
+        btn.setTitle(&NSString::from_str(title));
+        add_tracking(&btn, false);
+        btn
+    }
+}
+
+/// Força redesenho e re-aplicação de tema em todas as views nativas (exceto WKWebView).
+pub(super) fn invalidate_subtree(view: &NSView) {
+    if view.downcast_ref::<WKWebView>().is_some() {
+        return;
+    }
+    if let Some(button) = view.downcast_ref::<Button>() {
+        button.refresh_theme();
+    } else {
+        view.setNeedsDisplay(true);
+    }
+    for subview in view.subviews().to_vec() {
+        invalidate_subtree(&subview);
+    }
+}
+
 pub(super) struct ModeIvars {
     compact: Cell<bool>,
     tracking_click: Cell<bool>,
@@ -915,7 +1833,12 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let track = self.bounds();
-            draw_pill(track, RADIUS_LG, &MUTED.color());
+            let track_r = radius(RADIUS_LG);
+            let seg_r = radius(RADIUS_MD);
+            draw_pill(track, track_r, &MUTED.color());
+            if active_design_theme().is_arcade() {
+                draw_border(track, track_r, BORDER_WIDTH, &BORDER.border());
+            }
             let segment_w = (track.size.width - 2.0 * SEGMENT_PADDING - SEGMENT_GAP) / 2.0;
             let hovered = hovered_point(self);
             let pressed = self.ivars().tracking_click.get();
@@ -932,9 +1855,9 @@ define_class!(
                 }
                 if enabled && hovered.is_some_and(|point| NSPointInRect(point, rect)) {
                     if pressed {
-                        draw_pill(rect, RADIUS_MD, &PRESSED.color());
+                        draw_pill(rect, seg_r, &PRESSED.color());
                     } else if !selected && NSEvent::pressedMouseButtons() == 0 {
-                        draw_pill(rect, RADIUS_MD, &HOVER.color());
+                        draw_pill(rect, seg_r, &HOVER.color());
                     }
                 }
                 let color = if !enabled { TEXT_DISABLED } else if selected { TEXT_PRIMARY } else { TEXT_SECONDARY };
@@ -955,7 +1878,7 @@ define_class!(
                     text.draw(x + mark_slot + icon_w + SPACE_1, rect.mid().y);
                 }
             }
-            draw_focus(self, RADIUS_LG);
+            draw_focus(self, track_r);
         }
 
         #[unsafe(method(keyDown:))]
@@ -1116,14 +2039,21 @@ mod tests {
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
-    /// Resolve uma pilha de camadas (a primeira opaca) numa aparência.
-    fn stack(layers: &[Color], dark: bool) -> [f64; 3] {
+    /// Resolve uma pilha de camadas (a primeira opaca) numa aparência e tema de design.
+    fn stack(layers: &[Color], theme_idx: usize, dark: bool) -> [f64; 3] {
         layers.iter().fold([0.0; 3], |base, color| {
-            over(if dark { color.dark } else { color.light }, base)
+            over(
+                if dark {
+                    color.dark[theme_idx]
+                } else {
+                    color.light[theme_idx]
+                },
+                base,
+            )
         })
     }
 
-    /// WCAG 2.x: texto ≥ 4,5:1; ícones e indicadores ≥ 3:1 (#273 § 3), claro e escuro.
+    /// WCAG 2.x: texto ≥ 4,5:1; ícones e indicadores ≥ 3:1 (#273 § 3), nos 3 temas (claro e escuro).
     #[test]
     fn roles_meet_wcag_contrast_in_both_appearances() {
         let surfaces: [&[Color]; 6] = [
@@ -1183,16 +2113,21 @@ mod tests {
         pairs.push(("contador de atenção", ON_DANGER, vec![DANGER], 4.5));
 
         let mut failures = Vec::new();
-        for dark in [false, true] {
-            for (name, fg, bg, min) in &pairs {
-                let back = stack(bg, dark);
-                let value = ratio(over(if dark { fg.dark } else { fg.light }, back), back);
-                if value < *min {
-                    failures.push(format!(
-                        "{name} {} sobre {:?}: {value:.2} < {min}",
-                        if dark { "escuro" } else { "claro" },
-                        back.map(|c| (c * 255.0).round() as u8),
-                    ));
+        for design_theme in DesignTheme::ALL {
+            let idx = design_theme.index();
+            for dark in [false, true] {
+                for (name, fg, bg, min) in &pairs {
+                    let back = stack(bg, idx, dark);
+                    let fg_pair = if dark { fg.dark[idx] } else { fg.light[idx] };
+                    let value = ratio(over(fg_pair, back), back);
+                    if value < *min {
+                        failures.push(format!(
+                            "[{}] {name} {} sobre {:?}: {value:.2} < {min}",
+                            design_theme.as_str(),
+                            if dark { "escuro" } else { "claro" },
+                            back.map(|c| (c * 255.0).round() as u8),
+                        ));
+                    }
                 }
             }
         }

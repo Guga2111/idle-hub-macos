@@ -280,7 +280,7 @@ mod tests {
         let published = PublishedCatalog::embedded().expect("catálogo embutido deve ser válido");
         let catalog = published.catalog();
         let ids: Vec<&str> = catalog.games.iter().map(|g| g.id.as_str()).collect();
-        assert_eq!(ids, ["evolve-idle", "trimps", "foliary"]);
+        assert_eq!(ids, ["evolve-idle", "trimps", "foliary", "pokeafk"]);
         for game in &catalog.games {
             assert!(game.url.starts_with("https://"));
         }

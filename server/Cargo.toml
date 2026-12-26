@@ -2,6 +2,8 @@
 name = "idle-hub-server"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Guga2111/idle-hub-macos"
 description = "Serviço web do Idle Hub (Axum + PostgreSQL): cadastro, login, sessões web e recuperação de conta sem e-mail."
 
 [dependencies]
