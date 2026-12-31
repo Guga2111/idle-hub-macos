@@ -884,6 +884,7 @@ pub struct LiveHuntStatus {
 struct ActiveHuntTrack {
     account_id: Uuid,
     hunt_name: String,
+    pokemon_build: Option<String>,
     started_at: i64,
     last_seen_at: i64,
     xp_rate_sum: f64,
@@ -898,7 +899,12 @@ struct ActiveHuntTrack {
 }
 
 impl ActiveHuntTrack {
-    fn new(account_id: Uuid, hunt: &CurrentHuntSnapshot, now: i64) -> Self {
+    fn new(
+        account_id: Uuid,
+        hunt: &CurrentHuntSnapshot,
+        pokemon_build: Option<String>,
+        now: i64,
+    ) -> Self {
         let started = hunt
             .started_at
             .filter(|&s| s > 0 && s <= now)
@@ -906,6 +912,7 @@ impl ActiveHuntTrack {
         let mut track = Self {
             account_id,
             hunt_name: hunt.hunt_name.trim().to_string(),
+            pokemon_build,
             started_at: started,
             last_seen_at: now,
             xp_rate_sum: 0.0,
@@ -983,7 +990,7 @@ impl ActiveHuntTrack {
             xp_per_hour_real: xp_h.round(),
             model_xp_per_hour: model_xp_per_hour.map(|v| v.round()),
             notes: Some("Promovida automaticamente de Caçando agora (≥ 5 min).".to_string()),
-            pokemon_build: None,
+            pokemon_build: self.pokemon_build.clone(),
             pokemon_xp: None,
             started_at: self.started_at,
             ended_at: self.last_seen_at,
@@ -1023,7 +1030,7 @@ impl LiveHuntTracker {
     ///
     /// Quando uma sessão contínua atinge ≥ 5 minutos (`>= 300 s`), retorna um `FarmSession`
     /// (`source = Auto`) pronto para ser persistido em `pokeafk_farm_sessions` e alimentar
-    /// imediatamente a coluna **Medido** na aba Hunts.
+    /// imediatamente a coluna **Medido** na aba Hunts (atribuído ao Pokémon líder quando conhecido).
     pub fn on_hunt_update(
         &mut self,
         account_id: Uuid,
@@ -1031,14 +1038,37 @@ impl LiveHuntTracker {
         now: i64,
         model_xp_per_hour: Option<f64>,
     ) -> Option<FarmSession> {
+        self.on_hunt_update_with_build(account_id, hunt, now, model_xp_per_hour, None)
+    }
+
+    pub fn on_hunt_update_with_build(
+        &mut self,
+        account_id: Uuid,
+        hunt: &CurrentHuntSnapshot,
+        now: i64,
+        model_xp_per_hour: Option<f64>,
+        pokemon_build: Option<String>,
+    ) -> Option<FarmSession> {
         let hunt_name = hunt.hunt_name.trim();
         if hunt_name.is_empty() {
             return None;
         }
+        let clean_build = pokemon_build
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let switched = self.active_by_account.get(&account_id).is_some_and(|prev| {
-            !prev.hunt_name.eq_ignore_ascii_case(hunt_name)
-                || now - prev.last_seen_at > HUNT_IDLE_GAP_SECS
+            let hunt_changed = !prev.hunt_name.eq_ignore_ascii_case(hunt_name);
+            let gap_exceeded = now - prev.last_seen_at > HUNT_IDLE_GAP_SECS;
+            let species_changed = match (&prev.pokemon_build, &clean_build) {
+                (Some(a), Some(b)) => {
+                    let sp_a = a.split('·').next().unwrap_or(a).trim();
+                    let sp_b = b.split('·').next().unwrap_or(b).trim();
+                    !sp_a.eq_ignore_ascii_case(sp_b)
+                }
+                _ => false,
+            };
+            hunt_changed || gap_exceeded || species_changed
         });
 
         let mut promoted_session = None;
@@ -1051,7 +1081,10 @@ impl LiveHuntTracker {
         let entry = self
             .active_by_account
             .entry(account_id)
-            .or_insert_with(|| ActiveHuntTrack::new(account_id, hunt, now));
+            .or_insert_with(|| ActiveHuntTrack::new(account_id, hunt, clean_build.clone(), now));
+        if let Some(b) = clean_build {
+            entry.pokemon_build = Some(b);
+        }
         entry.record_sample(hunt, now);
 
         if entry.elapsed_secs() >= AUTO_PROMOTE_MIN_SECS {

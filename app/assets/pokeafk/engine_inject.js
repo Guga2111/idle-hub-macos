@@ -181,8 +181,22 @@
     };
   }
 
+  var LIVE_AREA_SHAPES = { cone: 1, circle: 1, area: 1, beam: 1 };
+  var LIVE_BLOWS = {
+    EFFECT_MULTI_HIT: 3,
+    EFFECT_DOUBLE_HIT: 2,
+    EFFECT_TWINEEDLE: 2,
+    EFFECT_TRIPLE_KICK: 3
+  };
+  var LIVE_HIGH_CRIT = {
+    EFFECT_HIGH_CRITICAL: 1,
+    EFFECT_RAZOR_WIND: 1,
+    EFFECT_SKY_ATTACK: 1,
+    EFFECT_BLAZE_KICK: 1,
+    EFFECT_POISON_TAIL: 1
+  };
+
   function extractLiveMovesPatch(movesMap, combatMovesMap) {
-    var AREA_SHAPES = { cone: 1, circle: 1, area: 1, beam: 1 };
     var out = [];
     if (!movesMap) return out;
     var keys = Object.keys(movesMap);
@@ -192,21 +206,25 @@
       if (!mv || (!mv.name && !mv.key)) continue;
       var cm = combatMovesMap && combatMovesMap[String(mid)];
       var cd = cm && typeof cm.cd === "number" ? cm.cd : 1.5;
-      var isAoe = !!(cm && AREA_SHAPES[cm.shape]);
+      var isAoe = !!(cm && LIVE_AREA_SHAPES[cm.shape]);
+      var dodge = !!(cm && cm.dodge);
       out.push({
         name: String(mv.name || mv.key),
         move_type: String(mv.type || "normal").toLowerCase(),
         power: Math.round(mv.power || 0),
         category: inferMoveCategory(mv),
         cooldown_secs: Math.round(cd * 100) / 100,
-        is_aoe: isAoe
+        is_aoe: isAoe,
+        accuracy: typeof mv.accuracy === "number" ? mv.accuracy : 100,
+        dodge: dodge,
+        high_crit: !!LIVE_HIGH_CRIT[mv.effect],
+        multi_hit: LIVE_BLOWS[mv.effect] || 1
       });
     }
     return out;
   }
 
   function extractLiveSpeciesPatch(speciesMap, movesMap, combatMovesMap) {
-    var AREA_SHAPES = { cone: 1, circle: 1, area: 1, beam: 1 };
     var out = [];
     var keys = Object.keys(speciesMap);
     for (var i = 0; i < keys.length; i++) {
@@ -214,30 +232,44 @@
       if (!sp || !sp.id || !sp.name || !sp.base) continue;
       if (sp.id < 1 || sp.id > 493) continue;
       var types = Array.isArray(sp.types) ? sp.types : ["normal"];
-      var seenMoves = {};
-      var collected = [];
+      var earliestLv = {};
       var learn = Array.isArray(sp.learnset) ? sp.learnset : [];
       for (var j = 0; j < learn.length; j++) {
+        var mlv = Array.isArray(learn[j]) ? (learn[j][0] || 1) : 1;
         var mid = Array.isArray(learn[j]) ? learn[j][1] : learn[j];
-        if (seenMoves[mid]) continue;
-        seenMoves[mid] = 1;
         var mv = movesMap && movesMap[String(mid)];
-        if (!mv || !(mv.power > 0)) continue;
-        var cm = combatMovesMap && combatMovesMap[String(mid)];
+        if (!mv || !(mv.power > 1)) continue;
+        if (earliestLv[mid] === undefined || mlv < earliestLv[mid]) {
+          earliestLv[mid] = mlv;
+        }
+      }
+      var collected = [];
+      var moveIds = Object.keys(earliestLv);
+      for (var k = 0; k < moveIds.length; k++) {
+        var idStr = moveIds[k];
+        var mvDef = movesMap && movesMap[idStr];
+        if (!mvDef || !(mvDef.power > 1)) continue;
+        var cm = combatMovesMap && combatMovesMap[idStr];
         var cd = cm && typeof cm.cd === "number" ? cm.cd : 1.5;
-        var isAoe = !!(cm && AREA_SHAPES[cm.shape]);
+        var isAoe = !!(cm && LIVE_AREA_SHAPES[cm.shape]);
+        var dodge = !!(cm && cm.dodge);
         collected.push({
-          name: String(mv.name || mv.key || "Move"),
-          move_type: String(mv.type || types[0] || "normal").toLowerCase(),
-          power: Math.round(mv.power),
-          category: inferMoveCategory(mv),
+          name: String(mvDef.name || mvDef.key || "Move"),
+          move_type: String(mvDef.type || types[0] || "normal").toLowerCase(),
+          power: Math.round(mvDef.power),
+          category: inferMoveCategory(mvDef),
           cooldown_secs: Math.round(cd * 100) / 100,
-          is_aoe: isAoe
+          is_aoe: isAoe,
+          accuracy: typeof mvDef.accuracy === "number" ? mvDef.accuracy : 100,
+          dodge: dodge,
+          high_crit: !!LIVE_HIGH_CRIT[mvDef.effect],
+          multi_hit: LIVE_BLOWS[mvDef.effect] || 1,
+          learn_level: earliestLv[idStr]
         });
       }
       collected.sort(function (a, b) {
-        var sa = a.power * (a.is_aoe ? 1.25 : 1) / Math.max(0.7, a.cooldown_secs);
-        var sb = b.power * (b.is_aoe ? 1.25 : 1) / Math.max(0.7, b.cooldown_secs);
+        var sa = a.power * (a.is_aoe ? 1.35 : 1) / Math.max(0.7, a.cooldown_secs);
+        var sb = b.power * (b.is_aoe ? 1.35 : 1) / Math.max(0.7, b.cooldown_secs);
         return sb - sa;
       });
       var isFinal = !Array.isArray(sp.evolutions) || sp.evolutions.length === 0;
@@ -253,8 +285,9 @@
         spd: sp.base.spd || 50,
         spe: sp.base.spe || 50,
         exp_yield: sp.expYield || 64,
+        growth_rate: sp.growthRate || "medium_fast",
         is_fully_evolved: isFinal,
-        moves: collected.slice(0, 6)
+        moves: collected
       });
     }
     return out;
@@ -267,7 +300,7 @@
     if (Array.isArray(atlasObj.regions)) {
       for (var ri = 0; ri < atlasObj.regions.length; ri++) {
         var reg = atlasObj.regions[ri];
-        if (!reg || !reg.id) continue;
+        if (!reg || !reg.id || reg.id === "castelo") continue;
         regionNames[reg.id] = reg.name || reg.id;
         regionsOut.push({ id: String(reg.id), name: String(reg.name || reg.id) });
       }
@@ -285,6 +318,7 @@
       var h = atlasObj.hunts[i];
       if (!h || !h.id || !h.name || !Array.isArray(h.slots) || h.slots.length === 0) continue;
       var regionId = String(h.region || "kanto");
+      if (regionId === "castelo") continue;
       var regionName = regionNames[regionId] || regionId;
       var mainDex = h.main || (h.slots[0] && h.slots[0].dex) || 1;
       var mainSp = speciesMap && speciesMap[String(mainDex)];
@@ -329,6 +363,7 @@
           ? bulkOverrides[h.id]
           : (oTune && typeof oTune.bulk === "number" ? oTune.bulk : 1.0));
       var xpMult = (jOv && typeof jOv.xp === "number") ? jOv.xp : 1.0;
+      var dmgMult = (oTune && typeof oTune.dmg === "number") ? oTune.dmg : 1.0;
       var badgesReq = typeof h.badge === "number" ? h.badge : (typeof h.badges === "number" ? h.badges : 0);
       var trainerReq = (h.req && typeof h.req.level === "number")
         ? h.req.level
@@ -351,6 +386,7 @@
         rod: h.rod ? String(h.rod) : null,
         bulk_mult: bulkMult,
         xp_mult: xpMult,
+        dmg_mult: dmgMult,
         slots: slotsOut
       });
     }

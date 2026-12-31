@@ -2142,6 +2142,7 @@ impl AppDelegate {
                 .color(),
                 RADIUS_SM,
             );
+            theme::style_keycap(&keycap, selected);
             decorative(&keycap);
             doc.addSubview(&keycap);
             let keycap_label = make_label_with(
@@ -2320,7 +2321,7 @@ impl AppDelegate {
         if account.is_active {
             add(
                 &menu,
-                "⚡ Otimizar RAM (recarregar aba)",
+                "Otimizar RAM (recarregar aba)",
                 sel!(optimizeAccountRamFromSidebar:),
                 acc_idx,
             );
@@ -2424,6 +2425,7 @@ impl AppDelegate {
         }
         custom_item.setSubmenu(Some(&custom_sub));
         menu.addItem(&custom_item);
+        menu.addItem(&self.extensions_submenu(mtm, account.id, acc_idx));
 
         add(
             &menu,
@@ -2490,7 +2492,7 @@ impl AppDelegate {
             sel!(refreshGroupFromCardMenu:),
         );
         add(
-            "⚡ Otimizar RAM deste jogo",
+            "Otimizar RAM deste jogo",
             sel!(optimizeGroupRamFromCardMenu:),
         );
         add("Abrir em Grade 2×2", sel!(openGroupInGridFromCardMenu:));
@@ -3000,6 +3002,7 @@ impl AppDelegate {
             .set_panel_state(self.is_hunt_monitor_open(), 0);
 
         let available_update = self.visible_update_info();
+        let local_build = self.ivars().update_state.borrow().local_build.clone();
         let was_hidden = tb.update_button.isHidden();
         match available_update {
             Some(info) => {
@@ -3009,9 +3012,16 @@ impl AppDelegate {
                 )));
                 tb.update_button
                     .setToolTip(Some(&NSString::from_str(&format!(
-                        "Nova versão v{} disponível — clique para ver notas e baixar .dmg",
+                        "Nova versão v{} disponível — clique para ver notas e instalar",
                         info.version
                     ))));
+                tb.update_button.setHidden(false);
+            }
+            None if local_build.is_some() => {
+                tb.update_button.setTitle(ns_string!("Atualizar build"));
+                tb.update_button.setToolTip(Some(ns_string!(
+                    "Novo build local pronto em dist/Idle Hub.app — clique para instalar e reiniciar"
+                )));
                 tb.update_button.setHidden(false);
             }
             None => {

@@ -346,7 +346,7 @@
       '</h2><p class="card-subtitle">' +
       escapeHtml(subtitle) +
       '</p></div><span class="badge badge-neutral">Carregando</span></div>' +
-      '<ul style="margin:6px 0 12px 18px;padding:0;color:var(--text-secondary);font-size:12px;">' +
+      '<ul class="feature-list">' +
       itemsHtml +
       "</ul>" +
       '<div class="notice notice-info">' +
@@ -675,7 +675,7 @@
     if (tbody) {
       if (!filtered.length) {
         tbody.innerHTML =
-          '<tr><td colspan="9" style="text-align:center;color:var(--text-secondary);padding:18px;">Nenhum encontro registrado para o filtro atual.</td></tr>';
+          '<tr><td colspan="9" class="cell-center">Nenhum encontro registrado para o filtro atual.</td></tr>';
       } else {
         tbody.innerHTML = filtered
           .slice(0, 300)
@@ -910,7 +910,7 @@
                 hParts.push(formatNumber(Math.round(ts.current_hunt.kills_per_hour)) + " abates/h");
               }
               huntHtml =
-                '<div style="margin-top:6px;"><span class="badge badge-accent">Caçando agora: ' +
+                '<div class="mt-sm"><span class="badge badge-accent">Caçando agora: ' +
                 escapeHtml(hParts.join(" · ")) +
                 "</span></div>";
             }
@@ -948,12 +948,12 @@
             }
 
             return (
-              '<div class="item-row" style="display:block;">' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<div class="item-row diag-item-row">' +
+              '<div class="row-between">' +
               '<div class="item-title">' + escapeHtml(acc.account_name) + ' <span class="badge badge-capture">Conectada</span></div>' +
               '<button class="btn btn-secondary btn-sm" type="button" data-focus-account="' + escapeHtml(acc.id) + '">Focar conta</button>' +
               "</div>" +
-              '<div class="item-meta" style="margin-top:4px;">' + escapeHtml(meta.join(" · ")) + "</div>" +
+              '<div class="item-meta mt-xs">' + escapeHtml(meta.join(" · ")) + "</div>" +
               huntHtml +
               partyHtml +
               "</div>"
@@ -994,7 +994,7 @@
             return (
               '<details class="packet-card">' +
               '<summary class="packet-summary">' +
-              '<span style="display:flex;align-items:center;gap:6px;min-width:0;">' +
+              '<span class="row-inline">' +
               '<span class="badge badge-accent">' + escapeHtml(s.transport.toUpperCase()) + "</span>" +
               "<strong>" + escapeHtml(s.event_name) + "</strong>" +
               '<span class="muted-label">· ' + escapeHtml(accountName(s.account_id)) + "</span>" +

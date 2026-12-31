@@ -42,9 +42,10 @@ use crate::game_modules::pokeafk::bridge::{
 };
 use crate::game_modules::pokeafk::engine::{
     available_passes, available_regions, compare_all_trainer_pokemon, compare_two_pokemon,
-    estimate_model_xp_for_hunt, generate_tier_list_v2, perfect_moveset_for_species_name,
-    simulate_hunts, verify_reference_case, BadgesByRegion, HuntFilters, HuntSimRequest, IvSet,
-    PokemonSimSpec, RiskLevel, TierListMode, TierListPreset, TierListRequest,
+    compute_calc_rankings, estimate_model_xp_for_hunt, generate_tier_list_v2,
+    perfect_moveset_for_species_name, scale_region_level, simulate_hunts,
+    simulate_route_comparison, verify_reference_case, BadgesByRegion, HuntFilters, HuntSimRequest,
+    IvSet, PokemonSimSpec, RiskLevel, TierListMode, TierListPreset, TierListRequest,
 };
 use crate::game_modules::pokeafk::models::{
     export_encounters_csv, EncounterFilter, EncounterKind, FarmSession, FarmSessionSource,
@@ -607,6 +608,23 @@ impl AppDelegate {
             })
             .collect();
 
+        let hunts_index: Vec<Value> =
+            crate::game_modules::pokeafk::species_catalog::active_real_hunts()
+                .into_iter()
+                .map(|h| {
+                    let s_min = scale_region_level(&h.region_id, h.min_lv);
+                    let s_max = scale_region_level(&h.region_id, h.max_lv);
+                    let avg_lv = ((u32::from(s_min) + u32::from(s_max)) / 2).max(1);
+                    json!({
+                        "id": h.id,
+                        "name": h.name,
+                        "region": h.region,
+                        "enemy_species": h.enemy_species,
+                        "level": avg_lv,
+                    })
+                })
+                .collect();
+
         Some(json!({
             "dock_mode": dock_mode.as_str(),
             "diagnostic_enabled": diagnostic_enabled,
@@ -628,6 +646,7 @@ impl AppDelegate {
             "catalog_meta": {
                 "species": species_list,
                 "moves": all_known_move_names(),
+                "hunts_index": hunts_index,
                 "natures": natures_list,
                 "types": types_list,
                 "regions": available_regions(),
@@ -808,10 +827,10 @@ impl AppDelegate {
                         .as_ref()
                         .filter(|_| update.current_hunt.is_some())
                     {
-                        let lead_spec = merged
-                            .party
-                            .first()
-                            .map(|p| PokemonSimSpec::from_snapshot(p, merged.vip_active));
+                        let lead_mon = merged.party.first();
+                        let lead_spec =
+                            lead_mon.map(|p| PokemonSimSpec::from_snapshot(p, merged.vip_active));
+                        let lead_build = lead_mon.map(|p| format!("{} · Lv{}", p.species, p.level));
                         let model_xp =
                             estimate_model_xp_for_hunt(&hunt.hunt_name, lead_spec.as_ref());
                         let promoted = self
@@ -819,7 +838,7 @@ impl AppDelegate {
                             .pokeafk_state
                             .borrow_mut()
                             .live_hunt_tracker
-                            .on_hunt_update(account_id, hunt, now, model_xp);
+                            .on_hunt_update_with_build(account_id, hunt, now, model_xp, lead_build);
                         if let Some(session) = promoted {
                             if ctx
                                 .hub
@@ -1367,8 +1386,14 @@ impl AppDelegate {
             "hunts_compare_all" => {
                 self.handle_ui_hunts_compare_all(&payload);
             }
+            "hunts_simulate_route" => {
+                self.handle_ui_hunts_simulate_route(&payload);
+            }
             "calc_compare" => {
                 self.handle_ui_calc_compare(&payload);
+            }
+            "calc_pokemon_rankings" => {
+                self.handle_ui_calc_pokemon_rankings(&payload);
             }
             "farm_xp_parse_analyzer" => {
                 self.handle_ui_farm_xp_parse_analyzer(&payload);
@@ -1458,24 +1483,30 @@ impl AppDelegate {
             .and_then(Value::as_str)
             .and_then(|s| Uuid::parse_str(s).ok());
 
-        let (trainers, measured) = {
+        let trainers_with_measured = {
             let guard = self.ivars().context.borrow();
             let Some(ctx) = guard.as_ref() else {
                 return;
             };
             let st = ctx.hub.storage();
             let states = st.list_pokeafk_trainer_states().unwrap_or_default();
-            let meas = st.measured_xp_by_hunt(account_filter).unwrap_or_default();
-            (states, meas)
+            let mut out = Vec::new();
+            for trainer in states {
+                if let Some(filter_id) = account_filter {
+                    if trainer.account_id != filter_id {
+                        continue;
+                    }
+                }
+                let meas = st
+                    .measured_xp_by_hunt(Some(trainer.account_id))
+                    .unwrap_or_default();
+                out.push((trainer, meas));
+            }
+            out
         };
 
         let mut rows: Vec<Value> = Vec::new();
-        for trainer in trainers {
-            if let Some(filter_id) = account_filter {
-                if trainer.account_id != filter_id {
-                    continue;
-                }
-            }
+        for (trainer, measured) in trainers_with_measured {
             for item in compare_all_trainer_pokemon(&trainer, &filters, &measured) {
                 if let Ok(mut v) = serde_json::to_value(&item) {
                     if let Some(obj) = v.as_object_mut() {
@@ -1499,18 +1530,72 @@ impl AppDelegate {
         self.push_pokeafk_action_result("hunts_compare_all", &json!({ "rows": rows }));
     }
 
+    fn handle_ui_hunts_simulate_route(&self, payload: &Value) {
+        let hunt_id = payload.get("hunt_id").and_then(Value::as_str).unwrap_or("");
+        let spec = parse_pokemon_spec_from_json(payload.get("pokemon").unwrap_or(&Value::Null));
+        let filters = parse_hunt_filters_from_json(payload.get("filters").unwrap_or(&Value::Null));
+        let account_filter = payload
+            .get("account_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let (trainers, measured) = {
+            let guard = self.ivars().context.borrow();
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let st = ctx.hub.storage();
+            let states = st.list_pokeafk_trainer_states().unwrap_or_default();
+            let meas = st.measured_xp_by_hunt(account_filter).unwrap_or_default();
+            (states, meas)
+        };
+        let mut owned_refs: Vec<(&crate::game_modules::pokeafk::models::PokemonSnapshot, bool)> =
+            Vec::new();
+        for tr in &trainers {
+            if let Some(fid) = account_filter {
+                if tr.account_id != fid {
+                    continue;
+                }
+            }
+            for p in tr.party.iter().chain(tr.pc.iter()) {
+                owned_refs.push((p, tr.vip_active));
+            }
+        }
+        let resp = simulate_route_comparison(hunt_id, &spec, &owned_refs, &filters, &measured);
+        if let Ok(val) = serde_json::to_value(&resp) {
+            self.push_pokeafk_action_result("hunts_simulate_route", &val);
+        }
+    }
+
+    fn handle_ui_calc_pokemon_rankings(&self, payload: &Value) {
+        let species = payload
+            .get("species")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Tyranitar");
+        let preset_raw = payload
+            .get("preset")
+            .and_then(Value::as_str)
+            .unwrap_or("lv450_sinnoh");
+        let preset = TierListPreset::parse(preset_raw);
+        let bonus = payload
+            .get("xp_bonus_mult")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.1)
+            .unwrap_or(1.0);
+        let resp = compute_calc_rankings(species, preset, bonus);
+        if let Ok(val) = serde_json::to_value(&resp) {
+            self.push_pokeafk_action_result("calc_pokemon_rankings", &val);
+        }
+    }
+
     fn handle_ui_calc_compare(&self, payload: &Value) {
         let left = parse_pokemon_spec_from_json(payload.get("left").unwrap_or(&Value::Null));
         let right = parse_pokemon_spec_from_json(payload.get("right").unwrap_or(&Value::Null));
         let filters = parse_hunt_filters_from_json(payload.get("filters").unwrap_or(&Value::Null));
-        let measured = {
-            let guard = self.ivars().context.borrow();
-            guard
-                .as_ref()
-                .and_then(|ctx| ctx.hub.storage().measured_xp_by_hunt(None).ok())
-                .unwrap_or_default()
-        };
-        let result = compare_two_pokemon(&left, &right, &filters, &measured);
+        // Comparação A × B avalia o desempenho teórico dos dois Pokémon sem distorção
+        // por sessões medidas gravadas com outros Pokémon/contas.
+        let result = compare_two_pokemon(&left, &right, &filters, &HashMap::new());
         if let Ok(val) = serde_json::to_value(&result) {
             self.push_pokeafk_action_result("calc_compare", &val);
         }
@@ -2148,6 +2233,11 @@ fn parse_pokemon_spec_from_json(val: &Value) -> PokemonSimSpec {
                         category,
                         cooldown_secs,
                         is_aoe,
+                        accuracy: 100,
+                        dodge: is_aoe,
+                        high_crit: false,
+                        multi_hit: 1,
+                        learn_level: 1,
                     })
                 })
                 .collect()
@@ -2179,6 +2269,19 @@ fn parse_pokemon_spec_from_json(val: &Value) -> PokemonSimSpec {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let trainer_level = val
+        .get("trainer_level")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 2000) as u16);
+    let exp_share_active = val
+        .get("exp_share_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exp_share_party_count = val
+        .get("exp_share_party_count")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 6) as u8)
+        .unwrap_or(1);
 
     PokemonSimSpec {
         species,
@@ -2192,6 +2295,9 @@ fn parse_pokemon_spec_from_json(val: &Value) -> PokemonSimSpec {
         target_level,
         is_shiny,
         label,
+        trainer_level,
+        exp_share_active,
+        exp_share_party_count,
     }
 }
 

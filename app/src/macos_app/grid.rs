@@ -550,14 +550,7 @@ impl AppDelegate {
         tile.keycap_label.setStringValue(&NSString::from_str(
             info.shortcut.as_deref().unwrap_or_default(),
         ));
-        tile.keycap.setFillColor(
-            &if info.selected {
-                theme::ACCENT_SOFT
-            } else {
-                theme::MUTED
-            }
-            .color(),
-        );
+        theme::style_keycap(&tile.keycap, info.selected);
         tile.keycap_label.setTextColor(Some(
             &if info.selected {
                 theme::ACCENT_TEXT
@@ -772,7 +765,7 @@ pub(super) fn round_game_corners(webview: &NSView, in_tile: bool) {
     let Some(layer) = webview.layer() else {
         return;
     };
-    let radius = theme::GRID_TILE_RADIUS - theme::GRID_TILE_BORDER_INSET;
+    let radius = (theme::radius(theme::GRID_TILE_RADIUS) - theme::GRID_TILE_BORDER_INSET).max(0.0);
     // Os cantos de baixo, na orientação em que a camada é desenhada.
     let bottom = if layer.contentsAreFlipped() {
         CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner

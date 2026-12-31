@@ -495,6 +495,15 @@ pub struct FarmSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredBuildStats {
+    pub pokemon_build: String,
+    pub session_count: usize,
+    pub avg_xp_per_hour_real: f64,
+    pub avg_kills_per_hour: f64,
+    pub last_recorded_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeasuredHuntStats {
     pub hunt_name: String,
     pub session_count: usize,
@@ -506,6 +515,10 @@ pub struct MeasuredHuntStats {
     pub avg_kills_per_hour: f64,
     pub faint_rate_per_hour: f64,
     pub last_recorded_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_build: Vec<MeasuredBuildStats>,
+    #[serde(default)]
+    pub unattributed_sessions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

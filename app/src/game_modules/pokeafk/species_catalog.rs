@@ -18,6 +18,26 @@ pub enum MoveCategory {
     Special,
 }
 
+fn default_move_accuracy() -> u8 {
+    100
+}
+
+fn default_move_multi_hit() -> u8 {
+    1
+}
+
+fn default_move_learn_level() -> u16 {
+    1
+}
+
+fn default_growth_rate() -> String {
+    "medium_fast".to_string()
+}
+
+fn default_unit_f64() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoveSpec {
     pub name: String,
@@ -26,6 +46,16 @@ pub struct MoveSpec {
     pub category: MoveCategory,
     pub cooldown_secs: f64,
     pub is_aoe: bool,
+    #[serde(default = "default_move_accuracy")]
+    pub accuracy: u8,
+    #[serde(default)]
+    pub dodge: bool,
+    #[serde(default)]
+    pub high_crit: bool,
+    #[serde(default = "default_move_multi_hit")]
+    pub multi_hit: u8,
+    #[serde(default = "default_move_learn_level")]
+    pub learn_level: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +71,7 @@ pub struct SpeciesDef {
     pub spd: u16,
     pub spe: u16,
     pub exp_yield: u16,
+    pub growth_rate: String,
     pub is_fully_evolved: bool,
     pub is_legendary: bool,
     pub region: &'static str,
@@ -76,7 +107,49 @@ impl SpeciesDef {
             },
             cooldown_secs: 1.5,
             is_aoe: false,
+            accuracy: 100,
+            dodge: false,
+            high_crit: false,
+            multi_hit: 1,
+            learn_level: 1,
         }]
+    }
+
+    /// Golpes de dano aprendidos até `level` (ordenados como no catálogo). Se o Pokémon
+    /// ainda não atingiu o nível de nenhum golpe do catálogo, retorna os de menor nível.
+    pub fn moves_at_level(&self, level: u16) -> Vec<MoveSpec> {
+        let lvl = level.max(1);
+        let learned: Vec<MoveSpec> = self
+            .moves
+            .iter()
+            .filter(|m| m.power > 1 && m.learn_level <= lvl)
+            .cloned()
+            .collect();
+        if !learned.is_empty() {
+            return learned;
+        }
+        let mut fallback = self.default_moves();
+        fallback.sort_by_key(|m| m.learn_level);
+        fallback.truncate(4);
+        fallback
+    }
+
+    /// Até 4 últimos golpes aprendidos por nível até `level` (espelha `ECe(species, lv)` do `pokeafk.io`
+    /// para inimigos selvagens em combate).
+    pub fn wild_moves_at_level(&self, level: u16) -> Vec<MoveSpec> {
+        let lvl = level.max(1);
+        let mut learned: Vec<MoveSpec> = self
+            .moves
+            .iter()
+            .filter(|m| m.power > 1 && m.learn_level <= lvl)
+            .cloned()
+            .collect();
+        if learned.is_empty() {
+            return self.moves_at_level(lvl);
+        }
+        learned.sort_by_key(|m| m.learn_level);
+        let start = learned.len().saturating_sub(4);
+        learned.split_off(start)
     }
 }
 
@@ -116,6 +189,7 @@ pub struct RealHuntDef {
     pub rod: Option<String>,
     pub bulk_mult: f64,
     pub xp_mult: f64,
+    pub dmg_mult: f64,
     pub slots: Vec<RealHuntSlot>,
 }
 
@@ -136,6 +210,7 @@ pub struct RealPokeAfkDataset {
     /// Todas as espécies incluindo lendários/míticos Gen 1–4 (exibidas apenas quando solicitado).
     pub species_with_legendaries: Vec<SpeciesDef>,
     pub hunts: Vec<RealHuntDef>,
+    moves_by_norm_name: HashMap<String, MoveSpec>,
     species_by_dex: HashMap<u16, usize>,
     species_by_norm_name: HashMap<String, usize>,
     all_species_by_dex: HashMap<u16, usize>,
@@ -148,6 +223,8 @@ struct RawDataset {
     ko_exp_cut: HashMap<String, f64>,
     ko_exp_floor: HashMap<String, f64>,
     regions: Vec<RawRegion>,
+    #[serde(default)]
+    moves: Vec<RawMove>,
     species: Vec<RawSpecies>,
     hunts: Vec<RawHunt>,
 }
@@ -166,6 +243,16 @@ struct RawMove {
     category: MoveCategory,
     cooldown_secs: f64,
     is_aoe: bool,
+    #[serde(default = "default_move_accuracy")]
+    accuracy: u8,
+    #[serde(default)]
+    dodge: bool,
+    #[serde(default)]
+    high_crit: bool,
+    #[serde(default = "default_move_multi_hit")]
+    multi_hit: u8,
+    #[serde(default = "default_move_learn_level")]
+    learn_level: u16,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +268,8 @@ struct RawSpecies {
     spd: u16,
     spe: u16,
     exp_yield: u16,
+    #[serde(default = "default_growth_rate")]
+    growth_rate: String,
     is_fully_evolved: bool,
     #[serde(default)]
     is_legendary: bool,
@@ -223,6 +312,8 @@ struct RawHunt {
     rod: Option<String>,
     bulk_mult: f64,
     xp_mult: f64,
+    #[serde(default = "default_unit_f64")]
+    dmg_mult: f64,
     slots: Vec<RawHuntSlot>,
 }
 
@@ -265,19 +356,54 @@ fn load_real_dataset() -> RealPokeAfkDataset {
     let mut all_species_by_norm_name =
         HashMap::with_capacity(raw.species.len() + LEGENDARY_DEX_IDS.len());
 
+    let mut moves_by_norm_name: HashMap<String, MoveSpec> = HashMap::with_capacity(raw.moves.len());
+    for rm in raw.moves {
+        let spec = MoveSpec {
+            name: rm.name,
+            move_type: parse_type(&rm.move_type).unwrap_or(PokemonType::Normal),
+            power: rm.power,
+            category: rm.category,
+            cooldown_secs: rm.cooldown_secs.clamp(0.4, 30.0),
+            is_aoe: rm.is_aoe,
+            accuracy: rm.accuracy,
+            dodge: rm.dodge,
+            high_crit: rm.high_crit,
+            multi_hit: rm.multi_hit.max(1),
+            learn_level: rm.learn_level.max(1),
+        };
+        let norm = normalize_move_key(&spec.name);
+        if !norm.is_empty() {
+            moves_by_norm_name.insert(norm, spec);
+        }
+    }
+
     for rs in raw.species {
         let primary = parse_type(&rs.primary).unwrap_or(PokemonType::Normal);
         let secondary = rs.secondary.as_deref().and_then(parse_type);
-        let moves = rs
+        let moves: Vec<MoveSpec> = rs
             .moves
             .into_iter()
-            .map(|m| MoveSpec {
-                name: m.name,
-                move_type: parse_type(&m.move_type).unwrap_or(primary),
-                power: m.power,
-                category: m.category,
-                cooldown_secs: m.cooldown_secs,
-                is_aoe: m.is_aoe,
+            .map(|m| {
+                let spec = MoveSpec {
+                    name: m.name,
+                    move_type: parse_type(&m.move_type).unwrap_or(primary),
+                    power: m.power,
+                    category: m.category,
+                    cooldown_secs: m.cooldown_secs,
+                    is_aoe: m.is_aoe,
+                    accuracy: m.accuracy,
+                    dodge: m.dodge,
+                    high_crit: m.high_crit,
+                    multi_hit: m.multi_hit.max(1),
+                    learn_level: m.learn_level.max(1),
+                };
+                let norm = normalize_move_key(&spec.name);
+                if !norm.is_empty() {
+                    moves_by_norm_name
+                        .entry(norm)
+                        .or_insert_with(|| spec.clone());
+                }
+                spec
             })
             .collect();
         let is_legendary = rs.is_legendary || is_legendary_dex(rs.dex_id);
@@ -293,6 +419,7 @@ fn load_real_dataset() -> RealPokeAfkDataset {
             spd: rs.spd,
             spe: rs.spe,
             exp_yield: rs.exp_yield,
+            growth_rate: rs.growth_rate,
             is_fully_evolved: rs.is_fully_evolved,
             is_legendary,
             region: region_for_dex(rs.dex_id),
@@ -348,6 +475,11 @@ fn load_real_dataset() -> RealPokeAfkDataset {
                 1.0
             },
             xp_mult: if rh.xp_mult > 0.0 { rh.xp_mult } else { 1.0 },
+            dmg_mult: if rh.dmg_mult.is_finite() && rh.dmg_mult > 0.05 {
+                rh.dmg_mult
+            } else {
+                1.0
+            },
             slots: rh
                 .slots
                 .into_iter()
@@ -378,6 +510,7 @@ fn load_real_dataset() -> RealPokeAfkDataset {
         species,
         species_with_legendaries,
         hunts,
+        moves_by_norm_name,
         species_by_dex,
         species_by_norm_name,
         all_species_by_dex,
@@ -400,6 +533,11 @@ fn mv(
         category,
         cooldown_secs,
         is_aoe,
+        accuracy: 100,
+        dodge: is_aoe,
+        high_crit: false,
+        multi_hit: 1,
+        learn_level: 1,
     }
 }
 
@@ -429,6 +567,7 @@ fn leg(
         spd,
         spe,
         exp_yield: 260,
+        growth_rate: "slow".to_string(),
         is_fully_evolved: true,
         is_legendary: true,
         region: region_for_dex(dex_id),
@@ -1129,6 +1268,16 @@ pub struct LiveMovePatch {
     pub category: MoveCategory,
     pub cooldown_secs: f64,
     pub is_aoe: bool,
+    #[serde(default = "default_move_accuracy")]
+    pub accuracy: u8,
+    #[serde(default)]
+    pub dodge: bool,
+    #[serde(default)]
+    pub high_crit: bool,
+    #[serde(default = "default_move_multi_hit")]
+    pub multi_hit: u8,
+    #[serde(default = "default_move_learn_level")]
+    pub learn_level: u16,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1144,6 +1293,8 @@ pub struct LiveSpeciesPatch {
     pub spd: u16,
     pub spe: u16,
     pub exp_yield: u16,
+    #[serde(default = "default_growth_rate")]
+    pub growth_rate: String,
     pub is_fully_evolved: bool,
     #[serde(default)]
     pub moves: Vec<LiveMovePatch>,
@@ -1191,6 +1342,8 @@ pub struct LiveHuntPatch {
     pub rod: Option<String>,
     pub bulk_mult: f64,
     pub xp_mult: f64,
+    #[serde(default = "default_unit_f64")]
+    pub dmg_mult: f64,
     pub slots: Vec<LiveHuntSlotPatch>,
 }
 
@@ -1332,7 +1485,7 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
         let moves = sp
             .moves
             .into_iter()
-            .filter(|m| m.power > 0)
+            .filter(|m| m.power > 1)
             .map(|m| MoveSpec {
                 name: m.name,
                 move_type: parse_type(&m.move_type).unwrap_or(primary),
@@ -1340,6 +1493,11 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
                 category: m.category,
                 cooldown_secs: m.cooldown_secs.clamp(0.4, 30.0),
                 is_aoe: m.is_aoe,
+                accuracy: m.accuracy,
+                dodge: m.dodge,
+                high_crit: m.high_crit,
+                multi_hit: m.multi_hit.max(1),
+                learn_level: m.learn_level.max(1),
             })
             .collect();
         let def = SpeciesDef {
@@ -1354,6 +1512,7 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
             spd: sp.spd.max(1),
             spe: sp.spe.max(1),
             exp_yield: sp.exp_yield.max(1),
+            growth_rate: sp.growth_rate,
             is_fully_evolved: sp.is_fully_evolved,
             is_legendary: is_legendary_dex(sp.dex_id),
             region: region_for_dex(sp.dex_id),
@@ -1362,14 +1521,18 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
         species_by_dex.insert(def.dex_id, def);
     }
 
-    let bundled_multipliers: HashMap<&str, (f64, f64)> = real_dataset()
+    let bundled_multipliers: HashMap<&str, (f64, f64, f64)> = real_dataset()
         .hunts
         .iter()
-        .map(|h| (h.id.as_str(), (h.bulk_mult, h.xp_mult)))
+        .map(|h| (h.id.as_str(), (h.bulk_mult, h.xp_mult, h.dmg_mult)))
         .collect();
     let mut live_hunts: Vec<RealHuntDef> = Vec::with_capacity(patch.hunts.len());
     for rh in patch.hunts {
-        if rh.id.trim().is_empty() || rh.name.trim().is_empty() || rh.slots.is_empty() {
+        if rh.id.trim().is_empty()
+            || rh.name.trim().is_empty()
+            || rh.slots.is_empty()
+            || rh.region_id.eq_ignore_ascii_case("castelo")
+        {
             continue;
         }
         let slots: Vec<RealHuntSlot> = rh
@@ -1399,10 +1562,10 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
         if slots.is_empty() {
             continue;
         }
-        let (fallback_bulk, fallback_xp) = bundled_multipliers
+        let (fallback_bulk, fallback_xp, fallback_dmg) = bundled_multipliers
             .get(rh.id.as_str())
             .copied()
-            .unwrap_or((1.0, 1.0));
+            .unwrap_or((1.0, 1.0, 1.0));
         let bulk_mult =
             if rh.bulk_mult.is_finite() && rh.bulk_mult > 0.05 && (rh.bulk_mult - 1.0).abs() > 1e-4
             {
@@ -1415,6 +1578,12 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
                 rh.xp_mult
             } else {
                 fallback_xp
+            };
+        let dmg_mult =
+            if rh.dmg_mult.is_finite() && rh.dmg_mult > 0.05 && (rh.dmg_mult - 1.0).abs() > 1e-4 {
+                rh.dmg_mult
+            } else {
+                fallback_dmg
             };
         live_hunts.push(RealHuntDef {
             id: rh.id,
@@ -1434,6 +1603,7 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
             rod: rh.rod,
             bulk_mult,
             xp_mult,
+            dmg_mult,
             slots,
         });
     }
@@ -1450,6 +1620,11 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
             category: lm.category,
             cooldown_secs: lm.cooldown_secs.clamp(0.4, 30.0),
             is_aoe: lm.is_aoe,
+            accuracy: lm.accuracy,
+            dodge: lm.dodge,
+            high_crit: lm.high_crit,
+            multi_hit: lm.multi_hit.max(1),
+            learn_level: lm.learn_level.max(1),
         };
         let norm = normalize_move_key(&spec.name);
         if !norm.is_empty() {
@@ -1467,6 +1642,9 @@ pub fn apply_live_bundle_patch(patch: LiveBundlePatch) -> LiveBundleSyncSummary 
 
     let mut live_regions: Vec<String> = Vec::new();
     for r in patch.regions {
+        if r.id.eq_ignore_ascii_case("castelo") {
+            continue;
+        }
         if !r.name.trim().is_empty()
             && !live_regions.iter().any(|x| x.eq_ignore_ascii_case(&r.name))
         {
@@ -1527,6 +1705,9 @@ pub fn lookup_move_spec(name_or_id: &str) -> Option<MoveSpec> {
         }
     }
     let ds = real_dataset();
+    if let Some(mv) = ds.moves_by_norm_name.get(&key) {
+        return Some(mv.clone());
+    }
     for sp in &ds.species_with_legendaries {
         for mv in &sp.moves {
             if normalize_move_key(&mv.name) == key {
@@ -1544,10 +1725,15 @@ pub fn all_known_move_names() -> Vec<String> {
     if let Ok(guard) = live_overlay_lock().read() {
         if let Some(overlay) = guard.as_ref() {
             for (k, mv) in &overlay.moves_by_norm_name {
-                if mv.power > 0 {
+                if mv.power > 1 {
                     seen.entry(k.clone()).or_insert_with(|| mv.name.clone());
                 }
             }
+        }
+    }
+    for (k, mv) in &real_dataset().moves_by_norm_name {
+        if mv.power > 1 {
+            seen.entry(k.clone()).or_insert_with(|| mv.name.clone());
         }
     }
     for sp in &real_dataset().species_with_legendaries {

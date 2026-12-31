@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use super::grid;
 use super::theme::{
-    self, font, font_tabular, ButtonStyle, Weight, BORDER_WIDTH, CONTROL_HEIGHT, ICON_MD, SPACE_1,
-    SPACE_2, SPACE_3, TEXT_SM, TEXT_XS,
+    self, font, font_tabular, ButtonStyle, Weight, BORDER_WIDTH, CONTROL_HEIGHT, ICON_MD, ICON_SM,
+    SPACE_1, SPACE_2, SPACE_3, TEXT_SM, TEXT_XS,
 };
 use super::{make_custom_box, make_label_with, AppDelegate, GameKeyAbsorbingView, HubWindow};
 use crate::config::WindowState;
@@ -198,14 +198,17 @@ impl AppDelegate {
 
         let zoom_out_button = self.make_chrome_button(
             mtm,
-            "−",
+            "",
             NSRect::ZERO,
             ButtonStyle::Borderless,
             sel!(popoutZoomOut:),
             tag_idx,
         );
+        zoom_out_button.set_symbol("minus", "Diminuir zoom", ICON_SM, unsafe {
+            NSFontWeightSemibold
+        });
+        zoom_out_button.set_icon_color(theme::TEXT_SECONDARY);
         zoom_out_button.setToolTip(Some(ns_string!("Diminuir zoom (⌘-)")));
-        zoom_out_button.setAccessibilityLabel(Some(ns_string!("Diminuir zoom")));
         top_bar.addSubview(&zoom_out_button);
 
         let zoom_label = make_label_with(
@@ -220,14 +223,17 @@ impl AppDelegate {
 
         let zoom_in_button = self.make_chrome_button(
             mtm,
-            "+",
+            "",
             NSRect::ZERO,
             ButtonStyle::Borderless,
             sel!(popoutZoomIn:),
             tag_idx,
         );
+        zoom_in_button.set_symbol("plus", "Aumentar zoom", ICON_SM, unsafe {
+            NSFontWeightSemibold
+        });
+        zoom_in_button.set_icon_color(theme::TEXT_SECONDARY);
         zoom_in_button.setToolTip(Some(ns_string!("Aumentar zoom (⌘+)")));
-        zoom_in_button.setAccessibilityLabel(Some(ns_string!("Aumentar zoom")));
         top_bar.addSubview(&zoom_in_button);
 
         let mute_button = self.make_chrome_button(

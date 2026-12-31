@@ -1,6 +1,6 @@
 [package]
 name = "idle-hub"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Guga2111/idle-hub-macos"
@@ -125,6 +125,12 @@ objc2-web-kit = { version = "0.3", features = [
     "WKUIDelegate",
     "WKUserContentController",
     "WKUserScript",
+    "WKWebExtension",
+    "WKWebExtensionContext",
+    "WKWebExtensionController",
+    "WKWebExtensionControllerConfiguration",
+    "WKWebExtensionMatchPattern",
+    "WKWebExtensionPermission",
     "WKWebView",
     "WKWebViewConfiguration",
     "WKWebsiteDataStore",

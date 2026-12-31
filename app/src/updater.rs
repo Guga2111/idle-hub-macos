@@ -11,9 +11,20 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const DEFAULT_GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/luisgosampaio/idle-hub-macos/releases/latest";
+    "https://api.github.com/repos/Guga2111/idle-hub-macos/releases/latest";
+pub const DEFAULT_GITHUB_RELEASES_WEB: &str =
+    "https://github.com/Guga2111/idle-hub-macos/releases/latest";
 pub const UPDATE_URL_ENV_VAR: &str = "IDLE_HUB_UPDATE_URL";
+pub const LOCAL_APP_ENV_VAR: &str = "IDLE_HUB_LOCAL_APP";
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Metadados de um build local mais novo em `dist/Idle Hub.app` pronto para instalação em 1 clique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBuildInfo {
+    pub app_bundle_path: PathBuf,
+    pub binary_sha256: String,
+    pub modified_epoch_secs: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemVer {
@@ -251,9 +262,7 @@ pub fn parse_github_release_json(
         .html_url
         .as_deref()
         .and_then(validate_update_url)
-        .unwrap_or_else(|| {
-            "https://github.com/luisgosampaio/idle-hub-macos/releases/latest".to_string()
-        });
+        .unwrap_or_else(|| DEFAULT_GITHUB_RELEASES_WEB.to_string());
 
     Ok(UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
         version: normalized_version,
@@ -567,13 +576,81 @@ pub fn verify_file_sha256(file_path: &Path, expected_sha256_hex: &str) -> Result
     Ok(())
 }
 
+/// Caminho padrão do bundle compilado localmente (`<repo>/dist/Idle Hub.app` ou `IDLE_HUB_LOCAL_APP`).
+pub fn default_local_app_bundle_path() -> Option<PathBuf> {
+    if let Ok(raw) = env::var(LOCAL_APP_ENV_VAR) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent()?;
+    Some(repo_root.join("dist").join("Idle Hub.app"))
+}
+
+fn file_modified_epoch_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Verifica de forma leve (`stat` antes de hash) se existe um build local mais novo em `candidate_app`
+/// comparado ao executável atual `current_exe`.
+pub fn detect_local_build_update_between(
+    current_exe: &Path,
+    candidate_app: &Path,
+) -> Option<LocalBuildInfo> {
+    let candidate_exe = candidate_app
+        .join("Contents")
+        .join("MacOS")
+        .join("idle-hub");
+    if !candidate_exe.is_file() || !current_exe.is_file() {
+        return None;
+    }
+    let cur_canon = fs::canonicalize(current_exe).ok()?;
+    let cand_canon = fs::canonicalize(&candidate_exe).ok()?;
+    if cur_canon == cand_canon {
+        return None;
+    }
+
+    let cur_mtime = file_modified_epoch_secs(&cur_canon)?;
+    let cand_mtime = file_modified_epoch_secs(&cand_canon)?;
+    if cand_mtime <= cur_mtime {
+        return None;
+    }
+
+    let cur_sha = sha256_file(&cur_canon).ok()?;
+    let cand_sha = sha256_file(&cand_canon).ok()?;
+    if cur_sha == cand_sha {
+        return None;
+    }
+
+    Some(LocalBuildInfo {
+        app_bundle_path: candidate_app.to_path_buf(),
+        binary_sha256: cand_sha,
+        modified_epoch_secs: cand_mtime,
+    })
+}
+
+/// Detecta se há um build local mais novo em `dist/Idle Hub.app` pronto para substituir o app atual.
+pub fn detect_local_build_update() -> Option<LocalBuildInfo> {
+    let current_exe = env::current_exe().ok()?;
+    let candidate_app = default_local_app_bundle_path()?;
+    detect_local_build_update_between(&current_exe, &candidate_app)
+}
+
 // ---------------------------------------------------------------------------
 // Cliente nativo macOS (NSURLSession + NSWorkspace)
 
 #[cfg(target_os = "macos")]
 pub use macos_updater::{
-    check_for_updates, download_and_verify_update, install_verified_dmg_and_relaunch,
-    open_verified_dmg,
+    check_for_updates, download_and_verify_update, install_local_app_and_relaunch,
+    install_verified_dmg_and_relaunch, open_verified_dmg,
 };
 
 #[cfg(target_os = "macos")]
@@ -757,19 +834,8 @@ mod macos_updater {
         }
     }
 
-    /// Monta o `.dmg` já verificado por SHA-256, agenda a substituição do `Idle Hub.app`
-    /// atual (sem exigir certificado pago) e relança o app automaticamente.
-    /// Retorna `Ok(Some(msg))` se a instalação automática foi disparada (app deve encerrar),
-    /// ou `Ok(None)` se caiu no fallback abrindo o `.dmg` no Finder.
-    pub fn install_verified_dmg_and_relaunch(dmg_path: &Path) -> Result<Option<String>, String> {
-        use std::process::Command;
-
-        if !dmg_path.is_file() {
-            return Err("arquivo .dmg não encontrado no cache local".to_string());
-        }
-
-        // Detecta o bundle `.app` em execução; fora de um bundle, cai no fallback do Finder.
-        let target_app = env::current_exe()
+    fn running_app_bundle() -> Option<PathBuf> {
+        env::current_exe()
             .ok()
             .and_then(|exe| {
                 // .../Idle Hub.app/Contents/MacOS/idle-hub -> .../Idle Hub.app
@@ -786,9 +852,118 @@ mod macos_updater {
                     None
                 }
             })
-            .filter(|p| p.exists());
+            .filter(|p| p.exists())
+    }
 
-        let Some(target_app) = target_app else {
+    fn is_target_app_writable(target_app: &Path) -> bool {
+        target_app
+            .parent()
+            .and_then(|dir| {
+                let probe = dir.join(format!(".idle-hub-update-probe-{}", std::process::id()));
+                File::create(&probe).ok().map(|_| {
+                    let _ = fs::remove_file(&probe);
+                    true
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn spawn_atomic_bundle_swap(
+        src_app: &Path,
+        target_app: &Path,
+        mount_point: Option<&Path>,
+    ) -> Result<(), String> {
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let script = r#"
+pid="$1"
+src="$2"
+dst="$3"
+mnt="$4"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  if ! kill -0 "$pid" 2>/dev/null; then break; fi
+  sleep 0.3
+done
+tmp="${dst}.new.$$"
+rm -rf "$tmp"
+if /usr/bin/ditto "$src" "$tmp"; then
+  rm -rf "$dst"
+  mv "$tmp" "$dst"
+  /usr/bin/xattr -dr com.apple.quarantine "$dst" 2>/dev/null || true
+  /usr/bin/open "$dst"
+fi
+if [ -n "$mnt" ]; then
+  /usr/bin/hdiutil detach -quiet "$mnt" 2>/dev/null || true
+  rmdir "$mnt" 2>/dev/null || true
+fi
+"#;
+        let mnt_arg = mount_point
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("idle-hub-updater")
+            .arg(pid.to_string())
+            .arg(src_app)
+            .arg(target_app)
+            .arg(mnt_arg)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("falha ao iniciar instalador de atualização: {err}"))
+    }
+
+    /// Instala um bundle local (`dist/Idle Hub.app`) sobre o `Idle Hub.app` atualmente em execução
+    /// (ex.: `/Applications/Idle Hub.app`) e relança o app automaticamente.
+    pub fn install_local_app_and_relaunch(src_app: &Path) -> Result<Option<String>, String> {
+        let src_exe = src_app.join("Contents").join("MacOS").join("idle-hub");
+        if !src_app.is_dir() || !src_exe.is_file() {
+            return Err(format!(
+                "Build local inválido ou não encontrado em {}",
+                src_app.display()
+            ));
+        }
+
+        let Some(target_app) = running_app_bundle() else {
+            return Err(
+                "Atualização em 1 clique exige estar rodando pelo Idle Hub.app (ex.: /Applications/Idle Hub.app)."
+                    .to_string(),
+            );
+        };
+
+        if let (Ok(src_c), Ok(dst_c)) = (fs::canonicalize(src_app), fs::canonicalize(&target_app)) {
+            if src_c == dst_c {
+                return Err("Você já está executando diretamente este bundle local.".to_string());
+            }
+        }
+
+        if !is_target_app_writable(&target_app) {
+            return Err(format!(
+                "Sem permissão de escrita na pasta de {}.",
+                target_app.display()
+            ));
+        }
+
+        spawn_atomic_bundle_swap(src_app, &target_app, None)?;
+        Ok(Some(format!(
+            "Instalando build local em {} e reiniciando…",
+            target_app.display()
+        )))
+    }
+
+    /// Monta o `.dmg` já verificado por SHA-256, agenda a substituição do `Idle Hub.app`
+    /// atual (sem exigir certificado pago) e relança o app automaticamente.
+    /// Retorna `Ok(Some(msg))` se a instalação automática foi disparada (app deve encerrar),
+    /// ou `Ok(None)` se caiu no fallback abrindo o `.dmg` no Finder.
+    pub fn install_verified_dmg_and_relaunch(dmg_path: &Path) -> Result<Option<String>, String> {
+        use std::process::Command;
+
+        if !dmg_path.is_file() {
+            return Err("arquivo .dmg não encontrado no cache local".to_string());
+        }
+
+        let Some(target_app) = running_app_bundle() else {
             open_verified_dmg(dmg_path)?;
             return Ok(None);
         };
@@ -833,19 +1008,7 @@ mod macos_updater {
             return Ok(None);
         };
 
-        // Confere permissão de escrita no diretório pai antes de agendar a troca.
-        let writable = target_app
-            .parent()
-            .and_then(|dir| {
-                let probe = dir.join(format!(".idle-hub-update-probe-{}", std::process::id()));
-                File::create(&probe).ok().map(|_| {
-                    let _ = fs::remove_file(&probe);
-                    true
-                })
-            })
-            .unwrap_or(false);
-
-        if !writable {
+        if !is_target_app_writable(&target_app) {
             let _ = Command::new("/usr/bin/hdiutil")
                 .args(["detach", "-quiet", &mount_point.to_string_lossy()])
                 .status();
@@ -853,40 +1016,8 @@ mod macos_updater {
             return Ok(None);
         }
 
-        let pid = std::process::id();
-        let script = r#"
-pid="$1"
-src="$2"
-dst="$3"
-mnt="$4"
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if ! kill -0 "$pid" 2>/dev/null; then break; fi
-  sleep 0.3
-done
-tmp="${dst}.new.$$"
-rm -rf "$tmp"
-if /usr/bin/ditto "$src" "$tmp"; then
-  rm -rf "$dst"
-  mv "$tmp" "$dst"
-  /usr/bin/xattr -dr com.apple.quarantine "$dst" 2>/dev/null || true
-  /usr/bin/open "$dst"
-fi
-/usr/bin/hdiutil detach -quiet "$mnt" 2>/dev/null || true
-rmdir "$mnt" 2>/dev/null || true
-"#;
-
-        let spawned = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(script)
-            .arg("idle-hub-updater")
-            .arg(pid.to_string())
-            .arg(&src_app)
-            .arg(&target_app)
-            .arg(&mount_point)
-            .spawn();
-
-        match spawned {
-            Ok(_) => Ok(Some(format!(
+        match spawn_atomic_bundle_swap(&src_app, &target_app, Some(&mount_point)) {
+            Ok(()) => Ok(Some(format!(
                 "Atualização verificada! Instalando em {} e reiniciando…",
                 target_app.display()
             ))),
@@ -1033,5 +1164,37 @@ ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *./IdleHub-0.4.
             }
         );
         assert!(parse_github_release_json("0.3.0", "{invalido").is_err());
+        assert!(DEFAULT_GITHUB_RELEASES_API.contains("Guga2111/idle-hub-macos"));
+    }
+
+    #[test]
+    fn detects_newer_local_app_bundle_only_when_mtime_and_sha_differ() {
+        let root = env::temp_dir().join(format!(
+            "idle-hub-local-upd-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let installed_bin = root.join("Installed.app/Contents/MacOS/idle-hub");
+        let dist_app = root.join("dist/Idle Hub.app");
+        let dist_bin = dist_app.join("Contents/MacOS/idle-hub");
+        fs::create_dir_all(installed_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(dist_bin.parent().unwrap()).unwrap();
+
+        fs::write(&installed_bin, b"v1-binary").unwrap();
+        // Mesmo conteúdo não deve disparar atualização
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(&dist_bin, b"v1-binary").unwrap();
+        assert!(detect_local_build_update_between(&installed_bin, &dist_app).is_none());
+
+        // Conteúdo diferente e mtime mais recente -> detecta!
+        fs::write(&dist_bin, b"v2-new-binary").unwrap();
+        let found = detect_local_build_update_between(&installed_bin, &dist_app)
+            .expect("deveria detectar build local mais novo");
+        assert_eq!(found.app_bundle_path, dist_app);
+        assert_eq!(found.binary_sha256, sha256_hex(b"v2-new-binary"));
+
+        // Mesmo caminho não pode atualizar de si mesmo
+        assert!(detect_local_build_update_between(&dist_bin, &dist_app).is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

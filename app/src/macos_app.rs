@@ -92,13 +92,16 @@ use crate::topidle::{
     is_allowed_topidle_panel_navigation, validate_topidle_link, VoteStatus, TOPIDLE_RANKING_URL,
 };
 use crate::updater::{
-    check_for_updates, download_and_verify_update, install_verified_dmg_and_relaunch,
-    open_verified_dmg, UpdateCheckOutcome, UpdateInfo, CURRENT_APP_VERSION,
+    check_for_updates, detect_local_build_update, download_and_verify_update,
+    install_local_app_and_relaunch, install_verified_dmg_and_relaunch, open_verified_dmg,
+    UpdateCheckOutcome, UpdateInfo, CURRENT_APP_VERSION,
 };
 use crate::url_policy::{
     evaluate_game_navigation, is_download_response, secure_web_host, GameNavigationDecision,
 };
 
+#[path = "macos_app/account_extensions.rs"]
+mod account_extensions;
 #[path = "macos_app/grid.rs"]
 mod grid;
 #[path = "macos_app/hunt_monitor.rs"]
@@ -2374,6 +2377,18 @@ define_class!(
             let _ = self.toggle_input_sync_shortcut();
         }
 
+        #[unsafe(method(addAccountExtensionFromSidebar:))]
+        fn action_add_account_extension_from_sidebar(&self, sender: Option<&AnyObject>) {
+            if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
+                self.pick_account_extension(account_id);
+            }
+        }
+
+        #[unsafe(method(removeAccountExtensionFromSidebar:))]
+        fn action_remove_account_extension_from_sidebar(&self, sender: &NSMenuItem) {
+            self.remove_account_extension_by_tag(sender.tag());
+        }
+
         #[unsafe(method(toggleMuteAccountFromSidebar:))]
         fn action_toggle_mute_account_from_sidebar(&self, sender: Option<&AnyObject>) {
             if let Some(account_id) = id_for_sender_tag(&self.ivars().sidebar_account_ids, sender) {
@@ -2511,6 +2526,11 @@ define_class!(
         #[unsafe(method(startUpdateDownload:))]
         fn action_start_update_download(&self, _sender: Option<&AnyObject>) {
             self.start_update_download();
+        }
+
+        #[unsafe(method(installLocalBuildNow:))]
+        fn action_install_local_build_now(&self, _sender: Option<&AnyObject>) {
+            self.install_local_build_now();
         }
 
         #[unsafe(method(dismissAvailableUpdate:))]
@@ -5926,6 +5946,9 @@ impl AppDelegate {
             prefs.setInactiveSchedulingPolicy(to_wk_scheduling_policy(policy));
         }
 
+        let extension_controller =
+            self.attach_account_extensions(mtm, account, &wk_config, &data_store);
+
         let webview = GameWebView::create(mtm, container.bounds(), &wk_config);
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
@@ -5967,7 +5990,18 @@ impl AppDelegate {
         let ns_url_str = NSString::from_str(&account.url);
         if let Some(ns_url) = NSURL::URLWithString(&ns_url_str) {
             let request = NSURLRequest::requestWithURL(&ns_url);
-            let _ = unsafe { webview_for_load.loadRequest(&request) };
+            match extension_controller {
+                Some(controller) => self.load_game_after_extensions(
+                    mtm,
+                    account.id,
+                    controller,
+                    webview_for_load,
+                    request,
+                ),
+                None => {
+                    let _ = unsafe { webview_for_load.loadRequest(&request) };
+                }
+            }
         }
         self.mark_memory_dirty(None);
     }
@@ -8618,6 +8652,7 @@ impl AppDelegate {
         match outcome {
             Ok(deleted) => {
                 self.destroy_webview(account_id);
+                self.forget_account_extensions(account_id);
                 // O WebKit não remove um store em uso: o painel de votação desta conta fecha antes.
                 if self.panel_topidle_account() == Some(account_id) {
                     self.close_live_panel();
@@ -11104,6 +11139,7 @@ impl AppDelegate {
         self.maybe_auto_optimize_heavy_tabs(now);
         self.check_vote_reminders(now);
         self.refresh_live_status(false);
+        self.refresh_local_build_update();
         self.push_hunt_monitor();
 
         let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
@@ -11246,7 +11282,59 @@ impl AppDelegate {
         }
     }
 
+    fn refresh_local_build_update(&self) {
+        let detected = detect_local_build_update();
+        let changed = {
+            let mut st = self.ivars().update_state.borrow_mut();
+            if st.local_build != detected {
+                st.local_build = detected;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.sync_top_bar();
+            if self.ivars().overlay.get() == MainOverlay::Settings {
+                self.rebuild_settings_panel();
+            }
+            self.sync_update_sheet();
+        }
+    }
+
+    fn install_local_build_now(&self) {
+        let Some(local) = self.ivars().update_state.borrow().local_build.clone() else {
+            self.refresh_local_build_update();
+            return;
+        };
+        let mut should_relaunch = false;
+        {
+            let mut st = self.ivars().update_state.borrow_mut();
+            match install_local_app_and_relaunch(&local.app_bundle_path) {
+                Ok(Some(msg)) => {
+                    st.last_error = None;
+                    st.status_message = Some(msg);
+                    should_relaunch = true;
+                }
+                Ok(None) => {
+                    st.last_error = None;
+                }
+                Err(err) => {
+                    st.last_error = Some(err);
+                }
+            }
+        }
+        self.sync_update_sheet();
+        if self.ivars().overlay.get() == MainOverlay::Settings {
+            self.rebuild_settings_panel();
+        }
+        if should_relaunch {
+            self.quit_app_cleanly(false);
+        }
+    }
+
     fn spawn_update_check(&self, manual: bool) {
+        self.refresh_local_build_update();
         {
             let mut st = self.ivars().update_state.borrow_mut();
             if st.checking {
@@ -11317,6 +11405,9 @@ impl AppDelegate {
 
     fn start_update_download(&self) {
         let Some(info) = self.ivars().update_state.borrow().available.clone() else {
+            if self.ivars().update_state.borrow().local_build.is_some() {
+                self.install_local_build_now();
+            }
             return;
         };
         if info.dmg_asset.is_none() || info.sha256_asset.is_none() {
@@ -11409,10 +11500,15 @@ impl AppDelegate {
                 unsafe {
                     let _ = webview.reload();
                 }
+                let now = unix_now();
                 self.ivars()
                     .last_heartbeat_ok_at
                     .borrow_mut()
-                    .insert(acc_id, unix_now());
+                    .insert(acc_id, now);
+                self.ivars()
+                    .recovery
+                    .borrow_mut()
+                    .note_ram_reload(acc_id, now);
                 optimized += 1;
             }
         }
@@ -11446,8 +11542,7 @@ impl AppDelegate {
                 .ivars()
                 .recovery
                 .borrow()
-                .session_opened_at(acc_id)
-                .is_some_and(|opened| now - opened >= min_age_secs);
+                .ram_reload_due(acc_id, now, min_age_secs);
             let heavy = self
                 .tab_memory(acc_id)
                 .and_then(|m| m.bytes())

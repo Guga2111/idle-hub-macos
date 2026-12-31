@@ -23,7 +23,7 @@ use crate::settings::{
     DesignTheme, MAX_DISCONNECT_REOPEN_SECS, MAX_FREEZE_TIMEOUT_SECS, MIN_DISCONNECT_REOPEN_SECS,
     MIN_FREEZE_TIMEOUT_SECS,
 };
-use crate::updater::{UpdateInfo, CURRENT_APP_VERSION};
+use crate::updater::{LocalBuildInfo, UpdateInfo, CURRENT_APP_VERSION};
 
 const UPDATE_WINDOW_WIDTH: f64 = 520.0;
 const UPDATE_WINDOW_HEIGHT: f64 = 420.0;
@@ -36,6 +36,7 @@ pub(super) struct UpdateUiState {
     pub(super) downloaded_bytes: u64,
     pub(super) total_bytes: Option<u64>,
     pub(super) available: Option<UpdateInfo>,
+    pub(super) local_build: Option<LocalBuildInfo>,
     pub(super) status_message: Option<String>,
     pub(super) last_error: Option<String>,
 }
@@ -296,7 +297,7 @@ impl AppDelegate {
 
         // 0. Aparência e Tema de Design (grade 2×3: 3 modernos + 3 temas pixel/arcade)
         let tile_gap = SPACE_2;
-        let tile_h = 114.0;
+        let tile_h = 156.0;
         let theme_rows = DesignTheme::ALL.len().div_ceil(2) as f64;
         let theme_card_h = SPACE_4
             + Type::Section.line_height()
@@ -365,36 +366,148 @@ impl AppDelegate {
             tile.setBorderColor(&tile_border);
 
             let tile_inner = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, tile_w, tile_h));
-            let (sw_bg, sw_surface, sw_accent) = theme::preview_swatches(*candidate, is_dark);
-            let sw_size = 14.0;
-            for (s_idx, sw_rgb) in [sw_bg, sw_surface, sw_accent].iter().enumerate() {
-                let sw = make_custom_box(
-                    mtm,
-                    rect(
-                        SPACE_3 + (s_idx as f64) * (sw_size + 5.0),
-                        SPACE_3,
-                        sw_size,
-                        sw_size,
-                    ),
-                    &theme::swatch_color(*sw_rgb),
-                    if candidate.is_arcade() {
-                        2.0
-                    } else {
-                        sw_size / 2.0
-                    },
-                );
-                sw.setBorderWidth(theme::BORDER_WIDTH);
-                sw.setBorderColor(&theme::BORDER_STRONG.border());
-                tile_inner.addSubview(&sw);
-            }
+            let pal = theme::preview_palette(*candidate, is_dark);
+            let cand_arcade = candidate.is_arcade();
+            let mock_w = tile_w - 2.0 * SPACE_3;
+            let mock_h = 54.0;
+            let mock_r = if cand_arcade { 2.0 } else { 6.0 };
+            let mock_bw = if cand_arcade {
+                1.5
+            } else {
+                theme::BORDER_WIDTH
+            };
+            let mock_border = theme::swatch_color_alpha(pal.border);
 
+            // Miniatura fiel da janela do tema (barra lateral + barra superior + cartão + acento)
+            let mock = make_custom_box(
+                mtm,
+                rect(SPACE_3, SPACE_3, mock_w, mock_h),
+                &theme::swatch_color(pal.bg),
+                mock_r,
+            );
+            mock.setBorderWidth(mock_bw);
+            mock.setBorderColor(&mock_border);
+
+            let mock_inner = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, mock_w, mock_h));
+            let mini_sb_w = (mock_w * 0.30).clamp(52.0, 88.0).floor();
+            let mini_sb = make_custom_box(
+                mtm,
+                rect(0.0, 0.0, mini_sb_w, mock_h),
+                &theme::swatch_color(pal.sidebar),
+                0.0,
+            );
+            mock_inner.addSubview(&mini_sb);
+            let mini_sb_div =
+                make_custom_box(mtm, rect(mini_sb_w, 0.0, 1.0, mock_h), &mock_border, 0.0);
+            mock_inner.addSubview(&mini_sb_div);
+
+            // Dois itens na mini barra lateral (1º selecionado com acento, 2º neutro)
+            let sb_item_w = (mini_sb_w - 12.0).max(20.0);
+            let sb_item1 = make_custom_box(
+                mtm,
+                rect(6.0, 8.0, sb_item_w, 12.0),
+                &theme::swatch_color(pal.raised),
+                if cand_arcade { 1.5 } else { 3.0 },
+            );
+            sb_item1.setBorderWidth(1.0);
+            sb_item1.setBorderColor(&theme::swatch_color(pal.accent));
+            mock_inner.addSubview(&sb_item1);
+
+            let sb_dot1 = make_custom_box(
+                mtm,
+                rect(9.0, 11.0, 6.0, 6.0),
+                &theme::swatch_color(pal.accent),
+                if cand_arcade { 1.0 } else { 3.0 },
+            );
+            mock_inner.addSubview(&sb_dot1);
+
+            let sb_item2 = make_custom_box(
+                mtm,
+                rect(6.0, 24.0, sb_item_w * 0.82, 8.0),
+                &theme::swatch_color_alpha((pal.text_secondary, 0.28)),
+                if cand_arcade { 1.0 } else { 2.5 },
+            );
+            mock_inner.addSubview(&sb_item2);
+
+            let sb_item3 = make_custom_box(
+                mtm,
+                rect(6.0, 36.0, sb_item_w * 0.65, 8.0),
+                &theme::swatch_color_alpha((pal.text_secondary, 0.18)),
+                if cand_arcade { 1.0 } else { 2.5 },
+            );
+            mock_inner.addSubview(&sb_item3);
+
+            // Mini barra superior na área principal
+            let main_x = mini_sb_w + 1.0;
+            let main_w = (mock_w - main_x).max(40.0);
+            let mini_top = make_custom_box(
+                mtm,
+                rect(main_x, 0.0, main_w, 13.0),
+                &theme::swatch_color(pal.surface),
+                0.0,
+            );
+            mock_inner.addSubview(&mini_top);
+            let mini_top_div =
+                make_custom_box(mtm, rect(main_x, 13.0, main_w, 1.0), &mock_border, 0.0);
+            mock_inner.addSubview(&mini_top_div);
+            let mini_title_bar = make_custom_box(
+                mtm,
+                rect(main_x + 7.0, 4.5, (main_w * 0.34).max(24.0), 4.0),
+                &theme::swatch_color_alpha((pal.text_primary, 0.55)),
+                if cand_arcade { 1.0 } else { 2.0 },
+            );
+            mock_inner.addSubview(&mini_title_bar);
+            let mini_pill = make_custom_box(
+                mtm,
+                rect(mock_w - 28.0, 3.5, 22.0, 6.0),
+                &theme::swatch_color(pal.accent),
+                if cand_arcade { 1.0 } else { 3.0 },
+            );
+            mock_inner.addSubview(&mini_pill);
+
+            // Mini card interno no canvas
+            let mini_card = make_custom_box(
+                mtm,
+                rect(main_x + 7.0, 20.0, (main_w - 14.0).max(24.0), 27.0),
+                &theme::swatch_color(pal.surface),
+                if cand_arcade { 1.5 } else { 4.0 },
+            );
+            mini_card.setBorderWidth(1.0);
+            mini_card.setBorderColor(&mock_border);
+            mock_inner.addSubview(&mini_card);
+            let mini_line1 = make_custom_box(
+                mtm,
+                rect(main_x + 13.0, 26.0, (main_w * 0.45).max(24.0), 4.5),
+                &theme::swatch_color_alpha((pal.text_primary, 0.65)),
+                if cand_arcade { 1.0 } else { 2.0 },
+            );
+            mock_inner.addSubview(&mini_line1);
+            let mini_line2 = make_custom_box(
+                mtm,
+                rect(main_x + 13.0, 34.0, (main_w * 0.30).max(18.0), 3.5),
+                &theme::swatch_color_alpha((pal.text_secondary, 0.45)),
+                if cand_arcade { 1.0 } else { 1.5 },
+            );
+            mock_inner.addSubview(&mini_line2);
+            let mini_cta = make_custom_box(
+                mtm,
+                rect(mock_w - 34.0, 32.0, 21.0, 8.0),
+                &theme::swatch_color(pal.accent),
+                if cand_arcade { 1.0 } else { 3.0 },
+            );
+            mock_inner.addSubview(&mini_cta);
+
+            mock.addSubview(&mock_inner);
+            tile_inner.addSubview(&mock);
+
+            let meta_y = SPACE_3 + mock_h + SPACE_2;
             let ref_lbl = make_label_with(
                 mtm,
                 candidate.reference_tag(),
                 rect(
-                    SPACE_3 + 3.0 * (sw_size + 5.0) + 4.0,
-                    SPACE_3,
-                    (tile_w - 2.0 * SPACE_3 - 3.0 * (sw_size + 5.0) - 4.0).max(40.0),
+                    SPACE_3 + mock_w * 0.52,
+                    meta_y,
+                    (mock_w * 0.48).max(40.0),
                     SPACE_4,
                 ),
                 &font(TEXT_XS, Weight::Medium),
@@ -406,12 +519,7 @@ impl AppDelegate {
             tile_inner.addSubview(&make_label_with(
                 mtm,
                 candidate.title(),
-                rect(
-                    SPACE_3,
-                    SPACE_3 + sw_size + SPACE_1 + 2.0,
-                    tile_w - 2.0 * SPACE_3,
-                    SPACE_4,
-                ),
+                rect(SPACE_3, meta_y, (mock_w * 0.56).max(60.0), SPACE_4),
                 &Type::Label.font(),
                 &theme::TEXT_PRIMARY.color(),
             ));
@@ -419,12 +527,7 @@ impl AppDelegate {
             tile_inner.addSubview(&make_wrapping_label_with(
                 mtm,
                 candidate.subtitle(),
-                rect(
-                    SPACE_3,
-                    SPACE_3 + sw_size + SPACE_1 + SPACE_4 + 4.0,
-                    tile_w - 2.0 * SPACE_3,
-                    28.0,
-                ),
+                rect(SPACE_3, meta_y + SPACE_4 + 3.0, mock_w, 28.0),
                 &Type::Caption.font(),
                 &theme::TEXT_SECONDARY.color(),
             ));
@@ -432,14 +535,14 @@ impl AppDelegate {
             let btn = self.make_button(
                 mtm,
                 if is_active {
-                    "✓ Tema ativo"
+                    "Tema ativo"
                 } else {
                     "Aplicar tema"
                 },
                 rect(
                     SPACE_3,
                     tile_h - CONTROL_HEIGHT - SPACE_2,
-                    tile_w - 2.0 * SPACE_3,
+                    mock_w,
                     CONTROL_HEIGHT,
                 ),
                 if is_active {
@@ -660,12 +763,16 @@ impl AppDelegate {
 
         let opt_now_btn = self.make_button(
             mtm,
-            "⚡ Otimizar RAM agora",
+            "Otimizar RAM agora",
             rect(SPACE_4, sy, 168.0, CONTROL_HEIGHT),
             ButtonStyle::Bordered,
             sel!(optimizeMemoryNow:),
             -1,
         );
+        opt_now_btn.set_symbol("bolt.fill", "Otimizar RAM agora", 11.0, unsafe {
+            objc2_app_kit::NSFontWeightSemibold
+        });
+        opt_now_btn.set_icon_color(theme::ACCENT_TEXT);
         start_content.addSubview(&opt_now_btn);
         start_card.addSubview(&start_content);
         doc.addSubview(&start_card);
@@ -838,7 +945,8 @@ impl AppDelegate {
         y += sess_card_h + SPACE_3;
 
         // 5. Atualizações
-        let upd_card_h = 122.0;
+        let has_local_build = update_state.local_build.is_some();
+        let upd_card_h = if has_local_build { 146.0 } else { 122.0 };
         let upd_card = make_custom_box(
             mtm,
             rect(card_x, y, card_w, upd_card_h),
@@ -878,7 +986,24 @@ impl AppDelegate {
             &Type::Body.font(),
             &theme::TEXT_SECONDARY.color(),
         ));
-        uy += SPACE_4 + SPACE_3;
+        uy += SPACE_4 + SPACE_2;
+
+        if let Some(ref local) = update_state.local_build {
+            let short_sha = &local.binary_sha256[..local.binary_sha256.len().min(10)];
+            upd_content.addSubview(&make_label_with(
+                mtm,
+                &format!(
+                    "Build local mais novo pronto ({short_sha}…) em {}",
+                    local.app_bundle_path.display()
+                ),
+                rect(SPACE_4, uy, inner_w, SPACE_4),
+                &Type::Caption.font(),
+                &theme::ACCENT_TEXT.color(),
+            ));
+            uy += SPACE_4 + SPACE_2;
+        } else {
+            uy += SPACE_1;
+        }
 
         let check_btn = self.make_button(
             mtm,
@@ -895,16 +1020,29 @@ impl AppDelegate {
         check_btn.setEnabled(!update_state.checking);
         upd_content.addSubview(&check_btn);
 
+        let mut next_btn_x = SPACE_4 + 144.0;
         if update_state.available.is_some() {
             let open_upd_btn = self.make_button(
                 mtm,
                 "Ver nova versão",
-                rect(SPACE_4 + 144.0, uy, 140.0, CONTROL_HEIGHT),
+                rect(next_btn_x, uy, 140.0, CONTROL_HEIGHT),
                 ButtonStyle::Primary,
                 sel!(openUpdateDialog:),
                 -1,
             );
             upd_content.addSubview(&open_upd_btn);
+            next_btn_x += 152.0;
+        }
+        if has_local_build {
+            let local_upd_btn = self.make_button(
+                mtm,
+                "Atualizar build local",
+                rect(next_btn_x, uy, 168.0, CONTROL_HEIGHT),
+                ButtonStyle::Primary,
+                sel!(installLocalBuildNow:),
+                -1,
+            );
+            upd_content.addSubview(&local_upd_btn);
         }
         upd_card.addSubview(&upd_content);
         doc.addSubview(&upd_card);
@@ -1226,7 +1364,43 @@ impl AppDelegate {
                     "Abrir no GitHub"
                 }));
             sheet.download_button.setEnabled(!st.downloading);
+            sheet.dismiss_button.setHidden(false);
             sheet.dismiss_button.setEnabled(!st.downloading);
+        } else if let Some(ref local) = st.local_build {
+            let short_sha = &local.binary_sha256[..local.binary_sha256.len().min(12)];
+            sheet
+                .title_label
+                .setStringValue(ns_string!("Novo build local disponível"));
+            sheet
+                .subtitle_label
+                .setStringValue(&NSString::from_str(&format!(
+                    "Instalada: v{CURRENT_APP_VERSION} · SHA-256: {short_sha}…"
+                )));
+            let notes_text = format!(
+                "Um build compilado mais recente foi detectado automaticamente em:\n{}\n\n\
+                 Clique em “Instalar e reiniciar” para substituir o Idle Hub.app atual sem precisar abrir o .dmg.\n\
+                 Todas as suas contas, logins, sessões e dados da Central pokeAFK permanecem intactos.",
+                local.app_bundle_path.display()
+            );
+            let w = sheet.notes_scroll.bounds().size.width.max(360.0) - 24.0;
+            let notes_label = make_wrapping_label_with(
+                mtm,
+                &notes_text,
+                rect(SPACE_3, SPACE_3, w, 400.0),
+                &font(TEXT_BASE, Weight::Regular),
+                &theme::TEXT_PRIMARY.color(),
+            );
+            let fit_h = notes_label.fittingSize().height.ceil().max(180.0);
+            let doc = FlippedView::new_with_frame(mtm, rect(0.0, 0.0, w + 24.0, fit_h + 24.0));
+            notes_label.setFrame(rect(SPACE_3, SPACE_3, w, fit_h + 8.0));
+            doc.addSubview(&notes_label);
+            sheet.notes_scroll.setDocumentView(Some(&doc));
+
+            sheet
+                .download_button
+                .setTitle(ns_string!("Instalar e reiniciar"));
+            sheet.download_button.setEnabled(true);
+            sheet.dismiss_button.setHidden(true);
         }
 
         if st.downloading {

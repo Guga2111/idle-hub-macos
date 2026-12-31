@@ -4,7 +4,22 @@ Versão gratuita do **Idle Hub** para macOS (cumulativa pós-MVP): um hub nativo
 
 ---
 
-## Novidades desta versão (`0.3.0`)
+## Novidades desta versão (`0.4.0`)
+
+- **Redesign completo do Idle Hub (AppKit + WebKit):**
+  - **6 temas sincronizados × Claro/Escuro + Alto Contraste** (*Obsidiana*, *Esmeralda*, *Âmbar*, *GBA Clássico*, *Pokébola Arcade* e *Fliperama Neon*) com contraste WCAG AA verificado em testes automatizados nos 12 modos;
+  - **Seletor de temas 2×3 com miniaturas ao vivo** em Ajustes (`⌘,`), mostrando prévia da barra lateral, barra superior, cards, cantos e acento de cada tema;
+  - **Shell macOS refinado:** atalhos `⌘1`–`⌘4` com keycaps hairline estilo Raycast na barra lateral e na Grade, controle segmentado Foco/Grade limpo, botões com feedback tátil, ícones SF Symbols consistentes (incluindo janelas pop-out `⧉`) e cantos pixelados nos temas Arcade.
+- **Central pokeAFK (`⌘⇧K`) e Motor v2.6.5 calibrado:**
+  - Simulador de **Hunts**, **Calculadora** (PvP / Farm / Coringa + Comparar A × B), **Farm XP & Analisador**, **Radar de Mercado**, **Bolsa multi-conta**, **Lives parceiras**, **Histórico com gráfico de XP**, **Guia / Tier List / Matriz de 19 tipos** e **Diagnóstico**;
+  - Correções no motor de cálculo pokeAFK usando dados reais (`real_data.json`), abates/h de golpes em área por bando, XP efetivo vs medido e Tier List filtrada para espécies realmente lançadas;
+  - Nova UI 100% tokenizada (zero cores hardcoded), barras de progresso com marcas de limiar `25% / 50% / 75%`, badges semânticas de risco (`Seguro`, `Perigo`, `Alto risco`) e modo painel lateral responsivo.
+- **Monitor de caçadas (`⌥⌘M`) redesenhado como HUD flutuante:**
+  - Sincronizado com todos os 6 temas do app, faixa KPI 4 colunas (`Ativas`, `XP/h`, `Abates/h`, `Ações`), cartões por conta com barra de XP com marcas de limiar e botões de ação prioritária (`Votar agora`, `Sem poções`, `Focar conta`).
+- **Extensões por conta (`WKWebExtension`, macOS 15.4+):**
+  - Suporte nativo para aprovar e isolar pastas de extensão por perfil de conta direto no menu da barra lateral, com revisão de permissões e isolamento completo entre contas.
+
+### Recursos que já vinham da `0.3.0` e `0.2.0`
 
 - **TopIdle ao lado do jogo:** **Votar no TopIdle** (nas fichas com vínculo verificado, como **Foliary**) e **Ranking mensal do TopIdle** agora abrem no painel lateral, sem sair do Idle Hub e sem recarregar as contas abertas. O link leva só o identificador do jogo, nunca dados da sua conta, do perfil ou do Mac.
 - **Página completa do canal das lives:** no painel lateral (`⌘⌥L`), cole o link de um canal da Twitch ou da Kick e clique em **Abrir canal** (ou tecle Return) para ver a página oficial do canal, com chat. **Assistir** continua carregando só o player. Nada toca antes de um desses cliques.
@@ -61,19 +76,16 @@ Versão gratuita do **Idle Hub** para macOS (cumulativa pós-MVP): um hub nativo
 
 ---
 
-## Atualizando a partir da `v0.2.0`
+## Atualizando a partir da `v0.3.0` (ou `v0.2.0`)
 
-A versão `0.3.0` mantém o mesmo **`CFBundleIdentifier` (`com.idlehub.macos`)**, o mesmo diretório de estado (**`~/Library/Application Support/IdleHub/idle-hub.sqlite3`**), os mesmos serviços nas Chaves do macOS (`com.idlehub.macos.device-link` e `com.idlehub.macos.game-login`) e os mesmos perfis isolados do WebKit de cada conta (`WKWebsiteDataStore` por UUID). Não há migração de banco: o esquema continua em `user_version` 3.
+A versão `0.4.0` mantém o mesmo **`CFBundleIdentifier` (`com.idlehub.macos`)**, o mesmo diretório de estado (**`~/Library/Application Support/IdleHub/idle-hub.sqlite3`**), os mesmos serviços nas Chaves do macOS (`com.idlehub.macos.device-link` e `com.idlehub.macos.game-login`) e os mesmos perfis isolados do WebKit de cada conta (`WKWebsiteDataStore` por UUID). As novas tabelas e colunas são aplicadas automaticamente por migrações aditivas do SQLite, sem perder grupos, contas, saves, histórico nem logins do cofre.
 
-Para atualizar mantendo grupos, contas, saves, histórico, logins do cofre e o modo de visualização (Foco ou Grade):
+Para atualizar mantendo todos os seus dados:
 
 1. Encerre o Idle Hub em execução com **`⌘Q`** (ou pelo menu da barra de menus → **Sair do Idle Hub**).
-2. Abra o novo `Idle-Hub-0.3.0-macos-arm64.dmg` e arraste **`Idle Hub.app`** para **`Applications`**, escolhendo **Substituir**.
-3. Reabra o **Idle Hub**. Suas contas reabrem com os mesmos perfis e saves. Na primeira abertura, o app cria o perfil web do painel lateral (guardado junto com o resto do estado local).
-4. O painel lateral começa sem login: na `0.2.0` o player das lives não guardava sessão e o TopIdle abria no navegador. Entre uma vez no TopIdle, na Twitch ou na Kick pelo painel; daí em diante o login fica guardado. O login que você já tem no navegador padrão não é copiado para o painel.
-5. *(Builds open-source com assinatura ad-hoc)* Como a assinatura *ad-hoc* muda a cada compilação, o macOS pode pedir de novo a autorização do Gatekeeper na primeira abertura (**Ajustes do Sistema → Privacidade e Segurança → Abrir Mesmo Assim**, ou `xattr -cr "/Applications/Idle Hub.app"`) e pedir confirmação para o app acessar os itens que ele já tinha nas Chaves do macOS. Escolha **Permitir sempre** para não ver o pedido de novo.
-
-**Vindo da `v0.1.0`?** Os mesmos passos valem: na primeira abertura, o banco é atualizado de forma aditiva (`user_version` 2 → 3, criando a tabela `catalog_snapshot`) sem perder contas nem sessões salvas.
+2. Abra o novo `Idle-Hub-0.4.0-macos-arm64.dmg` e arraste **`Idle Hub.app`** para **`Applications`**, escolhendo **Substituir**.
+3. Reabra o **Idle Hub**. Suas contas reabrem com os mesmos perfis e saves.
+4. *(Builds open-source com assinatura ad-hoc)* Como a assinatura *ad-hoc* muda a cada compilação, o macOS pode pedir de novo a autorização do Gatekeeper na primeira abertura (**Ajustes do Sistema → Privacidade e Segurança → Abrir Mesmo Assim**, ou `xattr -cr "/Applications/Idle Hub.app"`) e pedir confirmação para o app acessar os itens que ele já tinha nas Chaves do macOS. Escolha **Permitir sempre** para não ver o pedido de novo.
 
 ---
 

@@ -347,6 +347,8 @@ struct SessionRuntime {
     /// Quando a sessão foi aberta nesta execução (segundos Unix); `None` com ela encerrada.
     /// Reconexões automáticas e o despertar do Mac não mexem aqui: é a mesma sessão.
     opened_at: Option<i64>,
+    /// Última recarga para liberar RAM, manual ou automática.
+    ram_reloaded_at: Option<i64>,
     /// Último heartbeat JS respondido com sucesso (segundos Unix).
     last_heartbeat_ok_at: Option<i64>,
     /// Início da falha contínua atual (segundos Unix), para detectar queda prolongada.
@@ -487,6 +489,7 @@ impl RecoveryManager {
                 last_http_status: None,
                 next_retry_delay_ms: None,
                 opened_at: Some(now),
+                ram_reloaded_at: None,
                 last_heartbeat_ok_at: Some(now),
                 disconnected_since: None,
                 prolonged_reopen_triggered: false,
@@ -500,6 +503,26 @@ impl RecoveryManager {
             .get(&account_id)
             .filter(|rt| rt.state != SessionHealthState::Closed)
             .and_then(|rt| rt.opened_at)
+    }
+
+    pub fn note_ram_reload(&mut self, account_id: Uuid, now: i64) {
+        if let Some(rt) = self.sessions.get_mut(&account_id) {
+            rt.ram_reloaded_at = Some(now);
+        }
+    }
+
+    /// A recarga automática de RAM espera `min_age_secs` desde a abertura **e** desde a última
+    /// recarga: há jogos que continuam acima do limite logo depois de recarregar.
+    pub fn ram_reload_due(&self, account_id: Uuid, now: i64, min_age_secs: i64) -> bool {
+        let Some(opened_at) = self.session_opened_at(account_id) else {
+            return false;
+        };
+        let last_reload = self
+            .sessions
+            .get(&account_id)
+            .and_then(|rt| rt.ram_reloaded_at)
+            .unwrap_or(opened_at);
+        now - opened_at.max(last_reload) >= min_age_secs
     }
 
     pub fn set_last_http_status(&mut self, account_id: Uuid, status: Option<u16>) {
@@ -1800,6 +1823,25 @@ mod tests {
             classify_wk_navigation_error("NSURLErrorDomain", -1004, "Could not connect to the server."),
             NavigationErrorClass::Recoverable(msg) if msg.contains("-1004")
         ));
+    }
+
+    #[test]
+    fn heavy_tab_is_reloaded_for_ram_once_per_interval_not_on_every_check() {
+        const FOUR_HOURS: i64 = 4 * 3_600;
+        let mut mgr = RecoveryManager::new(RecoveryConfig::new(vec![2_000]));
+        let acc = make_test_account("https://game.example.com/play", "Conta 1");
+        assert!(!mgr.ram_reload_due(acc.id, FOUR_HOURS, FOUR_HOURS));
+        mgr.register_active_session(&acc, "Jogo Teste", 0);
+
+        // 12 h com a aba sempre pesada, verificada a cada 15 s como no app.
+        let mut reloads = Vec::new();
+        for now in (0..=3 * FOUR_HOURS).step_by(15) {
+            if mgr.ram_reload_due(acc.id, now, FOUR_HOURS) {
+                mgr.note_ram_reload(acc.id, now);
+                reloads.push(now);
+            }
+        }
+        assert_eq!(reloads, [FOUR_HOURS, 2 * FOUR_HOURS, 3 * FOUR_HOURS]);
     }
 
     #[test]

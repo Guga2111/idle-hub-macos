@@ -142,7 +142,7 @@
       <!-- Radar do Mercado -->
       <section id="tab-radar" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-radar" data-tab-panel="radar">
         <div class="notice notice-info">
-          <svg class="icon icon-accent" style="margin-top:2px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon icon-accent icon-notice" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="9"/>
             <line x1="12" y1="16" x2="12" y2="12"/>
             <line x1="12" y1="8" x2="12.01" y2="8"/>
@@ -394,12 +394,12 @@
         <p class="card-subtitle">
           Selecione um arquivo <code>.json</code> exportado anteriormente ou cole o conteúdo abaixo. Regras, histórico e estados de treinador são mesclados sem duplicar registros.
         </p>
-        <div class="toolbar-group" style="margin: 10px 0;">
+        <div class="toolbar-group my-sm">
           <button id="restore-pick-file" class="btn btn-secondary btn-sm" type="button">Escolher arquivo .json…</button>
         </div>
         <textarea id="restore-json-input" class="json-textarea" rows="8" placeholder='{"schema_version": 1, "radar_rules": [...], ...}'></textarea>
         <div id="restore-error" class="form-error is-hidden" role="alert"></div>
-        <div class="form-actions" style="margin-top: 10px;">
+        <div class="form-actions">
           <button id="restore-cancel-btn" class="btn btn-ghost" type="button">Cancelar</button>
           <button id="restore-confirm-btn" class="btn btn-primary" type="button">Importar backup</button>
         </div>

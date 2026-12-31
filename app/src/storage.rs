@@ -44,6 +44,7 @@ const AUTO_OPTIMIZE_RAM_HOURS_KEY: &str = "auto_optimize_ram_hours";
 const VOTE_REMINDER_ENABLED_KEY: &str = "vote_reminder_enabled";
 const POKEAFK_ALERT_PREFS_KEY: &str = "pokeafk_alert_prefs";
 const LIVE_QUEUE_KEY: &str = "live_queue";
+const ACCOUNT_EXTENSIONS_KEY: &str = "account_extensions";
 const MONITOR_PINNED_KEY: &str = "hunt_monitor_pinned";
 const LAST_UPDATE_CHECK_AT_KEY: &str = "last_update_check_at";
 const DISMISSED_UPDATE_VERSION_KEY: &str = "dismissed_update_version";
@@ -1058,6 +1059,14 @@ impl HubStorage {
 
     pub fn save_live_queue_json(&mut self, json: &str) -> Result<(), HubError> {
         self.save_state_text(LIVE_QUEUE_KEY, json)
+    }
+
+    pub fn load_account_extensions_json(&self) -> Result<Option<String>, HubError> {
+        self.load_state_text(ACCOUNT_EXTENSIONS_KEY)
+    }
+
+    pub fn save_account_extensions_json(&mut self, json: &str) -> Result<(), HubError> {
+        self.save_state_text(ACCOUNT_EXTENSIONS_KEY, json)
     }
 
     /// Monitor de caçadas acima das outras janelas.
@@ -2366,8 +2375,9 @@ impl HubStorage {
         Ok(deleted > 0)
     }
 
-    /// Agrega sessões válidas (`active_minutes >= 5.0`) por hunt para alimentar
-    /// a coluna **Medido** na aba Hunts e substituir o desconto estimado em hunts de risco alto.
+    /// Agrega sessões válidas (`active_minutes >= 5.0`) por hunt e por build de Pokémon
+    /// para alimentar a coluna **Medido** na aba Hunts sem atribuir sessões de um Pokémon
+    /// forte a outros Pokémon de espécie/nível incompatíveis.
     pub fn measured_xp_by_hunt(
         &self,
         account_id: Option<Uuid>,
@@ -2377,7 +2387,7 @@ impl HubStorage {
             .conn
             .prepare(
                 "SELECT hunt_name, active_minutes, idle_minutes, kills, faints,
-                        total_xp, xp_per_hour_active, xp_per_hour_real, ended_at
+                        total_xp, xp_per_hour_active, xp_per_hour_real, ended_at, pokemon_build
                  FROM pokeafk_farm_sessions
                  WHERE active_minutes >= ?1
                    AND (?2 IS NULL OR account_id = ?2)
@@ -2397,9 +2407,21 @@ impl HubStorage {
                     r.get::<_, f64>(6)?,
                     r.get::<_, f64>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(map_db_err)?;
+
+        struct BuildAccum {
+            display_build: String,
+            session_count: usize,
+            active_mins: f64,
+            total_mins: f64,
+            total_kills: u64,
+            total_xp: f64,
+            weighted_real_xp: f64,
+            last_recorded_at: i64,
+        }
 
         struct Accum {
             display_name: String,
@@ -2412,12 +2434,24 @@ impl HubStorage {
             weighted_active_xp: f64,
             weighted_real_xp: f64,
             last_recorded_at: i64,
+            unattributed_sessions: usize,
+            builds: HashMap<String, BuildAccum>,
         }
 
         let mut grouped: HashMap<String, Accum> = HashMap::new();
         for row in rows {
-            let (hunt_name, active, idle, kills, faints, total_xp, xp_act, xp_real, ended_at) =
-                row.map_err(map_db_err)?;
+            let (
+                hunt_name,
+                active,
+                idle,
+                kills,
+                faints,
+                total_xp,
+                xp_act,
+                xp_real,
+                ended_at,
+                pokemon_build,
+            ) = row.map_err(map_db_err)?;
             let clean_name = hunt_name.trim().to_string();
             if clean_name.is_empty() {
                 continue;
@@ -2436,6 +2470,8 @@ impl HubStorage {
                 weighted_active_xp: 0.0,
                 weighted_real_xp: 0.0,
                 last_recorded_at: ended_at,
+                unattributed_sessions: 0,
+                builds: HashMap::new(),
             });
             entry.session_count += 1;
             entry.active_mins += active_clean;
@@ -2447,6 +2483,35 @@ impl HubStorage {
             entry.weighted_real_xp += xp_real.max(0.0) * total_clean;
             if ended_at > entry.last_recorded_at {
                 entry.last_recorded_at = ended_at;
+            }
+
+            let clean_build = pokemon_build
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(build_str) = clean_build {
+                let b_key = build_str.to_ascii_lowercase();
+                let b_acc = entry.builds.entry(b_key).or_insert_with(|| BuildAccum {
+                    display_build: build_str.to_string(),
+                    session_count: 0,
+                    active_mins: 0.0,
+                    total_mins: 0.0,
+                    total_kills: 0,
+                    total_xp: 0.0,
+                    weighted_real_xp: 0.0,
+                    last_recorded_at: ended_at,
+                });
+                b_acc.session_count += 1;
+                b_acc.active_mins += active_clean;
+                b_acc.total_mins += total_clean;
+                b_acc.total_kills += kills.max(0) as u64;
+                b_acc.total_xp += total_xp.max(0.0);
+                b_acc.weighted_real_xp += xp_real.max(0.0) * total_clean;
+                if ended_at > b_acc.last_recorded_at {
+                    b_acc.last_recorded_at = ended_at;
+                }
+            } else {
+                entry.unattributed_sessions += 1;
             }
         }
 
@@ -2477,6 +2542,33 @@ impl HubStorage {
                 0.0
             };
 
+            let mut by_build: Vec<crate::game_modules::pokeafk::models::MeasuredBuildStats> = acc
+                .builds
+                .into_values()
+                .map(|b| {
+                    let b_xp_real = if b.total_xp > 0.0 && b.total_mins > 0.0 {
+                        b.total_xp / (b.total_mins / 60.0)
+                    } else if b.total_mins > 0.0 {
+                        b.weighted_real_xp / b.total_mins
+                    } else {
+                        0.0
+                    };
+                    let b_kph = if b.active_mins > 0.0 {
+                        b.total_kills as f64 / (b.active_mins / 60.0)
+                    } else {
+                        0.0
+                    };
+                    crate::game_modules::pokeafk::models::MeasuredBuildStats {
+                        pokemon_build: b.display_build,
+                        session_count: b.session_count,
+                        avg_xp_per_hour_real: b_xp_real.round(),
+                        avg_kills_per_hour: (b_kph * 10.0).round() / 10.0,
+                        last_recorded_at: b.last_recorded_at,
+                    }
+                })
+                .collect();
+            by_build.sort_by_key(|a| std::cmp::Reverse(a.last_recorded_at));
+
             let key = acc.display_name.clone();
             out.insert(
                 key,
@@ -2491,6 +2583,8 @@ impl HubStorage {
                     avg_kills_per_hour: (avg_kills_h * 10.0).round() / 10.0,
                     faint_rate_per_hour: (faint_rate_h * 100.0).round() / 100.0,
                     last_recorded_at: acc.last_recorded_at,
+                    by_build,
+                    unattributed_sessions: acc.unattributed_sessions,
                 },
             );
         }

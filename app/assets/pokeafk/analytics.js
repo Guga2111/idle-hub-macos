@@ -61,8 +61,9 @@
 
   // Estado local preservado entre atualizações passivas
   var local = {
-    // Hunts 2.5.5
+    // Hunts 2.6.4
     huntsAccountId: "",
+    huntsSubmode: "detail", // "spots" | "detail" | "route"
     huntsLastSim: null,
     huntsMoves: [],
     huntsMovesSource: "default",
@@ -71,8 +72,21 @@
     huntsCompareAllRows: null,
     huntsAutoSimulated: false,
     huntsAutoSelectedOwned: false,
+    huntsRouteId: "",
+    huntsRouteRegion: "",
+    huntsRouteSearch: "",
+    huntsRouteSim: null,
 
-    // Calculadora
+    // Calculadora 2.6.4
+    calcSubmode: "all", // "mine" | "all" | "compare"
+    calcPreset: "lv450_sinnoh",
+    calcSpecies: "Tyranitar",
+    calcBuild: "farm", // "coringa" | "farm" | "pvp"
+    calcSearch: "",
+    calcTypeFilter: "",
+    calcRankings: null,
+    calcRankingsRequested: false,
+    calcMineShiny: false,
     calcLastResult: null,
     calcAutoCompared: false,
 
@@ -329,54 +343,88 @@
 
   function initHuntsTab(container, state) {
     container.innerHTML =
-      '<div id="hunts-account-pills" class="account-pills"></div>' +
-      '<div class="hunts-2col">' +
+      '<div class="hunts-topbar">' +
+      '  <div class="submode-bar" id="hunts-submode-bar" role="tablist" aria-label="Modo de Hunts">' +
+      '    <button type="button" class="submode-btn" data-hunts-mode="spots">Melhores spots</button>' +
+      '    <button type="button" class="submode-btn is-active" data-hunts-mode="detail">Um Pokémon em detalhe</button>' +
+      '    <button type="button" class="submode-btn" data-hunts-mode="route">Simular uma rota</button>' +
+      "  </div>" +
+      '  <div id="hunts-account-pills" class="account-pills"></div>' +
+      "</div>" +
+      '<div id="hunts-mode-spots" class="is-hidden">' +
+      '  <div class="card">' +
+      '    <div class="card-header"><div><h2>Melhores Spots · Todos os Seus Pokémon</h2><p class="card-subtitle">Ranking automático do melhor spot seguro para cada Pokémon lido do Time e do PC.</p></div><button id="hunts-spots-refresh" class="btn btn-primary btn-sm" type="button">Atualizar comparativo</button></div>' +
+      '    <div id="hunts-spots-body" class="table-wrap"><div class="empty-state">Calculando melhores spots para o seu Time e PC…</div></div>' +
+      "  </div>" +
+      "</div>" +
+      '<div id="hunts-mode-route" class="is-hidden">' +
+      '  <div class="route-sim-2col">' +
+      '    <div class="card">' +
+      '      <div class="card-header"><h2>1. Seu Pokémon</h2></div>' +
+      '      <label class="field"><span>Quem vai farmar</span><select id="route-owned-picker"></select></label>' +
+      '      <div class="card-header mt-md"><h2>2. Rota</h2></div>' +
+      '      <div class="form-grid grid-1col">' +
+      '        <label class="field"><span>Região</span><select id="route-region-filter"><option value="">Todas as regiões</option></select></label>' +
+      '        <label class="field"><span>Buscar</span><input id="route-search-input" type="search" placeholder="Ex.: Ralts, Magcargo, Tropius…" /></label>' +
+      "      </div>" +
+      '      <div id="route-picker-list" class="route-list-box"></div>' +
+      "    </div>" +
+      '    <div id="hunts-route-sim-output" class="stack-list"><div class="empty-state">Selecione uma rota à esquerda para simular o rendimento do seu Pokémon e comparar todo o seu time.</div></div>' +
+      "  </div>" +
+      "</div>" +
+      '<div id="hunts-mode-detail" class="hunts-2col">' +
       '  <div class="hunts-left-col">' +
       '    <div class="card">' +
       '      <div class="card-header"><h2>Seu Pokémon</h2></div>' +
+      '      <label class="field mb-sm"><span>Origem (Time / PC da conta)</span><select id="hunts-owned-picker"></select></label>' +
       '      <div id="hunts-mon-summary" class="mon-summary-box"></div>' +
-      '      <div class="form-grid">' +
-      '        <label class="field field-full"><span>Origem (Time / PC da conta)</span><select id="hunts-owned-picker"></select></label>' +
-      '        <label class="field"><span>Espécie</span><input id="hunts-species" type="text" list="pokeafk-species-datalist" value="Blastoise" placeholder="Ex.: Tyranitar, Blastoise" /></label>' +
-      '        <label class="field"><span>Nível</span><input id="hunts-level" type="number" min="1" max="1000" value="133" /></label>' +
-      '        <label class="field"><span>IV médio (%)</span><input id="hunts-iv-pct" type="number" min="0" max="100" step="0.1" value="50" /></label>' +
-      '        <label class="field"><span>Natureza</span><select id="hunts-nature"></select></label>' +
-      '        <label class="checkbox-field field-full"><input id="hunts-shiny" type="checkbox" /><span>Pokémon Shiny (1,5× atributos)</span></label>' +
-      "      </div>" +
-      '      <div style="margin-top:12px;"><div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;"><div class="field-group-label" style="margin:0;">Golpes ativos (2×2)</div><span id="hunts-moves-source" class="badge badge-neutral">Padrão</span></div><div id="hunts-moves-grid" class="moves-grid-2x2"></div><div id="hunts-move-editor" class="is-hidden" style="display:flex;gap:6px;margin-top:6px;align-items:center;"><input id="hunts-move-edit-input" type="text" list="pokeafk-moves-datalist" placeholder="Digite o golpe (ex.: Surf, Ice Beam)…" style="flex:1;" /><button id="hunts-move-edit-apply" class="btn btn-primary btn-sm" type="button">Aplicar</button><button id="hunts-move-edit-cancel" class="btn btn-ghost btn-sm" type="button">✕</button></div></div>' +
-      '      <div class="toolbar-group" style="margin-top:6px;">' +
+      '      <div class="mt-sm"><div class="row-between mb-sm"><div class="field-group-label mb-0">Golpes ativos (2×2)</div><span id="hunts-moves-source" class="badge badge-neutral">Padrão</span></div><div id="hunts-moves-grid" class="moves-grid-2x2"></div><div id="hunts-move-editor" class="is-hidden row-inline mt-sm"><input id="hunts-move-edit-input" type="text" class="flex-1" list="pokeafk-moves-datalist" placeholder="Digite o golpe (ex.: Surf, Earthquake)…" /><button id="hunts-move-edit-apply" class="btn btn-primary btn-sm" type="button">Aplicar</button><button id="hunts-move-edit-cancel" class="btn btn-ghost btn-sm" type="button" aria-label="Cancelar edição">Cancelar</button></div></div>' +
+      '      <div class="toolbar-group mt-sm">' +
       '        <button id="hunts-btn-simulate" class="btn btn-primary btn-sm" type="button">Simular com mudanças</button>' +
       '        <button id="hunts-btn-perfect-moves" class="btn btn-secondary btn-sm" type="button">Moveset perfeito</button>' +
       '        <button id="hunts-btn-compare-all" class="btn btn-ghost btn-sm" type="button">Comparar todos</button>' +
       "      </div>" +
+      '      <details class="collapse-box mt-sm">' +
+      '        <summary><span>Editar espécie, nível, IV e Shiny</span><span class="collapse-summary-meta">Simulação livre</span></summary>' +
+      '        <div class="collapse-body">' +
+      '          <div class="form-grid">' +
+      '            <label class="field"><span>Espécie</span><input id="hunts-species" type="text" list="pokeafk-species-datalist" value="Blastoise" placeholder="Ex.: Tyranitar, Blastoise" /></label>' +
+      '            <label class="field"><span>Nível</span><input id="hunts-level" type="number" min="1" max="1000" value="133" /></label>' +
+      '            <label class="field"><span>IV médio (%)</span><input id="hunts-iv-pct" type="number" min="0" max="100" step="0.1" value="50" /></label>' +
+      '            <label class="field"><span>Natureza</span><select id="hunts-nature"></select></label>' +
+      '            <label class="checkbox-field field-full"><input id="hunts-shiny" type="checkbox" /><span>Pokémon Shiny (1,5× atributos)</span></label>' +
+      '            <label class="checkbox-field field-full"><input id="hunts-exp-share" type="checkbox" /><span>Exp. Share ativo (divide XP do Pokémon no time)</span></label>' +
+      "          </div>" +
+      "        </div>" +
+      "      </details>" +
       "    </div>" +
       '    <div class="card">' +
       '      <div class="card-header"><h2>Filtros da Caçada</h2></div>' +
       '      <div class="form-grid">' +
       '        <label class="field"><span>Risco aceito</span><select id="hunts-filter-risk"><option value="">Todos os riscos</option><option value="safe">Seguro (≤ 25%)</option><option value="danger">Até Perigo (≤ 50%)</option></select></label>' +
-      '        <label class="field"><span>Buscar Hunt</span><input id="hunts-filter-search" type="search" placeholder="Ex.: Magcargo…" /></label>' +
+      '        <label class="field"><span>Buscar Hunt</span><input id="hunts-filter-search" type="search" placeholder="Ex.: Magcargo, Tropius…" /></label>' +
       '        <label class="checkbox-field"><input id="hunts-vip" type="checkbox" /><span>VIP (+25% XP)</span></label>' +
       '        <label class="checkbox-field"><input id="hunts-include-passes" type="checkbox" checked /><span>Incluir Pesca/Passes</span></label>' +
       "      </div>" +
-      '      <div style="margin-top:12px;">' +
-      '        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">' +
-      '          <div id="hunts-regions-label" class="field-group-label" style="margin:0;">Regiões</div>' +
-      '          <div style="display:flex;gap:4px;">' +
-      '            <button id="hunts-regions-all" class="btn btn-ghost btn-sm" type="button" style="padding:2px 6px;font-size:11px;">Todas</button>' +
-      '            <button id="hunts-regions-none" class="btn btn-ghost btn-sm" type="button" style="padding:2px 6px;font-size:11px;">Nenhuma</button>' +
+      '      <div class="mt-md">' +
+      '        <div class="row-between mb-sm">' +
+      '          <div id="hunts-regions-label" class="field-group-label mb-0">Regiões</div>' +
+      '          <div class="row-inline-nowrap">' +
+      '            <button id="hunts-regions-all" class="btn btn-ghost btn-xs" type="button">Todas</button>' +
+      '            <button id="hunts-regions-none" class="btn btn-ghost btn-xs" type="button">Nenhuma</button>' +
       "          </div>" +
       "        </div>" +
       '        <div id="hunts-region-chips" class="chip-group"></div>' +
       "      </div>" +
-      '      <details id="hunts-trainer-details" class="collapse-box" style="margin-top:10px;">' +
-      '        <summary><span>Treinador, Insígnias e Bônus XP</span><span id="hunts-trainer-summary" class="collapse-summary-meta">8·8·8 · 1,00× XP</span></summary>' +
+      '      <details id="hunts-trainer-details" class="collapse-box mt-sm">' +
+      '        <summary><span>Treinador, Insígnias e Bônus XP</span><span id="hunts-trainer-summary" class="collapse-summary-meta">8·8·8·8 · 1,00× XP</span></summary>' +
       '        <div class="collapse-body">' +
       '          <div class="form-grid">' +
       '            <label class="field"><span>Nível Treinador</span><input id="hunts-filter-tlvl" type="number" min="1" max="2000" placeholder="Todos" /></label>' +
       '            <label class="field"><span>Meta (Nv. Pokémon)</span><input id="hunts-target-level" type="number" min="2" max="1000" placeholder="Ex.: 150" /></label>' +
-      '            <label class="field field-full"><span>Bônus total de XP × (VIP 1,25 · Boost · Clã)</span><input id="hunts-xp-bonus" type="number" min="0.1" max="100" step="0.01" value="1.00" /></label>' +
+      '            <label class="field field-full"><span>Bônus total de XP × (VIP 1,25 · Voto · Clã · Discord)</span><input id="hunts-xp-bonus" type="number" min="0.1" max="100" step="0.01" value="1.00" /></label>' +
       "          </div>" +
-      '          <div style="margin-top:10px;"><div class="field-group-label">Insígnias por região (0–8)</div>' +
+      '          <div class="mt-sm"><div class="field-group-label">Insígnias por região (0–8)</div>' +
       '            <div class="badges-grid">' +
       '              <label class="field"><span>Kanto</span><input id="hunts-badge-kanto" type="number" min="0" max="8" value="8" /></label>' +
       '              <label class="field"><span>Johto</span><input id="hunts-badge-johto" type="number" min="0" max="8" value="8" /></label>' +
@@ -396,20 +444,21 @@
       '      <div id="hunts-compare-all-body" class="table-wrap"></div>' +
       "    </div>" +
       '    <div class="card">' +
-      '      <div class="card-header"><div><h2>Ranking Completo de Caçadas</h2><p class="card-subtitle">Clique nos cabeçalhos para ordenar · Medido usa sessões reais ≥ 5 min.</p></div><span id="hunts-results-count" class="muted-label">0 hunts</span></div>' +
+      '      <div class="card-header"><div><h2>Ranking Completo de Caçadas</h2><p class="card-subtitle">Clique em uma linha para simular a rota · Medido usa sessões reais ≥ 5 min.</p></div><span id="hunts-results-count" class="muted-label">0 hunts</span></div>' +
       '      <div class="table-wrap">' +
       '        <table class="data-table">' +
       '          <thead id="hunts-table-head"><tr>' +
-      '            <th>Hunt / Região</th>' +
-      '            <th class="num" aria-sort="descending"><button type="button" class="sort-btn is-sorted" data-sort="effective_xp_per_hour">XP/h ↓</button></th>' +
-      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="xp_per_kill">XP/Abate</button></th>' +
-      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="pokemon_xp_per_hour">XP Poké/h</button></th>' +
+      '            <th class="col-rank">#</th>' +
+      '            <th>Caçada</th>' +
+      '            <th class="num">Nível</th>' +
       '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="kills_per_hour">Abates/h</button></th>' +
-      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="risk_pct">Dano/Abate</button></th>' +
+      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="risk_pct">Segurança</button></th>' +
+      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="xp_per_kill">XP/Abate</button></th>' +
+      '            <th class="num" aria-sort="descending"><button type="button" class="sort-btn is-sorted" data-sort="effective_xp_per_hour">XP/h ↓</button></th>' +
+      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="pokemon_xp_per_hour">XP Poké/h</button></th>' +
       '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="measured_xp_per_hour">Medido</button></th>' +
-      '            <th class="num" aria-sort="none"><button type="button" class="sort-btn" data-sort="time_to_next_level_secs">Próx. Nv.</button></th>' +
       "          </tr></thead>" +
-      '          <tbody id="hunts-table-body"><tr><td colspan="8" style="text-align:center;color:var(--text-secondary);padding:16px;">Carregando simulação…</td></tr></tbody>' +
+      '          <tbody id="hunts-table-body"><tr><td colspan="9" class="cell-center">Carregando simulação…</td></tr></tbody>' +
       "        </table>" +
       "      </div>" +
       "    </div>" +
@@ -419,12 +468,91 @@
     container.dataset.initialized = "1";
     populateHuntsChips(state);
 
+    document.getElementById("hunts-submode-bar").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-hunts-mode]");
+      if (!btn) return;
+      switchHuntsSubmode(btn.getAttribute("data-hunts-mode") || "detail");
+    });
+
+    document.getElementById("hunts-spots-refresh").addEventListener("click", function () {
+      hub.sendAction("hunts_compare_all", {
+        account_id: local.huntsAccountId || null,
+        filters: readHuntsFilters()
+      });
+    });
+
+    document.getElementById("route-owned-picker").addEventListener("change", function (ev) {
+      var key = ev.target.value;
+      if (key) {
+        var owned = allOwnedPokemon(hub.getState(), "");
+        for (var i = 0; i < owned.length; i++) {
+          if (owned[i].key === key) {
+            var mainPicker = document.getElementById("hunts-owned-picker");
+            if (mainPicker) mainPicker.value = key;
+            applyOwnedPokemonToHunts(owned[i]);
+            break;
+          }
+        }
+      }
+      if (local.huntsRouteId) runRouteSimulation(local.huntsRouteId);
+    });
+
+    document.getElementById("route-region-filter").addEventListener("change", function (ev) {
+      local.huntsRouteRegion = ev.target.value || "";
+      renderRoutePickerList(hub.getState());
+    });
+
+    document.getElementById("route-search-input").addEventListener("input", function (ev) {
+      local.huntsRouteSearch = (ev.target.value || "").trim().toLowerCase();
+      renderRoutePickerList(hub.getState());
+    });
+
+    document.getElementById("route-picker-list").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-route-id]");
+      if (!btn) return;
+      var rid = btn.getAttribute("data-route-id");
+      if (!rid) return;
+      local.huntsRouteId = rid;
+      renderRoutePickerList(hub.getState());
+      runRouteSimulation(rid);
+    });
+
+    document.getElementById("hunts-route-sim-output").addEventListener("click", function (ev) {
+      var jump = ev.target.closest("[data-jump-route]");
+      if (!jump) return;
+      var rid = jump.getAttribute("data-jump-route");
+      if (!rid) return;
+      local.huntsRouteId = rid;
+      renderRoutePickerList(hub.getState());
+      runRouteSimulation(rid);
+    });
+
+    document.getElementById("hunts-hero-wrap").addEventListener("click", function (ev) {
+      var card = ev.target.closest("[data-open-route]");
+      if (!card) return;
+      openRouteSimulatorFor(card.getAttribute("data-open-route"));
+    });
+
+    document.getElementById("hunts-table-body").addEventListener("click", function (ev) {
+      var tr = ev.target.closest("tr[data-open-route]");
+      if (!tr) return;
+      openRouteSimulatorFor(tr.getAttribute("data-open-route"));
+    });
+
     document.getElementById("hunts-account-pills").addEventListener("click", function (ev) {
       var pill = ev.target.closest("[data-hunts-acc]");
       if (!pill) return;
       local.huntsAccountId = pill.getAttribute("data-hunts-acc") || "";
       var st = hub.getState();
       syncHuntsAccountContext(st, true);
+      if (local.huntsSubmode === "spots") {
+        hub.sendAction("hunts_compare_all", {
+          account_id: local.huntsAccountId || null,
+          filters: readHuntsFilters()
+        });
+      } else if (local.huntsSubmode === "route" && local.huntsRouteId) {
+        runRouteSimulation(local.huntsRouteId);
+      }
     });
 
     document.getElementById("hunts-owned-picker").addEventListener("change", function (ev) {
@@ -454,14 +582,16 @@
     document.getElementById("hunts-species").addEventListener("change", function () {
       local.huntsMoves = [];
       local.huntsMovesSource = "default";
-      // Outra espécie já não é o Pokémon escolhido em "Origem".
       document.getElementById("hunts-owned-picker").value = "";
       runHuntsSimulation();
     });
-    ["hunts-level", "hunts-iv-pct", "hunts-nature", "hunts-shiny"].forEach(function (id) {
-      document.getElementById(id).addEventListener("change", function () {
-        local.huntsManualEdit = true;
-      });
+    ["hunts-level", "hunts-iv-pct", "hunts-nature", "hunts-shiny", "hunts-exp-share"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("change", function () {
+          local.huntsManualEdit = true;
+        });
+      }
     });
 
     var editSlotIdx = -1;
@@ -546,10 +676,7 @@
       hub.sendAction("hunts_perfect_moveset", { species: species, level: level });
     });
     document.getElementById("hunts-btn-compare-all").addEventListener("click", function () {
-      hub.sendAction("hunts_compare_all", {
-        account_id: local.huntsAccountId || null,
-        filters: readHuntsFilters()
-      });
+      switchHuntsSubmode("spots");
     });
     document.getElementById("hunts-close-compare-all").addEventListener("click", function () {
       document.getElementById("hunts-compare-all-card").classList.add("is-hidden");
@@ -560,6 +687,7 @@
       "hunts-iv-pct",
       "hunts-nature",
       "hunts-shiny",
+      "hunts-exp-share",
       "hunts-target-level",
       "hunts-xp-bonus",
       "hunts-badge-kanto",
@@ -576,19 +704,273 @@
       if (el) el.addEventListener("change", runHuntsSimulation);
     }
 
-    container.querySelector("thead").addEventListener("click", function (ev) {
-      var btn = ev.target.closest("[data-sort]");
-      if (!btn) return;
-      var key = btn.getAttribute("data-sort");
-      if (local.huntsSortKey === key) {
-        local.huntsSortDir = local.huntsSortDir === "desc" ? "asc" : "desc";
-      } else {
-        local.huntsSortKey = key;
-        local.huntsSortDir = key === "risk_pct" || key === "time_to_next_level_secs" ? "asc" : "desc";
+    var headEl = document.getElementById("hunts-table-head");
+    if (headEl) {
+      headEl.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-sort]");
+        if (!btn) return;
+        var key = btn.getAttribute("data-sort");
+        if (local.huntsSortKey === key) {
+          local.huntsSortDir = local.huntsSortDir === "desc" ? "asc" : "desc";
+        } else {
+          local.huntsSortKey = key;
+          local.huntsSortDir = key === "risk_pct" || key === "time_to_next_level_secs" ? "asc" : "desc";
+        }
+        updateHuntsSortHeaders();
+        renderHuntsResults();
+      });
+    }
+  }
+
+  function switchHuntsSubmode(mode) {
+    local.huntsSubmode = mode || "detail";
+    var btns = document.querySelectorAll("#hunts-submode-bar [data-hunts-mode]");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle("is-active", btns[i].getAttribute("data-hunts-mode") === local.huntsSubmode);
+    }
+    var spotsEl = document.getElementById("hunts-mode-spots");
+    var detailEl = document.getElementById("hunts-mode-detail");
+    var routeEl = document.getElementById("hunts-mode-route");
+    if (spotsEl) spotsEl.classList.toggle("is-hidden", local.huntsSubmode !== "spots");
+    if (detailEl) detailEl.classList.toggle("is-hidden", local.huntsSubmode !== "detail");
+    if (routeEl) routeEl.classList.toggle("is-hidden", local.huntsSubmode !== "route");
+
+    if (local.huntsSubmode === "spots") {
+      hub.sendAction("hunts_compare_all", {
+        account_id: local.huntsAccountId || null,
+        filters: readHuntsFilters()
+      });
+    } else if (local.huntsSubmode === "route") {
+      var st = hub.getState();
+      syncRoutePickerControls(st);
+      renderRoutePickerList(st);
+      if (!local.huntsRouteId) {
+        var idx = (st && st.catalog_meta && st.catalog_meta.hunts_index) || [];
+        var bestId = (local.huntsLastSim && local.huntsLastSim.results && local.huntsLastSim.results[0] && local.huntsLastSim.results[0].hunt_id) || (idx[0] && idx[0].id) || "";
+        local.huntsRouteId = bestId;
       }
-      updateHuntsSortHeaders();
-      renderHuntsResults();
+      if (local.huntsRouteId) {
+        renderRoutePickerList(st);
+        runRouteSimulation(local.huntsRouteId);
+      }
+    }
+  }
+
+  function openRouteSimulatorFor(huntId) {
+    if (!huntId) return;
+    local.huntsRouteId = huntId;
+    switchHuntsSubmode("route");
+  }
+
+  function syncRoutePickerControls(state) {
+    var rPicker = document.getElementById("route-owned-picker");
+    var mainPicker = document.getElementById("hunts-owned-picker");
+    if (rPicker) {
+      var prev = (mainPicker && mainPicker.value) || rPicker.value;
+      rPicker.innerHTML = ownedPickerOptionsHtml(state, local.huntsAccountId);
+      if (prev) rPicker.value = prev;
+    }
+    var regSel = document.getElementById("route-region-filter");
+    var regions = (state && state.catalog_meta && state.catalog_meta.regions) || [];
+    if (regSel && regSel.options.length <= 1 && regions.length) {
+      regSel.innerHTML =
+        '<option value="">Todas as regiões</option>' +
+        regions
+          .map(function (r) {
+            return '<option value="' + escapeHtml(r) + '">' + escapeHtml(r) + "</option>";
+          })
+          .join("");
+      if (local.huntsRouteRegion) regSel.value = local.huntsRouteRegion;
+    }
+  }
+
+  function renderRoutePickerList(state) {
+    var listEl = document.getElementById("route-picker-list");
+    if (!listEl) return;
+    var hunts = (state && state.catalog_meta && state.catalog_meta.hunts_index) || [];
+    var filtered = hunts.filter(function (h) {
+      if (local.huntsRouteRegion && h.region !== local.huntsRouteRegion) return false;
+      if (local.huntsRouteSearch) {
+        var hay = (h.name + " " + h.enemy_species + " " + h.region).toLowerCase();
+        if (hay.indexOf(local.huntsRouteSearch) === -1) return false;
+      }
+      return true;
     });
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="empty-state">Nenhuma rota encontrada.</div>';
+      return;
+    }
+    listEl.innerHTML = filtered
+      .slice(0, 120)
+      .map(function (h) {
+        var isSel = h.id === local.huntsRouteId;
+        return (
+          '<button type="button" class="route-list-item' +
+          (isSel ? " is-selected" : "") +
+          '" data-route-id="' +
+          escapeHtml(h.id) +
+          '">' +
+          pokemonSpriteHtml(h.enemy_species || h.name, { size: 28 }) +
+          '<div class="route-pick-body">' +
+          '  <div class="route-pick-name">' +
+          escapeHtml(h.name) +
+          "</div>" +
+          '  <div class="item-meta">Nv ' +
+          escapeHtml(h.level) +
+          " · " +
+          escapeHtml(h.region) +
+          "</div>" +
+          "</div>" +
+          "</button>"
+        );
+      })
+      .join("");
+  }
+
+  function buildCurrentHuntsPokemonPayload() {
+    var speciesEl = document.getElementById("hunts-species");
+    var species = (speciesEl && speciesEl.value.trim()) || "Blastoise";
+    var level = parseInt((document.getElementById("hunts-level") || {}).value, 10) || 100;
+    var ivPct = parseFloat((document.getElementById("hunts-iv-pct") || {}).value);
+    var nature = ((document.getElementById("hunts-nature") || {}).value) || "Hardy";
+    var targetRaw = (((document.getElementById("hunts-target-level") || {}).value) || "").trim();
+    var vip = Boolean((document.getElementById("hunts-vip") || {}).checked);
+    var isShiny = Boolean((document.getElementById("hunts-shiny") || {}).checked);
+    var expShare = Boolean((document.getElementById("hunts-exp-share") || {}).checked);
+    var xpBonus = parseFloat((document.getElementById("hunts-xp-bonus") || {}).value);
+    var tlvlRaw = (((document.getElementById("hunts-filter-tlvl") || {}).value) || "").trim();
+
+    var st = hub.getState();
+    var partyCount = 1;
+    var tStates = (st && st.trainer_states) || [];
+    for (var i = 0; i < tStates.length; i++) {
+      if (!local.huntsAccountId || tStates[i].account_id === local.huntsAccountId) {
+        var pc = (tStates[i].party || []).length;
+        if (pc > 0) {
+          partyCount = Math.min(6, pc);
+          break;
+        }
+      }
+    }
+    if (expShare && partyCount < 2) partyCount = 2;
+
+    return {
+      species: species,
+      level: level,
+      iv_pct: isNaN(ivPct) ? 50 : ivPct,
+      nature: nature,
+      vip_active: vip,
+      xp_bonus_mult: isNaN(xpBonus) || xpBonus <= 0 ? 1.0 : xpBonus,
+      is_shiny: isShiny,
+      target_level: targetRaw ? parseInt(targetRaw, 10) : null,
+      trainer_level: tlvlRaw ? parseInt(tlvlRaw, 10) : null,
+      exp_share_active: expShare,
+      exp_share_party_count: partyCount,
+      moves: local.huntsMoves || []
+    };
+  }
+
+  function runRouteSimulation(huntId) {
+    if (!huntId) return;
+    hub.sendAction("hunts_simulate_route", {
+      account_id: local.huntsAccountId || null,
+      hunt_id: huntId,
+      pokemon: buildCurrentHuntsPokemonPayload(),
+      filters: readHuntsFilters()
+    });
+  }
+
+  function renderRouteSimOutput(data) {
+    var out = document.getElementById("hunts-route-sim-output");
+    if (!out) return;
+    if (!data || !data.found || !data.route) {
+      out.innerHTML = '<div class="empty-state">Selecione uma rota à esquerda para simular.</div>';
+      return;
+    }
+    var r = data.route;
+    var movesLine = (data.moves || [])
+      .map(function (m) { return m.name; })
+      .join(", ");
+    var verdictCls =
+      r.risk_level === "safe" ? "" : r.risk_level === "danger" ? " is-warn" : " is-bad";
+    var betterHtml = "";
+    if (data.better_route) {
+      betterHtml =
+        '<div class="route-better-strip">' +
+        "  <div>Para ele, rende mais em <strong>" +
+        escapeHtml(data.better_route.hunt_name) +
+        "</strong>: <strong>" +
+        escapeHtml(formatXpHour(data.better_route.trainer_xp_per_hour)) +
+        "</strong> (+" +
+        Number(data.better_route.gain_pct).toFixed(0) +
+        "%).</div>" +
+        '  <button type="button" class="btn btn-secondary btn-sm" data-jump-route="' +
+        escapeHtml(data.better_route.hunt_id) +
+        '">Ver essa rota</button>' +
+        "</div>";
+    }
+
+    var ownedRows = (data.owned_on_route || [])
+      .slice(0, 20)
+      .map(function (o) {
+        var rCls = o.risk_level === "safe" ? "risk-safe" : o.risk_level === "danger" ? "risk-danger" : "risk-high";
+        return (
+          "<tr>" +
+          '<td><span class="poke-inline-sm">' +
+          pokemonSpriteHtml(o.species, { size: 32, isShiny: o.is_shiny }) +
+          "<strong>" +
+          escapeHtml(o.species) +
+          " Nv. " +
+          o.level +
+          (o.is_shiny ? " ★" : "") +
+          "</strong></span></td>" +
+          '<td><span class="badge ' + rCls + '">' + escapeHtml(o.risk_label) + "</span></td>" +
+          '<td class="num">' + formatNumber(Math.round(o.kills_per_hour)) + "</td>" +
+          '<td class="num"><strong>' + escapeHtml(formatCompactPt(o.trainer_xp_per_hour)) + "</strong></td>" +
+          '<td class="num">' + escapeHtml(formatCompactPt(o.pokemon_xp_per_hour)) + "</td>" +
+          "</tr>"
+        );
+      })
+      .join("");
+
+    out.innerHTML =
+      '<div class="hero-best-farm mb-0">' +
+      '  <div class="hero-best-head">' +
+      '    <div class="poke-inline">' +
+      pokemonSpriteHtml(r.enemy_species || r.hunt_name, { size: 40 }) +
+      '      <h3 class="hero-best-name">' + escapeHtml(r.hunt_name) + "</h3>" +
+      "    </div>" +
+      '    <span class="badge badge-accent">' + escapeHtml(data.species) + " Nv. " + data.level + (movesLine ? " · " + escapeHtml(movesLine) : "") + "</span>" +
+      "  </div>" +
+      '  <div class="hero-subline">' +
+      escapeHtml(r.region) +
+      " · selvagens até o nível " + r.enemy_level +
+      " · até " + (r.horde_size || 1) + " de uma vez" +
+      (r.move_is_aoe ? " · golpe em área" : " · alvo único") +
+      "  </div>" +
+      '  <div class="route-kpi-5">' +
+      '    <div class="hero-kpi-box"><strong>' + escapeHtml(formatCompactPt(r.model_xp_per_hour)) + "</strong><span>XP treinador/h</span></div>" +
+      '    <div class="hero-kpi-box"><strong>' + escapeHtml(formatCompactPt(r.pokemon_xp_per_hour)) + "</strong><span>XP do Pokémon/h</span></div>" +
+      '    <div class="hero-kpi-box"><strong>' + formatNumber(Math.round(r.kills_per_hour)) + "</strong><span>abates/h</span></div>" +
+      '    <div class="hero-kpi-box"><strong>' + escapeHtml(r.time_to_next_level_label) + "</strong><span>até o nível " + (data.level + 1) + "</span></div>" +
+      '    <div class="hero-kpi-box"><strong>' + (r.measured_xp_per_hour ? escapeHtml(formatCompactPt(r.measured_xp_per_hour)) : "—") + "</strong><span>sua média medida</span></div>" +
+      "  </div>" +
+      "</div>" +
+      '<div class="route-verdict-banner' + verdictCls + '">' +
+      '  <div class="route-verdict-tag">' + escapeHtml(data.verdict_badge) + "</div>" +
+      '  <div><strong>' + escapeHtml(data.verdict_title) + '</strong><div class="item-meta mt-xs">' + escapeHtml(data.verdict_detail) + "</div></div>" +
+      "</div>" +
+      betterHtml +
+      '<div class="card">' +
+      '  <div class="card-header"><h2>Seus Pokémon nesta rota</h2><span class="muted-label">' + (data.owned_on_route || []).length + " Pokémon</span></div>" +
+      '  <div class="table-wrap">' +
+      (ownedRows
+        ? '<table class="data-table"><thead><tr><th>Pokémon</th><th>Segurança</th><th class="num">Abates/h</th><th class="num">XP Treinador/h</th><th class="num">XP Poké/h</th></tr></thead><tbody>' +
+          ownedRows +
+          "</tbody></table>"
+        : '<div class="empty-state">Nenhum Pokémon lido das suas contas ainda. Abra o pokeafk.io para comparar seu time nesta rota.</div>') +
+      "  </div>" +
+      "</div>";
   }
 
   var SORT_LABELS = {
@@ -596,7 +978,7 @@
     xp_per_kill: "XP/Abate",
     pokemon_xp_per_hour: "XP Poké/h",
     kills_per_hour: "Abates/h",
-    risk_pct: "Dano/Abate",
+    risk_pct: "Segurança",
     measured_xp_per_hour: "Medido",
     time_to_next_level_secs: "Próx. Nv."
   };
@@ -817,28 +1199,9 @@
     var speciesEl = document.getElementById("hunts-species");
     if (!speciesEl) return;
     updateHuntsTrainerSummary();
-    var species = speciesEl.value.trim() || "Blastoise";
-    var level = parseInt(document.getElementById("hunts-level").value, 10) || 100;
-    var ivPct = parseFloat(document.getElementById("hunts-iv-pct").value);
-    var nature = document.getElementById("hunts-nature").value || "Hardy";
-    var targetRaw = (document.getElementById("hunts-target-level").value || "").trim();
-    var vip = Boolean(document.getElementById("hunts-vip").checked);
-    var isShiny = Boolean(document.getElementById("hunts-shiny").checked);
-    var xpBonus = parseFloat(document.getElementById("hunts-xp-bonus").value);
-
     hub.sendAction("hunts_simulate", {
       account_id: local.huntsAccountId || null,
-      pokemon: {
-        species: species,
-        level: level,
-        iv_pct: isNaN(ivPct) ? 50 : ivPct,
-        nature: nature,
-        vip_active: vip,
-        xp_bonus_mult: isNaN(xpBonus) || xpBonus <= 0 ? 1.0 : xpBonus,
-        is_shiny: isShiny,
-        target_level: targetRaw ? parseInt(targetRaw, 10) : null,
-        moves: local.huntsMoves || []
-      },
+      pokemon: buildCurrentHuntsPokemonPayload(),
       filters: readHuntsFilters()
     });
   }
@@ -866,24 +1229,26 @@
     if (isNaN(ivPct)) ivPct = 50;
     var iv186 = Math.round((ivPct / 100) * 186);
     var nat = document.getElementById("hunts-nature") ? document.getElementById("hunts-nature").value : "Hardy";
-    var isShiny = document.getElementById("hunts-shiny") && document.getElementById("hunts-shiny").checked;
+    var isShiny = Boolean(document.getElementById("hunts-shiny") && document.getElementById("hunts-shiny").checked);
     var typesHtml = ((sim && sim.types) || [])
       .map(function (t) { return renderTypePill(t, colorForPtType(state, t)); })
       .join(" ");
 
     sumEl.innerHTML =
-      '<div class="poke-inline">' +
-      pokemonSpriteHtml(spName, { size: 48, isShiny: isShiny, framed: true }) +
-      '<div>' +
-      '  <div class="mon-summary-title">' +
-      (isShiny ? svgIcon("star", "icon-gold") : "") +
-      escapeHtml(spName) +
-      ' <span class="badge badge-accent">Nv. ' + escapeHtml(lvl) + "</span></div>" +
-      '  <div class="item-meta" style="margin-top:3px;">' + escapeHtml(nat) + " · IV " + iv186 + "/186 (" + ivPct.toFixed(0) + "%)" +
-      (sim && sim.stats ? " · HP " + formatNumber(sim.stats.hp) + " · Bulk " + Number(sim.stats.bulk_index).toFixed(0) : "") +
+      '<div class="mon-portrait-stage' + (isShiny ? " is-shiny" : "") + '">' +
+      pokemonSpriteHtml(spName, { size: 88, isShiny: isShiny }) +
       "</div>" +
-      "</div></div>" +
-      '<div class="chip-group">' + typesHtml + "</div>";
+      '<div class="mon-summary-header">' +
+      '  <div class="mon-summary-title">' +
+      escapeHtml(spName) +
+      (isShiny ? ' <span class="badge badge-shiny">' + svgIcon("star", "icon-sm") + " Shiny</span>" : "") +
+      "  </div>" +
+      '  <span class="badge badge-accent">Nv. ' + escapeHtml(lvl) + "</span>" +
+      "</div>" +
+      '<div class="chip-group mt-xs mb-sm">' + typesHtml + "</div>" +
+      '<div class="item-meta">' + escapeHtml(nat) + " · IV " + iv186 + "/186 (" + ivPct.toFixed(0) + "%)" +
+      (sim && sim.stats ? " · HP " + formatNumber(sim.stats.hp) + " · Bulk " + Number(sim.stats.bulk_index).toFixed(0) : "") +
+      "</div>";
 
     var srcBadge = document.getElementById("hunts-moves-source");
     if (srcBadge) {
@@ -914,10 +1279,10 @@
         var tLabel = ptTypeLabel(state, mv.move_type);
         var tColor = colorForPtType(state, tLabel);
         tiles.push(
-          '<div class="move-tile" data-move-slot="' + i + '" style="cursor:pointer;" title="Clique para trocar este golpe">' +
+          '<div class="move-tile is-clickable" data-move-slot="' + i + '" title="Clique para trocar este golpe">' +
           '  <div class="move-tile-head"><span>' + escapeHtml(mv.name) + '</span><span class="move-tile-power">' + escapeHtml(mv.power || "—") + "</span></div>" +
           '  <div class="move-tile-meta">' +
-          '<span style="display:inline-block;width:7px;height:7px;border-radius:999px;background:' + escapeHtml(tColor) + ';"></span>' +
+          '<span class="move-type-dot" style="background:' + escapeHtml(tColor) + ';"></span>' +
           '<span>' + escapeHtml(tLabel) + "</span>" +
           '<span>· ' + Number(mv.cooldown_secs || 1.5).toFixed(1) + "s</span>" +
           (mv.is_aoe ? ' <span class="badge badge-capture">ÁREA</span>' : "") +
@@ -926,7 +1291,7 @@
         );
       } else {
         tiles.push(
-          '<div class="move-tile" data-move-slot="' + i + '" style="opacity:0.55;cursor:pointer;" title="Clique para adicionar um golpe"><div class="move-tile-head"><span>Slot ' + (i + 1) + '</span><span class="move-tile-power">—</span></div><div class="move-tile-meta">+ Escolher golpe</div></div>'
+          '<div class="move-tile is-clickable is-empty-slot" data-move-slot="' + i + '" title="Clique para adicionar um golpe"><div class="move-tile-head"><span>Slot ' + (i + 1) + '</span><span class="move-tile-power">—</span></div><div class="move-tile-meta">+ Escolher golpe</div></div>'
         );
       }
     }
@@ -989,7 +1354,7 @@
     var measured = (state && state.measured_hunts) || {};
     banner.classList.remove("is-hidden");
     banner.innerHTML =
-      '<div style="display:flex;flex-direction:column;gap:6px;width:100%;">' +
+      '<div class="stack-tight">' +
       combined
         .map(function (item) {
           var mEntry = measured[item.hunt_name];
@@ -1042,31 +1407,64 @@
             : "Nenhuma caçada disponível para os filtros atuais.") +
           "</div>";
       } else {
-        var best = topRanked[0];
+        // Prefere o melhor spot seguro (ou Perigo se não houver seguro) no Hero
+        var safeRanked = topRanked.filter(function (r) { return r.risk_level === "safe" && (r.kills_per_hour || 0) > 0; });
+        var dangerRanked = topRanked.filter(function (r) { return r.risk_level === "danger" && (r.kills_per_hour || 0) > 0; });
+        var heroPool = safeRanked.length ? safeRanked : (dangerRanked.length ? dangerRanked : topRanked);
+        var best = heroPool[0];
         var activeHunt = findActiveHuntForContext(state);
-        var gainBadge = "";
-        if (activeHunt && activeHunt.current_xp_per_hour && activeHunt.current_xp_per_hour > 0) {
-          var diffPct = ((best.effective_xp_per_hour - activeHunt.current_xp_per_hour) / activeHunt.current_xp_per_hour) * 100;
-          if (Math.abs(diffPct) >= 1) {
-            gainBadge =
-              ' <span class="badge ' +
-              (diffPct > 0 ? "badge-capture" : "badge-neutral") +
-              '">' +
-              (diffPct > 0 ? "+" : "") +
-              diffPct.toFixed(0) +
-              "% vs atual</span>";
+        var compareNote = "";
+        if (activeHunt && activeHunt.hunt_name) {
+          var activeRow = allRows.filter(function (r) {
+            return r.hunt_name.toLowerCase() === activeHunt.hunt_name.toLowerCase();
+          })[0];
+          var curRate = (activeRow && activeRow.effective_xp_per_hour) || activeHunt.current_xp_per_hour || 0;
+          if (curRate > 0 && best.hunt_name.toLowerCase() !== activeHunt.hunt_name.toLowerCase()) {
+            var diffPct = ((best.effective_xp_per_hour - curRate) / curRate) * 100;
+            if (Math.abs(diffPct) >= 1) {
+              compareNote =
+                '<div class="hero-compare-note">Você está em <strong>' +
+                escapeHtml(activeHunt.hunt_name) +
+                "</strong> (" +
+                escapeHtml(formatXpHour(curRate)) +
+                "): trocar rende <strong>" +
+                (diffPct > 0 ? "+" : "") +
+                diffPct.toFixed(0) +
+                "%</strong>.</div>";
+            }
           }
         }
-        var top4Html = topRanked
-          .slice(0, 4)
-          .map(function (r, idx) {
+
+        // Top 3 + Mais segura (4º card verde esmeralda como no SkyAFK 2.6.4)
+        var top3 = topRanked.slice(0, 3);
+        var top3Ids = top3.map(function (r) { return r.hunt_id; });
+        var safePool = topRanked.filter(function (r) {
+          return r.risk_level === "safe" && top3Ids.indexOf(r.hunt_id) === -1;
+        });
+        safePool.sort(function (a, b) {
+          if (Math.abs((a.risk_pct || 0) - (b.risk_pct || 0)) > 2) {
+            return (a.risk_pct || 0) - (b.risk_pct || 0);
+          }
+          return (b.effective_xp_per_hour || 0) - (a.effective_xp_per_hour || 0);
+        });
+        var safest = safePool[0] || topRanked[3] || null;
+        var stripCards = top3.map(function (r, idx) {
+          return { row: r, label: "Top " + (idx + 1), cls: idx === 0 ? " is-top1" : "" };
+        });
+        if (safest) {
+          stripCards.push({ row: safest, label: "Mais segura", cls: " is-safest" });
+        }
+
+        var top4Html = stripCards
+          .map(function (entry) {
+            var r = entry.row;
             return (
-              '<div class="top4-card' + (idx === 0 ? " is-top1" : "") + '">' +
-              '  <span class="top4-rank">Top ' + (idx + 1) + " · " + escapeHtml(r.region) + "</span>" +
-              '  <span class="poke-inline-sm">' + pokemonSpriteHtml(r.hunt_name, { size: 24 }) + '<span class="top4-title" title="' + escapeHtml(r.hunt_name) + '">' + escapeHtml(r.hunt_name) + "</span></span>" +
-              '  <span class="top4-xp">' + escapeHtml(formatXpHour(r.effective_xp_per_hour)) + "</span>" +
-              '  <span class="item-meta">' + formatNumber(Math.round(r.kills_per_hour)) + "/h · " + escapeHtml(r.risk_label) + "</span>" +
-              "</div>"
+              '<button type="button" class="top4-card' + entry.cls + '" data-open-route="' + escapeHtml(r.hunt_id) + '">' +
+              '  <span class="top4-rank">' + escapeHtml(entry.label) + "</span>" +
+              '  <span class="poke-inline-sm">' + pokemonSpriteHtml(r.enemy_species || r.hunt_name, { size: 22 }) + '<span class="top4-title" title="' + escapeHtml(r.hunt_name) + '">' + escapeHtml(r.hunt_name) + "</span></span>" +
+              '  <span class="top4-xp">' + escapeHtml(formatXpHour(r.pokemon_xp_per_hour || r.effective_xp_per_hour)) + "</span>" +
+              '  <span class="item-meta">Nv ' + r.enemy_level + " · " + escapeHtml(r.region) + " · " + escapeHtml(r.risk_label.toLowerCase()) + "</span>" +
+              "</button>"
             );
           })
           .join("");
@@ -1075,25 +1473,28 @@
           '<div class="hero-best-farm">' +
           '  <div class="hero-best-head">' +
           '    <div class="poke-inline">' +
-          pokemonSpriteHtml(best.hunt_name, { size: 44, framed: true }) +
-          '    <div>' +
-          '      <div class="hero-best-name">' + escapeHtml(best.hunt_name) + "</div>" +
-          '      <div class="toolbar-group">' +
-          '        <span class="badge badge-accent">Melhor Farm</span>' +
-          '        <span class="badge badge-neutral">' + escapeHtml(best.region) + " · Nv. " + best.enemy_level + "</span>" +
-          '        <span class="badge badge-cyan">' + formatNumber(Math.round(best.kills_per_hour)) + " abates/h</span>" +
-          (best.move_is_aoe ? '<span class="badge badge-capture">ÁREA · Bando</span>' : "") +
-          riskBadgeHtml(best.risk_level, best.risk_label, best.risk_pct) +
-          gainBadge +
-          "      </div>" +
-          "    </div></div>" +
-          '    <div>' +
-          '      <div class="hero-best-xp">' + escapeHtml(formatXpHour(best.effective_xp_per_hour)) + "</div>" +
-          '      <div class="item-meta" style="text-align:right;margin-top:4px;">Golpe: ' + escapeHtml(best.best_move) + " (" + best.type_multiplier + "×) · Próx. nv: " + escapeHtml(best.time_to_next_level_label) + "</div>" +
+          pokemonSpriteHtml(best.enemy_species || best.hunt_name, { size: 42 }) +
+          '      <h3 class="hero-best-name">' + escapeHtml(best.hunt_name) + "</h3>" +
           "    </div>" +
+          '    <span class="badge badge-accent">Melhor farm · ' + escapeHtml(sim.species || "") + " Nv. " + sim.level + "</span>" +
           "  </div>" +
-          '  <div class="top4-grid">' + top4Html + "</div>" +
-          "</div>";
+          '  <div class="hero-subline">' +
+          "    <span>Nível " + best.enemy_level + "</span>" +
+          "    <span>· " + formatNumber(Math.round(best.kills_per_hour)) + " abates/h</span>" +
+          (best.move_is_aoe ? "<span>· golpe em área no bando (até " + (best.horde_size || 1) + ")</span>" : "<span>· alvo único</span>") +
+          "    <span>· dano por abate " + Number(best.risk_pct).toFixed(0) + "% do HP</span>" +
+          "    " + riskBadgeHtml(best.risk_level, best.risk_label, null) +
+          "  </div>" +
+          '  <div class="hero-kpi-row">' +
+          '    <div class="hero-kpi-box"><strong>' + escapeHtml(formatCompactPt(best.pokemon_xp_per_hour || best.effective_xp_per_hour)) + "</strong><span>XP do Pokémon/h</span></div>" +
+          '    <div class="hero-kpi-box"><strong>' + escapeHtml(formatCompactPt(best.effective_xp_per_hour)) + "</strong><span>XP treinador/h</span></div>" +
+          (best.measured_xp_per_hour !== null && best.measured_xp_per_hour !== undefined
+            ? '<div class="hero-kpi-box"><strong>' + escapeHtml(formatCompactPt(best.measured_xp_per_hour)) + "</strong><span>sua média medida (" + (best.measured_sessions || 1) + "×)</span></div>"
+            : '<div class="hero-kpi-box"><strong>' + escapeHtml(best.time_to_next_level_label) + "</strong><span>próximo nível</span></div>") +
+          "  </div>" +
+          compareNote +
+          "</div>" +
+          '<div class="top4-grid">' + top4Html + "</div>";
       }
     }
 
@@ -1112,30 +1513,36 @@
     }
     if (!allRows.length) {
       tbody.innerHTML =
-        '<tr><td colspan="8" style="text-align:center;color:var(--text-secondary);padding:18px;">Nenhuma hunt corresponde aos filtros selecionados.</td></tr>';
+        '<tr><td colspan="9" class="cell-center">Nenhuma hunt corresponde aos filtros selecionados.</td></tr>';
       return;
     }
 
     tbody.innerHTML = allRows
       .slice(0, 200)
-      .map(function (r) {
+      .map(function (r, idx) {
         var pctBar = Math.max(3, Math.min(100, Math.round(((r.effective_xp_per_hour || 0) / maxXp) * 100)));
         var areaTag = r.move_is_aoe || r.horde_size > 1 ? ' <span class="badge badge-capture">ÁREA</span>' : "";
+        var typesPills = (r.enemy_types || [])
+          .map(function (t) { return renderTypePill(t, colorForPtType(state, t)); })
+          .join(" ");
         var measuredHtml =
           r.measured_xp_per_hour !== null && r.measured_xp_per_hour !== undefined
             ? '<span class="measured-cell">' + formatCompactPt(r.measured_xp_per_hour) + '</span> <span class="badge badge-capture">' + (r.measured_sessions || 1) + "×</span>"
             : '<span class="muted-label">—</span>';
         return (
-          "<tr>" +
-          '<td><div class="poke-inline">' + pokemonSpriteHtml(r.hunt_name, { size: 28 }) + "<div><strong>" + escapeHtml(r.hunt_name) + "</strong>" + areaTag +
-          '<div class="item-meta">' + escapeHtml(r.region) + " · Nv. " + r.enemy_level + " · " + escapeHtml(r.best_move) + " (" + r.type_multiplier + "×)</div></div></div></td>" +
-          '<td class="num xp-bar-cell"><strong>' + escapeHtml(formatCompactPt(r.effective_xp_per_hour)) + '</strong><div class="xp-bar-track"><div class="xp-bar-fill" style="width:' + pctBar + '%;"></div></div></td>' +
-          '<td class="num">' + escapeHtml(formatCompactPt(r.xp_per_kill)) + "</td>" +
-          '<td class="num">' + escapeHtml(formatCompactPt(r.pokemon_xp_per_hour)) + "</td>" +
+          '<tr class="is-clickable" data-open-route="' + escapeHtml(r.hunt_id) + '" title="Clique para simular esta rota">' +
+          '<td class="muted-label-strong">' + (idx + 1) + "</td>" +
+          '<td><div class="poke-inline">' + pokemonSpriteHtml(r.enemy_species || r.hunt_name, { size: 30 }) + "<div><strong>" + escapeHtml(r.hunt_name) + "</strong>" + areaTag +
+          '<div class="item-meta">' + escapeHtml(r.region) + " · até " + (r.horde_size || 1) + " de uma vez · " + escapeHtml(r.best_move) + " (" + r.type_multiplier + "×)</div>" +
+          (typesPills ? '<div class="chip-group mt-xs">' + typesPills + "</div>" : "") +
+          "</div></div></td>" +
+          '<td class="num"><strong>' + r.enemy_level + "</strong></td>" +
           '<td class="num">' + formatNumber(Math.round(r.kills_per_hour)) + "</td>" +
-          '<td class="num">' + riskBadgeHtml(r.risk_level, Number(r.damage_taken_per_kill).toFixed(0) + " dmg", r.risk_pct) + "</td>" +
+          '<td class="num">' + riskBadgeHtml(r.risk_level, r.risk_label, null) + '<div class="item-meta">dano ' + Number(r.risk_pct).toFixed(0) + "%</div></td>" +
+          '<td class="num">' + escapeHtml(formatCompactPt(r.xp_per_kill)) + "</td>" +
+          '<td class="num xp-bar-cell"><strong>' + escapeHtml(formatCompactPt(r.effective_xp_per_hour)) + '</strong><div class="xp-bar-track"><div class="xp-bar-fill" style="width:' + pctBar + '%;"></div></div></td>' +
+          '<td class="num"><strong>' + escapeHtml(formatCompactPt(r.pokemon_xp_per_hour)) + '</strong><div class="item-meta">' + escapeHtml(r.time_to_next_level_label) + "</div></td>" +
           '<td class="num">' + measuredHtml + "</td>" +
-          '<td class="num">' + escapeHtml(r.time_to_next_level_label) + (r.time_to_target_level_label ? '<div class="item-meta">Meta: ' + escapeHtml(r.time_to_target_level_label) + "</div>" : "") + "</td>" +
           "</tr>"
         );
       })
@@ -1143,36 +1550,41 @@
   }
 
   function renderCompareAllResults(rows) {
+    var spotsBody = document.getElementById("hunts-spots-body");
     var card = document.getElementById("hunts-compare-all-card");
     var body = document.getElementById("hunts-compare-all-body");
-    if (!card || !body) return;
-    card.classList.remove("is-hidden");
+    var tableHtml;
     if (!rows || !rows.length) {
-      body.innerHTML =
+      tableHtml =
         '<div class="empty-state">Nenhum Pokémon lido do Time/PC ainda. Abra sua conta pokeafk.io normalmente para a ponte passiva ler o Time e o PC.</div>';
-      return;
+    } else {
+      tableHtml =
+        '<table class="data-table"><thead><tr>' +
+        '<th>Conta</th><th>Pokémon</th><th class="num">Nv. / IV</th><th>Melhor Hunt</th><th class="num">XP/h Efetivo</th><th class="num">Medido</th><th class="num">Abates/h</th><th class="num">Segurança</th>' +
+        "</tr></thead><tbody>" +
+        rows
+          .map(function (r) {
+            return (
+              "<tr>" +
+              "<td>" + escapeHtml(accountName(r.account_id)) + ' <span class="badge badge-neutral">' + escapeHtml(r.storage === "pc" ? "PC" : "Time") + "</span></td>" +
+              '<td><span class="poke-inline-sm">' + pokemonSpriteHtml(r.species, { size: 28, isShiny: r.is_shiny }) + "<strong>" + (r.is_shiny ? svgIcon("star", "icon-sm icon-gold") + " " : "") + escapeHtml(r.species) + "</strong>" + (r.nickname ? " (" + escapeHtml(r.nickname) + ")" : "") + "</span></td>" +
+              '<td class="num">Nv. ' + r.level + " · " + Number(r.iv_pct).toFixed(0) + "%</td>" +
+              '<td><span class="poke-inline-sm">' + pokemonSpriteHtml(r.best_hunt_name, { size: 24 }) + "<strong>" + escapeHtml(r.best_hunt_name) + '</strong> <span class="muted-label">(' + escapeHtml(r.best_hunt_region) + ")</span></span></td>" +
+              '<td class="num"><strong>' + escapeHtml(formatXpHour(r.effective_xp_per_hour)) + "</strong></td>" +
+              '<td class="num">' + (r.measured_xp_per_hour ? '<span class="measured-cell">' + formatCompactPt(r.measured_xp_per_hour) + "</span>" : "—") + "</td>" +
+              '<td class="num">' + formatNumber(Math.round(r.kills_per_hour)) + "</td>" +
+              '<td class="num">' + riskBadgeHtml(r.risk_level, r.risk_label, r.risk_pct) + "</td>" +
+              "</tr>"
+            );
+          })
+          .join("") +
+        "</tbody></table>";
     }
-    body.innerHTML =
-      '<table class="data-table"><thead><tr>' +
-      '<th>Conta</th><th>Pokémon</th><th class="num">Nv. / IV</th><th>Melhor Hunt</th><th class="num">XP/h Efetivo</th><th class="num">Medido</th><th class="num">Abates/h</th><th class="num">Risco</th>' +
-      "</tr></thead><tbody>" +
-      rows
-        .map(function (r) {
-          return (
-            "<tr>" +
-            "<td>" + escapeHtml(accountName(r.account_id)) + ' <span class="badge badge-neutral">' + escapeHtml(r.storage === "pc" ? "PC" : "Time") + "</span></td>" +
-            '<td><span class="poke-inline-sm">' + pokemonSpriteHtml(r.species, { size: 28, isShiny: r.is_shiny }) + "<strong>" + (r.is_shiny ? svgIcon("star", "icon-sm icon-gold") + " " : "") + escapeHtml(r.species) + "</strong>" + (r.nickname ? " (" + escapeHtml(r.nickname) + ")" : "") + "</span></td>" +
-            '<td class="num">Nv. ' + r.level + " · " + Number(r.iv_pct).toFixed(0) + "%</td>" +
-            '<td><span class="poke-inline-sm">' + pokemonSpriteHtml(r.best_hunt_name, { size: 24 }) + "<strong>" + escapeHtml(r.best_hunt_name) + '</strong> <span class="muted-label">(' + escapeHtml(r.best_hunt_region) + ")</span></span></td>" +
-            '<td class="num"><strong>' + escapeHtml(formatXpHour(r.effective_xp_per_hour)) + "</strong></td>" +
-            '<td class="num">' + (r.measured_xp_per_hour ? '<span class="measured-cell">' + formatCompactPt(r.measured_xp_per_hour) + "</span>" : "—") + "</td>" +
-            '<td class="num">' + formatNumber(Math.round(r.kills_per_hour)) + "</td>" +
-            '<td class="num">' + riskBadgeHtml(r.risk_level, r.risk_label, r.risk_pct) + "</td>" +
-            "</tr>"
-          );
-        })
-        .join("") +
-      "</tbody></table>";
+    if (spotsBody) spotsBody.innerHTML = tableHtml;
+    if (local.huntsSubmode === "detail" && card && body) {
+      card.classList.remove("is-hidden");
+      body.innerHTML = tableHtml;
+    }
   }
 
   hub.registerTab("hunts", function (container, state) {
@@ -1186,6 +1598,10 @@
       natSel.innerHTML = natureOptionsHtml(state, "Hardy");
     }
     syncHuntsAccountContext(state, false);
+    syncRoutePickerControls(state);
+    if (local.huntsSubmode === "route") {
+      renderRoutePickerList(state);
+    }
     renderHuntsLiveBanner(state);
     renderHuntsMonSummaryAndMoves(state);
 
@@ -1198,6 +1614,11 @@
   hub.onActionResult("hunts_simulate", function (data) {
     local.huntsLastSim = data;
     renderHuntsResults();
+  });
+
+  hub.onActionResult("hunts_simulate_route", function (data) {
+    local.huntsRouteSim = data;
+    renderRouteSimOutput(data);
   });
 
   hub.onActionResult("hunts_perfect_moveset", function (data) {
@@ -1218,11 +1639,49 @@
   });
 
   // =========================================================================
-  // 2. ABA CALCULADORA (2 Pokémon lado a lado)
+  // 2. ABA CALCULADORA (2.6.4 — Meu Pokémon · Todos os Pokémon · Comparar A × B)
   // =========================================================================
 
-  function initCalculatorTab(container) {
+  var CALC_PRESETS = [
+    { id: "lv100_kanto_johto", label: "Nv. 100 · Kanto/Johto" },
+    { id: "lv150_hoenn", label: "Nv. 150 · Hoenn" },
+    { id: "lv350_outland", label: "Nv. 350 · Outland" },
+    { id: "lv450_sinnoh", label: "Nv. 450 · Sinnoh" }
+  ];
+
+  function initCalculatorTab(container, state) {
     container.innerHTML =
+      '<div class="calc-topbar">' +
+      '  <div class="row-inline" id="calc-preset-bar">' +
+      CALC_PRESETS.map(function (p) {
+        return (
+          '<button type="button" class="account-pill' +
+          (p.id === local.calcPreset ? " is-active" : "") +
+          '" data-calc-preset="' +
+          p.id +
+          '">' +
+          escapeHtml(p.label) +
+          "</button>"
+        );
+      }).join("") +
+      '    <label class="inline-bonus-label">Bônus XP ×<input id="calc-rank-bonus" type="number" class="input-compact" min="0.5" max="20" step="0.05" value="1.25" /></label>' +
+      "  </div>" +
+      '  <div class="submode-bar" id="calc-submode-bar" role="tablist" aria-label="Modo da Calculadora">' +
+      '    <button type="button" class="submode-btn" data-calc-mode="mine">Meu Pokémon</button>' +
+      '    <button type="button" class="submode-btn is-active" data-calc-mode="all">Todos os Pokémon</button>' +
+      '    <button type="button" class="submode-btn" data-calc-mode="compare">Comparar A × B</button>' +
+      "  </div>" +
+      "</div>" +
+      '<div id="calc-mode-rankings" class="calc-264-2col">' +
+      '  <div class="card">' +
+      '    <label class="field"><span>Dos meus Pokémon</span><select id="calc-rank-owned"></select></label>' +
+      '    <label class="field mt-sm"><span>Procurar Pokémon</span><input id="calc-rank-search" type="search" placeholder="Nome ou número…" /></label>' +
+      '    <label class="field mt-sm"><span>Tipo</span><select id="calc-rank-type"><option value="">Todos</option></select></label>' +
+      '    <div id="calc-species-list" class="calc-species-list"></div>' +
+      "  </div>" +
+      '  <div id="calc-rankings-main" class="stack-list"><div class="empty-state">Calculando fichas PvP, Farm e Coringa…</div></div>' +
+      "</div>" +
+      '<div id="calc-mode-compare" class="is-hidden">' +
       '<div class="split-grid">' +
       '  <div class="card">' +
       '    <div class="card-header"><h2>Pokémon A</h2><span class="badge badge-accent">Esquerda</span></div>' +
@@ -1251,9 +1710,79 @@
       '  <span class="muted-label">Compare atributos finais, índice de resistência e melhores hunts lado a lado.</span>' +
       '  <button id="calc-btn-compare" class="btn btn-primary" type="button">Comparar Pokémon</button>' +
       "</div>" +
-      '<div id="calc-comparison-output" class="stack-list"></div>';
+      '<div id="calc-comparison-output" class="stack-list"></div>' +
+      "</div>";
 
     container.dataset.initialized = "1";
+
+    document.getElementById("calc-submode-bar").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-calc-mode]");
+      if (!btn) return;
+      switchCalcSubmode(btn.getAttribute("data-calc-mode") || "all");
+    });
+
+    document.getElementById("calc-preset-bar").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-calc-preset]");
+      if (!btn) return;
+      local.calcPreset = btn.getAttribute("data-calc-preset") || "lv450_sinnoh";
+      var all = document.querySelectorAll("#calc-preset-bar [data-calc-preset]");
+      for (var i = 0; i < all.length; i++) {
+        all[i].classList.toggle("is-active", all[i].getAttribute("data-calc-preset") === local.calcPreset);
+      }
+      requestCalcRankings();
+    });
+
+    document.getElementById("calc-rank-bonus").addEventListener("change", requestCalcRankings);
+
+    document.getElementById("calc-rank-owned").addEventListener("change", function (ev) {
+      var key = ev.target.value;
+      if (!key) return;
+      var owned = allOwnedPokemon(hub.getState(), "");
+      for (var i = 0; i < owned.length; i++) {
+        if (owned[i].key === key) {
+          local.calcSpecies = owned[i].mon.species || "Tyranitar";
+          local.calcMineShiny = Boolean(owned[i].mon.is_shiny);
+          renderCalcSpeciesList(hub.getState());
+          requestCalcRankings();
+          break;
+        }
+      }
+    });
+
+    document.getElementById("calc-rank-search").addEventListener("input", function (ev) {
+      local.calcSearch = (ev.target.value || "").trim().toLowerCase();
+      renderCalcSpeciesList(hub.getState());
+    });
+
+    document.getElementById("calc-rank-type").addEventListener("change", function (ev) {
+      local.calcTypeFilter = ev.target.value || "";
+      renderCalcSpeciesList(hub.getState());
+    });
+
+    document.getElementById("calc-species-list").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-calc-species]");
+      if (!btn) return;
+      local.calcSpecies = btn.getAttribute("data-calc-species") || "Tyranitar";
+      local.calcMineShiny = btn.getAttribute("data-calc-shiny") === "1";
+      renderCalcSpeciesList(hub.getState());
+      requestCalcRankings();
+    });
+
+    document.getElementById("calc-rankings-main").addEventListener("click", function (ev) {
+      var buildBtn = ev.target.closest("[data-calc-build]");
+      if (buildBtn) {
+        local.calcBuild = buildBtn.getAttribute("data-calc-build") || "farm";
+        renderCalcRankings(local.calcRankings);
+        return;
+      }
+      var lbBtn = ev.target.closest("[data-calc-pick]");
+      if (lbBtn) {
+        local.calcSpecies = lbBtn.getAttribute("data-calc-pick") || "Tyranitar";
+        local.calcMineShiny = false;
+        renderCalcSpeciesList(hub.getState());
+        requestCalcRankings();
+      }
+    });
 
     function bindSidePicker(side) {
       var sel = document.getElementById("calc-" + side + "-owned");
@@ -1295,6 +1824,255 @@
     for (var i = 0; i < ids.length; i++) {
       document.getElementById(ids[i]).addEventListener("change", runCalcCompare);
     }
+
+    if (state) {
+      syncCalcRankingControls(state);
+      renderCalcSpeciesList(state);
+    }
+  }
+
+  function switchCalcSubmode(mode) {
+    local.calcSubmode = mode || "all";
+    var btns = document.querySelectorAll("#calc-submode-bar [data-calc-mode]");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle("is-active", btns[i].getAttribute("data-calc-mode") === local.calcSubmode);
+    }
+    var rankWrap = document.getElementById("calc-mode-rankings");
+    var cmpWrap = document.getElementById("calc-mode-compare");
+    var presetBar = document.getElementById("calc-preset-bar");
+    var isCmp = local.calcSubmode === "compare";
+    if (rankWrap) rankWrap.classList.toggle("is-hidden", isCmp);
+    if (cmpWrap) cmpWrap.classList.toggle("is-hidden", !isCmp);
+    if (presetBar) presetBar.classList.toggle("is-hidden", isCmp);
+
+    if (isCmp) {
+      if (!local.calcAutoCompared) {
+        local.calcAutoCompared = true;
+        runCalcCompare();
+      }
+    } else {
+      var st = hub.getState();
+      if (local.calcSubmode === "mine") {
+        var owned = allOwnedPokemon(st, "");
+        if (owned.length) {
+          local.calcSpecies = owned[0].mon.species || local.calcSpecies;
+          local.calcMineShiny = Boolean(owned[0].mon.is_shiny);
+        }
+      } else {
+        local.calcMineShiny = false;
+      }
+      renderCalcSpeciesList(st);
+      requestCalcRankings();
+    }
+  }
+
+  function syncCalcRankingControls(state) {
+    var ownedSel = document.getElementById("calc-rank-owned");
+    if (ownedSel) {
+      var prev = ownedSel.value;
+      ownedSel.innerHTML = ownedPickerOptionsHtml(state, "");
+      if (prev) ownedSel.value = prev;
+    }
+    var typeSel = document.getElementById("calc-rank-type");
+    var types = (state && state.catalog_meta && state.catalog_meta.types) || [];
+    if (typeSel && typeSel.options.length <= 1 && types.length) {
+      typeSel.innerHTML =
+        '<option value="">Todos</option>' +
+        types
+          .map(function (t) {
+            return '<option value="' + escapeHtml(t.pt_name) + '">' + escapeHtml(t.pt_name) + "</option>";
+          })
+          .join("");
+    }
+  }
+
+  function renderCalcSpeciesList(state) {
+    var listEl = document.getElementById("calc-species-list");
+    if (!listEl) return;
+    if (local.calcSubmode === "mine") {
+      var owned = allOwnedPokemon(state, "");
+      var filteredOwned = owned.filter(function (item) {
+        if (!local.calcSearch) return true;
+        return (item.mon.species + " " + item.account_name).toLowerCase().indexOf(local.calcSearch) !== -1;
+      });
+      if (!filteredOwned.length) {
+        listEl.innerHTML = '<div class="empty-state">Nenhum Pokémon lido ainda. Abra o pokeafk.io ou use “Todos os Pokémon”.</div>';
+        return;
+      }
+      listEl.innerHTML = filteredOwned
+        .slice(0, 120)
+        .map(function (item) {
+          var m = item.mon;
+          var isSel = m.species.toLowerCase() === String(local.calcSpecies || "").toLowerCase();
+          return (
+            '<button type="button" class="calc-species-item' +
+            (isSel ? " is-selected" : "") +
+            '" data-calc-species="' +
+            escapeHtml(m.species) +
+            '" data-calc-shiny="' +
+            (m.is_shiny ? "1" : "0") +
+            '">' +
+            '<span class="poke-inline-sm">' +
+            pokemonSpriteHtml(m.species, { size: 24, isShiny: m.is_shiny }) +
+            "<strong>" + escapeHtml(m.species) + (m.is_shiny ? " ★" : "") + "</strong></span>" +
+            '<span class="muted-label">Nv.' + m.level + "</span>" +
+            "</button>"
+          );
+        })
+        .join("");
+      return;
+    }
+
+    var species = (state && state.catalog_meta && state.catalog_meta.species) || [];
+    var filtered = species.filter(function (sp) {
+      if (local.calcTypeFilter) {
+        var tq = local.calcTypeFilter.toLowerCase();
+        var pMatch = sp.primary && sp.primary.toLowerCase() === tq;
+        var sMatch = sp.secondary && sp.secondary.toLowerCase() === tq;
+        if (!pMatch && !sMatch) return false;
+      }
+      if (local.calcSearch) {
+        var hay = ("#" + sp.dex_id + " " + sp.name).toLowerCase();
+        if (hay.indexOf(local.calcSearch) === -1) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="empty-state">Nenhuma espécie encontrada.</div>';
+      return;
+    }
+    listEl.innerHTML = filtered
+      .slice(0, 180)
+      .map(function (sp) {
+        var isSel = sp.name.toLowerCase() === String(local.calcSpecies || "").toLowerCase();
+        var pills = renderTypePill(sp.primary, colorForPtType(state, sp.primary));
+        if (sp.secondary) pills += " " + renderTypePill(sp.secondary, colorForPtType(state, sp.secondary));
+        return (
+          '<button type="button" class="calc-species-item' +
+          (isSel ? " is-selected" : "") +
+          '" data-calc-species="' +
+          escapeHtml(sp.name) +
+          '">' +
+          '<span class="poke-inline-sm"><span class="muted-label">#' + sp.dex_id + "</span>" +
+          pokemonSpriteHtml(sp.name, { size: 24, dexId: sp.dex_id }) +
+          "<strong>" + escapeHtml(sp.name) + "</strong></span>" +
+          '<span class="row-inline-nowrap">' + pills + "</span>" +
+          "</button>"
+        );
+      })
+      .join("");
+  }
+
+  function requestCalcRankings() {
+    var bonusEl = document.getElementById("calc-rank-bonus");
+    var bonus = bonusEl ? parseFloat(bonusEl.value) : 1.25;
+    if (isNaN(bonus) || bonus <= 0) bonus = 1.0;
+    hub.sendAction("calc_pokemon_rankings", {
+      species: local.calcSpecies || "Tyranitar",
+      preset: local.calcPreset || "lv450_sinnoh",
+      xp_bonus_mult: bonus
+    });
+  }
+
+  function renderCalcRankings(data) {
+    var wrap = document.getElementById("calc-rankings-main");
+    if (!wrap || !data) return;
+    var state = hub.getState();
+    var buildMoves =
+      local.calcBuild === "coringa"
+        ? data.coringa_moves || []
+        : local.calcBuild === "pvp"
+        ? data.pvp_moves || []
+        : data.farm_moves || [];
+    var typesHtml = (data.types || [])
+      .map(function (t) { return renderTypePill(t, colorForPtType(state, t)); })
+      .join(" ");
+    var movesHtml = buildMoves
+      .slice(0, 4)
+      .map(function (mv) {
+        var tLabel = ptTypeLabel(state, mv.move_type);
+        var tColor = colorForPtType(state, tLabel);
+        return (
+          '<div class="move-tile">' +
+          '  <div class="move-tile-head"><span>' + escapeHtml(mv.name) + "</span></div>" +
+          '  <div class="move-tile-meta">' +
+          renderTypePill(tLabel, tColor) +
+          "<span>Poder " + escapeHtml(mv.power || "—") + (mv.is_aoe ? " · área" : "") + "</span>" +
+          "  </div>" +
+          "</div>"
+        );
+      })
+      .join("");
+
+    var totalRanked = Math.max(data.total_ranked || 1, 1);
+    var farmPct = Math.max(6, Math.round(((totalRanked - (data.farm_rank || totalRanked) + 1) / totalRanked) * 100));
+    var coringaPct = Math.max(6, Math.round(((totalRanked - (data.coringa_rank || totalRanked) + 1) / totalRanked) * 100));
+    var pvpPct = Math.max(6, Math.min(100, Math.round(data.pvp_win_rate_pct || 50)));
+
+    function renderLeaderboard(title, sub, headCls, rows) {
+      return (
+        '<div class="calc-lb-card">' +
+        '  <div class="calc-lb-head ' + headCls + '"><span>' + escapeHtml(title) + '</span><span class="calc-lb-head-sub">' + escapeHtml(sub) + "</span></div>" +
+        (rows || [])
+          .map(function (row) {
+            var pills = (row.types || [])
+              .map(function (t) { return renderTypePill(t, colorForPtType(state, t)); })
+              .join(" ");
+            return (
+              '<button type="button" class="calc-lb-row" data-calc-pick="' + escapeHtml(row.species) + '">' +
+              '  <span class="poke-inline-sm">' +
+              '    <strong class="calc-lb-rank">' + row.rank + "</strong>" +
+              pokemonSpriteHtml(row.species, { size: 28, dexId: row.dex_id }) +
+              '    <span><strong class="calc-lb-species">' + escapeHtml(row.species) + '</strong><span class="row-inline-nowrap mt-xs">' + pills + "</span></span>" +
+              "  </span>" +
+              '  <strong class="calc-lb-val">' + escapeHtml(row.value_label) + "</strong>" +
+              "</button>"
+            );
+          })
+          .join("") +
+        "</div>"
+      );
+    }
+
+    var st = data.stats || {};
+    wrap.innerHTML =
+      '<div class="card">' +
+      '  <div class="calc-hero-grid">' +
+      '    <div class="mon-portrait-stage mon-portrait-stage-tall' + (local.calcMineShiny ? " is-shiny" : "") + '">' +
+      pokemonSpriteHtml(data.species, { size: 88, dexId: data.dex_id, isShiny: local.calcMineShiny }) +
+      "    </div>" +
+      '    <div>' +
+      '      <div class="row-between">' +
+      '        <div class="row-inline"><h2 class="calc-hero-title">' + escapeHtml(data.species) + "</h2>" + typesHtml + "</div>" +
+      '        <span class="badge badge-accent">Nv. ' + data.level + "</span>" +
+      "      </div>" +
+      '      <div class="calc-build-pills">' +
+      '        <button type="button" class="calc-build-pill' + (local.calcBuild === "coringa" ? " is-active" : "") + '" data-calc-build="coringa">Coringa</button>' +
+      '        <button type="button" class="calc-build-pill' + (local.calcBuild === "farm" ? " is-active" : "") + '" data-calc-build="farm">Farm</button>' +
+      '        <button type="button" class="calc-build-pill' + (local.calcBuild === "pvp" ? " is-active" : "") + '" data-calc-build="pvp">PvP</button>' +
+      "      </div>" +
+      '      <div class="moves-grid-2x2">' + movesHtml + "</div>" +
+      '      <div class="item-meta mt-sm">Natureza recomendada: <strong>' + escapeHtml(data.recommended_nature) + "</strong> · Total " + formatNumber(st.total || 0) + " · HP " + formatNumber(st.hp || 0) + " · Atk " + formatNumber(st.atk || 0) + " · SpA " + formatNumber(st.spa || 0) + " · Spe " + formatNumber(st.spe || 0) + "</div>" +
+      "    </div>" +
+      '    <div class="stack-list">' +
+      '      <div class="calc-rank-block">' +
+      '        <div><div class="calc-rank-row-head"><strong>Farm</strong><span>' + data.farm_rank + "º de " + totalRanked + '</span></div><div class="calc-rank-track"><div class="calc-rank-fill is-farm" style="width:' + farmPct + '%;"></div></div></div>' +
+      '        <div><div class="calc-rank-row-head"><strong>Coringa</strong><span>' + data.coringa_rank + "º de " + totalRanked + '</span></div><div class="calc-rank-track"><div class="calc-rank-fill" style="width:' + coringaPct + '%;"></div></div></div>' +
+      '        <div><div class="calc-rank-row-head"><strong>PvP</strong><span>ganha ' + pvpPct + '% dos duelos</span></div><div class="calc-rank-track"><div class="calc-rank-fill is-pvp" style="width:' + pvpPct + '%;"></div></div></div>' +
+      "      </div>" +
+      '      <div class="calc-xp-callout">' +
+      '        <span class="item-meta">XP/h com bônus (×' + Number(data.xp_bonus_mult || 1).toFixed(2).replace(".", ",") + ")</span>" +
+      "        <strong>≈ " + escapeHtml(formatXpHour(data.bonus_xp_per_hour)) + "</strong>" +
+      '        <span class="item-meta">' + escapeHtml(data.best_hunt_name) + " · sem bônus: " + escapeHtml(formatCompactPt(data.base_xp_per_hour)) + "</span>" +
+      "      </div>" +
+      "    </div>" +
+      "  </div>" +
+      "</div>" +
+      '<div class="calc-3col-leaderboards">' +
+      renderLeaderboard("Melhores no PvP", "duelos ganhos · nível 100", "is-pvp", data.top_pvp) +
+      renderLeaderboard("Melhores no Farm", "nota de XP/h · " + (data.preset_label || ""), "is-farm", data.top_farm) +
+      renderLeaderboard("Melhores Coringas", "força geral · nível " + data.level, "is-coringa", data.top_coringa) +
+      "</div>";
   }
 
   function readCalcSide(side) {
@@ -1354,7 +2132,7 @@
         return (
           '<div class="stat-bar-row">' +
           '<span class="muted-label">' + st.label + "</span>" +
-          '<strong style="text-align:right;">' + lv + "</strong>" +
+          '<strong class="stat-val-left">' + lv + "</strong>" +
           '<div class="stat-bar-track is-rtl"><div class="stat-bar-fill" style="width:' + lp + '%;"></div></div>' +
           formatDelta(D[st.key] || 0) +
           '<div class="stat-bar-track"><div class="stat-bar-fill is-right" style="width:' + rp + '%;"></div></div>' +
@@ -1406,8 +2184,10 @@
   hub.registerTab("calculator", function (container, state) {
     ensureSharedDatalist(state);
     if (container.dataset.initialized !== "1") {
-      initCalculatorTab(container);
+      initCalculatorTab(container, state);
     }
+    syncCalcRankingControls(state);
+    renderCalcSpeciesList(state);
     var sides = ["left", "right"];
     for (var i = 0; i < sides.length; i++) {
       var s = sides[i];
@@ -1422,10 +2202,15 @@
         natSel.innerHTML = natureOptionsHtml(state, s === "left" ? "Modest" : "Adamant");
       }
     }
-    if (!local.calcAutoCompared && state && state.catalog_meta) {
-      local.calcAutoCompared = true;
-      runCalcCompare();
+    if (!local.calcRankingsRequested && state && state.catalog_meta) {
+      local.calcRankingsRequested = true;
+      requestCalcRankings();
     }
+  });
+
+  hub.onActionResult("calc_pokemon_rankings", function (data) {
+    local.calcRankings = data;
+    renderCalcRankings(data);
   });
 
   hub.onActionResult("calc_compare", function (data) {
@@ -1446,9 +2231,9 @@
       '      <div class="card-header"><h2>Registrar Sessão de Farm XP</h2></div>' +
       '      <details class="farm-details-box">' +
       '        <summary>Importar do Analisador (H → COPIAR)</summary>' +
-      '        <div style="margin-top:8px;">' +
+      '        <div class="mt-sm">' +
       '          <textarea id="farm-analyzer-text" class="json-textarea" rows="5" placeholder="No jogo pressione H → COPIAR e cole aqui…&#10;Hunt: Magcargo&#10;Tempo ativo: 45m&#10;Tempo parado: 5m&#10;Abates: 980&#10;XP ganho: 2.850.000"></textarea>' +
-      '          <div class="form-actions" style="margin-top:6px;"><button id="farm-btn-parse" class="btn btn-secondary btn-sm" type="button">Preencher do Analisador</button></div>' +
+      '          <div class="form-actions mt-sm"><button id="farm-btn-parse" class="btn btn-secondary btn-sm" type="button">Preencher do Analisador</button></div>' +
       "        </div>" +
       "      </details>" +
       '      <form id="farm-session-form" class="form-grid">' +
@@ -1481,9 +2266,9 @@
       '    <div class="card">' +
       '      <div class="card-header"><h2>Real × Modelo (Eficiência)</h2><span id="farm-measured-count" class="muted-label">0 hunts</span></div>' +
       '      <div id="farm-real-vs-model-table" class="table-wrap"></div>' +
-      '      <details class="farm-details-box" style="margin-top:12px;margin-bottom:0;">' +
+      '      <details class="farm-details-box mt-md mb-0">' +
       '        <summary id="farm-sessions-summary">Sessões salvas (0)</summary>' +
-      '        <div id="farm-sessions-table" class="table-wrap" style="margin-top:8px;"></div>' +
+      '        <div id="farm-sessions-table" class="table-wrap mt-sm"></div>' +
       "      </details>" +
       "    </div>" +
       "  </div>" +
@@ -1557,10 +2342,10 @@
         ? "is-bad"
         : "is-warn";
     wrap.innerHTML =
-      '<div class="kpi-grid">' +
-      '  <div class="kpi-card"><span class="kpi-label">XP/h Real</span><strong class="kpi-value kpi-success" style="font-size:17px;">' + escapeHtml(formatXpHour(metrics.xp_per_hour_real)) + "</strong></div>" +
-      '  <div class="kpi-card"><span class="kpi-label">XP/h Ativo</span><strong class="kpi-value kpi-accent" style="font-size:17px;">' + escapeHtml(formatXpHour(metrics.xp_per_hour_active)) + "</strong></div>" +
-      '  <div class="kpi-card"><span class="kpi-label">Tempo Parado</span><strong class="kpi-value kpi-warning" style="font-size:17px;">' + Number(metrics.idle_loss_pct).toFixed(1) + "%</strong></div>" +
+      '<div class="kpi-grid-3">' +
+      '  <div class="kpi-card"><span class="kpi-label">XP/h Real</span><strong class="kpi-value kpi-value-md kpi-success">' + escapeHtml(formatXpHour(metrics.xp_per_hour_real)) + "</strong></div>" +
+      '  <div class="kpi-card"><span class="kpi-label">XP/h Ativo</span><strong class="kpi-value kpi-value-md kpi-accent">' + escapeHtml(formatXpHour(metrics.xp_per_hour_active)) + "</strong></div>" +
+      '  <div class="kpi-card"><span class="kpi-label">Tempo Parado</span><strong class="kpi-value kpi-value-md kpi-warning">' + Number(metrics.idle_loss_pct).toFixed(1) + "%</strong></div>" +
       "</div>" +
       '<div class="diagnosis-box ' + boxTone + '"><strong>Leitura:</strong> ' + escapeHtml(metrics.diagnosis) + "</div>";
   }
@@ -2266,7 +3051,7 @@
       "      <li>No Idle Hub, use a <strong>Grade 2×2</strong> com perfis WebKit isolados para acompanhar suas contas. O modo <code>⇆ Sincronizar</code> possui trava explícita contra botões de compra, venda, troca e chat.</li>" +
       "    </ul>" +
       "  </div>" +
-      '  <div class="card guide-article" style="grid-column:1 / -1;">' +
+      '  <div class="card guide-article span-full">' +
       "    <h3>5. Resumo das Mecânicas do Motor</h3>" +
       "    <ul>" +
       "      <li><strong>STAB (1,5×):</strong> golpes do mesmo tipo do Pokémon causam +50% de dano. Combinado com fraqueza dupla (4×), chega a 6× de multiplicador.</li>" +
@@ -2300,7 +3085,7 @@
       '      <button type="button" class="account-pill" data-tier-mode="general_strength">Força geral</button>' +
       "    </div>" +
       "  </div>" +
-      '  <div class="account-pills" id="tier-preset-pills" style="margin-bottom:10px;">' + presetsHtml + "</div>" +
+      '  <div class="account-pills mb-sm" id="tier-preset-pills">' + presetsHtml + "</div>" +
       '  <div class="toolbar-group">' +
       '    <select id="tier-filter-type"><option value="">Todos os tipos</option></select>' +
       '    <input id="tier-search" type="search" placeholder="Procurar Pokémon…" />' +
@@ -2442,8 +3227,8 @@
       '    <div class="poke-inline">' +
       pokemonSpriteHtml(entry.species, { size: 56, dexId: entry.dex_id, framed: true }) +
       '    <div>' +
-      '      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-      '        <strong style="font-size:16px;">#' + entry.rank + " " + escapeHtml(entry.species) + "</strong>" +
+      '      <div class="row-inline">' +
+      '        <strong class="tier-detail-name">#' + entry.rank + " " + escapeHtml(entry.species) + "</strong>" +
       '        <span class="badge badge-accent">Tier ' + escapeHtml(entry.tier) + "</span>" +
       (entry.is_legendary ? '<span class="badge badge-shiny">' + svgIcon("star", "icon-sm") + " Lendário</span>" : "") +
       typesHtml +
@@ -2455,7 +3240,7 @@
       '      <button type="button" class="btn btn-ghost btn-sm" data-tier-detail-close="1">Fechar</button>' +
       "    </div>" +
       "  </div>" +
-      '  <div class="toolbar-group"><span class="muted-label" style="font-weight:600;">Moveset recomendado:</span>' + (movesHtml || '<span class="muted-label">—</span>') + "</div>" +
+      '  <div class="toolbar-group"><span class="muted-label-strong">Moveset recomendado:</span>' + (movesHtml || '<span class="muted-label">—</span>') + "</div>" +
       '  <div class="tier-stats-row">' +
       '    <div class="tier-stat-chip"><span>HP</span><strong>' + st.hp + "</strong></div>" +
       '    <div class="tier-stat-chip"><span>Atk</span><strong>' + st.atk + "</strong></div>" +

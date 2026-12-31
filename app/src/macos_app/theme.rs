@@ -53,28 +53,46 @@ pub(super) fn set_active_design_theme(theme: DesignTheme) {
 }
 
 /// Amostras de cor `(canvas, surface, accent)` para os cartões de prévia em Ajustes.
+#[allow(dead_code)]
 pub(super) fn preview_swatches(theme: DesignTheme, dark: bool) -> (u32, u32, u32) {
+    let p = preview_palette(theme, dark);
+    (p.bg, p.raised, p.accent)
+}
+
+/// Paleta completa de prévia em miniatura para um tema na aparência atual.
+#[derive(Clone, Copy)]
+pub(super) struct ThemePreviewPalette {
+    pub(super) bg: u32,
+    pub(super) sidebar: u32,
+    pub(super) surface: u32,
+    pub(super) raised: u32,
+    pub(super) border: (u32, f64),
+    pub(super) accent: u32,
+    pub(super) text_primary: u32,
+    pub(super) text_secondary: u32,
+}
+
+pub(super) fn preview_palette(theme: DesignTheme, dark: bool) -> ThemePreviewPalette {
     let i = theme.index();
-    let bg = if dark {
-        BACKGROUND.dark[i].0
-    } else {
-        BACKGROUND.light[i].0
-    };
-    let surface = if dark {
-        SURFACE_RAISED.dark[i].0
-    } else {
-        SURFACE.light[i].0
-    };
-    let accent = if dark {
-        ACCENT_FILL.dark[i].0
-    } else {
-        ACCENT_FILL.light[i].0
-    };
-    (bg, surface, accent)
+    let pick = |c: Color| if dark { c.dark[i] } else { c.light[i] };
+    ThemePreviewPalette {
+        bg: pick(BACKGROUND).0,
+        sidebar: pick(SURFACE_SIDEBAR).0,
+        surface: pick(SURFACE).0,
+        raised: pick(SURFACE_RAISED).0,
+        border: pick(BORDER_STRONG),
+        accent: pick(ACCENT_FILL).0,
+        text_primary: pick(TEXT_PRIMARY).0,
+        text_secondary: pick(TEXT_SECONDARY).0,
+    }
 }
 
 pub(super) fn swatch_color(rgb: u32) -> Retained<NSColor> {
     srgb((rgb, 1.0))
+}
+
+pub(super) fn swatch_color_alpha((rgb, alpha): (u32, f64)) -> Retained<NSColor> {
+    srgb((rgb, alpha))
 }
 
 // ---------------------------------------------------------------------------
@@ -895,10 +913,24 @@ pub(super) fn style_card(card: &NSBox, base_radius: f64) {
     card.setCornerRadius(radius(base_radius));
     if arcade {
         card.setWantsLayer(true);
-        card.setShadow(Some(&pixel_shadow(3.0)));
+        card.setShadow(Some(&pixel_shadow(2.5)));
     } else {
         card.setShadow(None);
     }
+}
+
+/// Tecla de atalho estilo Raycast (`⌘1`–`⌘4`): superfície discreta com hairline tátil.
+pub(super) fn style_keycap(keycap: &NSBox, selected: bool) {
+    let arcade = active_design_theme().is_arcade();
+    keycap.setCornerRadius(radius(RADIUS_SM));
+    keycap.setFillColor(&if selected { ACCENT_SOFT } else { MUTED }.color());
+    keycap.setBorderWidth(if arcade { 1.5 } else { BORDER_WIDTH });
+    let stroke = if selected {
+        ACCENT.with_alpha(0.45, 0.50).border()
+    } else {
+        BORDER_STRONG.with_alpha(0.14, 0.16).border()
+    };
+    keycap.setBorderColor(&stroke);
 }
 
 /// Aviso com o tom dado: fundo e contorno no `box`, texto no rótulo.
@@ -1294,6 +1326,9 @@ define_class!(
             let selected = style == ButtonStyle::Toggle && self.state() == NSControlStateValueOn;
             let pressed = self.isEnabled() && self.cell().is_some_and(|cell| cell.isHighlighted());
             let mut content_rect = rect;
+            let hovered = self.isEnabled()
+                && NSEvent::pressedMouseButtons() == 0
+                && hovered_point(self).is_some();
             if style == ButtonStyle::Primary {
                 let mut plate = rect;
                 if arcade && !pressed {
@@ -1310,12 +1345,22 @@ define_class!(
                     content_rect = plate;
                 } else {
                     draw_pill(plate, r, &ACCENT_FILL.color());
+                    if hovered && !pressed {
+                        draw_pill(plate, r, &srgb((WHITE, 0.08)));
+                    } else if pressed {
+                        draw_pill(plate, r, &srgb((0x000000, 0.14)));
+                    }
                     if arcade {
                         draw_border(plate, r, bw, &ACCENT_TEXT.color());
                     }
                 }
             } else if style == ButtonStyle::Destructive {
                 draw_pill(rect, r, &DANGER_FILL.color());
+                if hovered && !pressed {
+                    draw_pill(rect, r, &srgb((WHITE, 0.08)));
+                } else if pressed {
+                    draw_pill(rect, r, &srgb((0x000000, 0.14)));
+                }
                 if arcade {
                     draw_border(rect, r, bw, &DANGER_TEXT.color());
                 }
@@ -1331,27 +1376,25 @@ define_class!(
                     plate.origin.y += shrink;
                 }
                 draw_raised(plate, RADIUS_MD);
+                if hovered && !pressed {
+                    draw_pill(plate, r, &HOVER.color());
+                }
                 content_rect = plate;
             }
             let icon_only =
                 self.imagePosition() == NSCellImagePosition::ImageOnly && self.image().is_some();
-            if selected && icon_only {
+            if selected {
                 draw_pill(rect, r, &ACCENT_SOFT.color());
                 draw_border(
                     rect,
                     r,
                     bw,
-                    &ACCENT.with_alpha(0.55, 0.55).border(),
+                    &ACCENT.with_alpha(0.55, 0.58).border(),
                 );
-            } else if selected || pressed {
+            } else if pressed && !matches!(style, ButtonStyle::Primary | ButtonStyle::Destructive) {
                 draw_pill(rect, r, &PRESSED.color());
-                if selected && arcade {
-                    draw_border(rect, r, bw, &ACCENT.color());
-                }
-            } else if self.isEnabled()
+            } else if hovered
                 && matches!(style, ButtonStyle::Toggle | ButtonStyle::Borderless)
-                && NSEvent::pressedMouseButtons() == 0
-                && hovered_point(self).is_some()
             {
                 draw_pill(rect, r, &HOVER.color());
             }
@@ -1374,8 +1417,8 @@ define_class!(
                 }
             } else {
                 unsafe { let _: () = msg_send![super(self), drawRect: dirty]; }
-                if selected {
-                    draw_mark(rect.origin.x + 6.0, rect.mid().y);
+                if selected && !arcade && increased_contrast() {
+                    draw_mark(rect.origin.x + 5.0, rect.mid().y);
                 }
             }
             let attention = self.ivars().attention.get();
@@ -1833,16 +1876,14 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let track = self.bounds();
+            let arcade = active_design_theme().is_arcade();
             let track_r = radius(RADIUS_LG);
             let seg_r = radius(RADIUS_MD);
             draw_pill(track, track_r, &MUTED.color());
-            if active_design_theme().is_arcade() {
-                draw_border(track, track_r, BORDER_WIDTH, &BORDER.border());
-            }
+            draw_border(track, track_r, BORDER_WIDTH, &BORDER.border());
             let segment_w = (track.size.width - 2.0 * SEGMENT_PADDING - SEGMENT_GAP) / 2.0;
             let hovered = hovered_point(self);
             let pressed = self.ivars().tracking_click.get();
-            let font = font(TEXT_SM, Weight::Medium);
             for index in 0..2 {
                 let rect = NSRect::new(
                     NSPoint::new(track.origin.x + SEGMENT_PADDING + index as f64 * (segment_w + SEGMENT_GAP), track.origin.y + SEGMENT_PADDING),
@@ -1852,6 +1893,9 @@ define_class!(
                 let selected = self.isSelectedForSegment(index);
                 if selected {
                     draw_raised(rect, RADIUS_MD);
+                    if arcade || increased_contrast() {
+                        draw_border(rect, seg_r, border_width(), &ACCENT.color());
+                    }
                 }
                 if enabled && hovered.is_some_and(|point| NSPointInRect(point, rect)) {
                     if pressed {
@@ -1860,22 +1904,39 @@ define_class!(
                         draw_pill(rect, seg_r, &HOVER.color());
                     }
                 }
-                let color = if !enabled { TEXT_DISABLED } else if selected { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                let text_color = if !enabled {
+                    TEXT_DISABLED
+                } else if selected {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                let icon_color = if !enabled {
+                    TEXT_DISABLED
+                } else if selected {
+                    ACCENT_TEXT
+                } else {
+                    TEXT_SECONDARY
+                };
+                let seg_font = font(
+                    TEXT_SM,
+                    if selected {
+                        Weight::Semibold
+                    } else {
+                        Weight::Medium
+                    },
+                );
                 let Some(icon) = self.imageForSegment(index) else { continue; };
                 let text = (!self.ivars().compact.get())
                     .then(|| self.labelForSegment(index))
                     .flatten()
-                    .map(|label| Text::new(label, &font, color));
+                    .map(|label| Text::new(label, &seg_font, text_color));
                 let icon_w = icon.size().width;
-                let text_w = text.as_ref().map_or(0.0, |text| text.size.width + SPACE_1);
-                let mark_slot = MARK_SIZE + SPACE_1;
-                let x = rect.mid().x - (mark_slot + icon_w + text_w) / 2.0;
-                if selected {
-                    draw_mark(x, rect.mid().y);
-                }
-                draw_symbol(&icon, color, x + mark_slot, rect.mid().y);
+                let text_w = text.as_ref().map_or(0.0, |text| text.size.width + SPACE_1 + 1.0);
+                let x = rect.mid().x - (icon_w + text_w) / 2.0;
+                draw_symbol(&icon, icon_color, x, rect.mid().y);
                 if let Some(text) = text {
-                    text.draw(x + mark_slot + icon_w + SPACE_1, rect.mid().y);
+                    text.draw(x + icon_w + SPACE_1 + 1.0, rect.mid().y);
                 }
             }
             draw_focus(self, track_r);
